@@ -102,6 +102,25 @@ impl Hook {
 
 static HOOK: RwLock<Hook> = RwLock::new(Hook::Default);
 
+#[derive(Default)]
+enum UnwindHook {
+    #[default]
+    Default,
+    Custom(Box<dyn Fn(&crate::panic::UnwindCompletionInfo<'_>) + 'static + Sync + Send>),
+}
+
+impl UnwindHook {
+    #[inline]
+    fn into_box(self) -> Box<dyn Fn(&crate::panic::UnwindCompletionInfo<'_>) + 'static + Sync + Send> {
+        match self {
+            UnwindHook::Default => Box::new(|_| {}),
+            UnwindHook::Custom(hook) => hook,
+        }
+    }
+}
+
+static UNWIND_HOOK: RwLock<UnwindHook> = RwLock::new(UnwindHook::Default);
+
 /// Registers a custom panic hook, replacing the previously registered hook.
 ///
 /// The panic hook is invoked when a thread panics, but before the panic runtime
@@ -233,6 +252,108 @@ where
     let mut hook = HOOK.write();
     let prev = mem::take(&mut *hook).into_box();
     *hook = Hook::Custom(Box::new(move |info| hook_fn(&prev, info)));
+}
+
+/// Registers a hook to be called when unwinding completes.
+///
+/// The hook is invoked **after** all destructors have executed during unwinding,
+/// just before [`catch_unwind`] returns or the thread terminates.
+///
+/// If the hook function diverges (never returns), it takes control of the program.
+/// This is useful for handing off to an FFI function after Rust cleanup.
+///
+/// The unwind completion hook is a global resource.
+///
+/// # Panics
+///
+/// Panics if called from a panicking thread.
+///
+/// # Examples
+///
+/// ```
+/// #![feature(unwind_completion_hook)]
+/// use std::panic;
+/// use std::sync::atomic::{AtomicBool, Ordering};
+///
+/// static HOOK_CALLED: AtomicBool = AtomicBool::new(false);
+///
+/// panic::set_unwind_hook(Box::new(|info| {
+///     HOOK_CALLED.store(true, Ordering::SeqCst);
+/// }));
+///
+/// let _ = panic::catch_unwind(|| panic!("test"));
+/// assert!(HOOK_CALLED.load(Ordering::SeqCst));
+///
+/// let _ = panic::take_unwind_hook();
+/// ```
+///
+/// [`catch_unwind`]: crate::panic::catch_unwind
+#[unstable(feature = "unwind_completion_hook", issue = "none")]
+pub fn set_unwind_hook(
+    hook: Box<dyn Fn(&crate::panic::UnwindCompletionInfo<'_>) + 'static + Sync + Send>,
+) {
+    if thread::panicking() {
+        panic!("cannot modify the unwind hook from a panicking thread");
+    }
+
+    let new = UnwindHook::Custom(hook);
+    let mut hook = UNWIND_HOOK.write();
+    let old = mem::replace(&mut *hook, new);
+    drop(hook);
+    // Only drop the old hook after releasing the lock to avoid deadlocking
+    // if its destructor panics.
+    drop(old);
+}
+
+/// Unregisters the current unwind completion hook, returning it.
+///
+/// *See also the function [`set_unwind_hook`].*
+///
+/// If no custom hook is registered, a no-op hook will be returned.
+///
+/// # Panics
+///
+/// Panics if called from a panicking thread.
+///
+/// # Examples
+///
+/// ```
+/// #![feature(unwind_completion_hook)]
+/// use std::panic;
+///
+/// panic::set_unwind_hook(Box::new(|_| {
+///     println!("Custom unwind hook");
+/// }));
+///
+/// let _ = panic::take_unwind_hook();
+/// // Custom hook is no longer active
+/// ```
+#[must_use]
+#[unstable(feature = "unwind_completion_hook", issue = "none")]
+pub fn take_unwind_hook(
+) -> Box<dyn Fn(&crate::panic::UnwindCompletionInfo<'_>) + 'static + Sync + Send> {
+    if thread::panicking() {
+        panic!("cannot modify the unwind hook from a panicking thread");
+    }
+
+    let mut hook = UNWIND_HOOK.write();
+    let old_hook: UnwindHook = mem::take(&mut *hook);
+    drop(hook);
+
+    old_hook.into_box()
+}
+
+/// Invokes the unwind completion hook if one is registered.
+/// This runs after all cleanup has completed.
+pub(crate) fn invoke_unwind_hook(payload: &(dyn Any + Send), was_caught: bool) {
+    let hook = UNWIND_HOOK.read();
+    match *hook {
+        UnwindHook::Default => {}
+        UnwindHook::Custom(ref f) => {
+            let info = crate::panic::UnwindCompletionInfo::new(payload, was_caught);
+            f(&info);
+        }
+    }
 }
 
 /// The default panic handler.
@@ -561,6 +682,10 @@ pub unsafe fn catch_unwind<R, F: FnOnce() -> R>(f: F) -> Result<R, Box<dyn Any +
         // without undefined behavior.
         let obj = unsafe { Box::from_raw(__rust_panic_cleanup(payload)) };
         panic_count::decrease();
+
+        // Invoke unwind completion hook AFTER all cleanup has completed.
+        invoke_unwind_hook(&*obj, true /* was_caught */);
+
         obj
     }
 
@@ -833,6 +958,8 @@ fn panic_with_hook(
         // If a thread panics while running destructors or tries to unwind
         // through a nounwind function (e.g. extern "C") then we cannot continue
         // unwinding and have to abort immediately.
+        // Call the unwind hook before aborting (destructors won't run).
+        invoke_unwind_hook(payload.get(), false);
         rtprintpanic!("thread caused non-unwinding panic. aborting.\n");
         crate::process::abort();
     }
@@ -890,6 +1017,8 @@ fn rust_panic(msg: &mut dyn PanicPayload) -> ! {
 
 #[cfg_attr(not(test), rustc_std_internal_symbol)]
 #[cfg(panic = "immediate-abort")]
-fn rust_panic(_: &mut dyn PanicPayload) -> ! {
+fn rust_panic(msg: &mut dyn PanicPayload) -> ! {
+    // Call the unwind hook before immediate abort.
+    invoke_unwind_hook(msg.get(), false);
     crate::intrinsics::abort();
 }

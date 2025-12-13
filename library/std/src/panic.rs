@@ -1,4 +1,29 @@
 //! Panic support in the standard library.
+//!
+//! This module provides APIs for:
+//!
+//! - **Panic hooks** ([`set_hook`], [`take_hook`]) - Callbacks invoked *before* unwinding starts.
+//!   Use these to customize panic output or logging.
+//!
+//! - **Unwind completion hooks** ([`set_unwind_hook`], [`take_unwind_hook`]) - Callbacks invoked
+//!   *after* all destructors have run during unwinding. Use these when you need to take action
+//!   after Rust cleanup is complete, such as handing off to an FFI function.
+//!   *(Unstable: requires `#![feature(unwind_completion_hook)]`)*
+//!
+//! - **Catching panics** ([`catch_unwind`], [`resume_unwind`]) - Execute code that might panic
+//!   and recover from it.
+//!
+//! - **Unwind safety** ([`UnwindSafe`], [`RefUnwindSafe`], [`AssertUnwindSafe`]) - Marker traits
+//!   for types that maintain invariants across panic boundaries.
+//!
+//! # Hook Execution Order
+//!
+//! When a panic occurs with unwinding enabled:
+//!
+//! 1. **Panic hook** runs (registered via [`set_hook`])
+//! 2. Stack unwinding begins, destructors run
+//! 3. **Unwind completion hook** runs (registered via [`set_unwind_hook`])
+//! 4. [`catch_unwind`] returns `Err`, or thread terminates
 
 #![stable(feature = "std_panic", since = "1.9.0")]
 
@@ -208,6 +233,69 @@ impl fmt::Display for PanicHookInfo<'_> {
     }
 }
 
+/// A struct providing information about a completed unwind operation.
+///
+/// This is passed to hooks registered with [`set_unwind_hook`].
+///
+/// # Examples
+///
+/// ```should_panic
+/// #![feature(unwind_completion_hook)]
+/// use std::panic;
+///
+/// panic::set_unwind_hook(Box::new(|info| {
+///     if info.was_caught() {
+///         println!("panic was caught by catch_unwind");
+///     } else {
+///         println!("panic reached thread termination");
+///     }
+/// }));
+///
+/// panic!("example panic");
+/// ```
+#[unstable(feature = "unwind_completion_hook", issue = "none")]
+#[non_exhaustive]
+#[derive(Debug)]
+pub struct UnwindCompletionInfo<'a> {
+    payload: &'a (dyn Any + Send),
+    was_caught: bool,
+}
+
+impl<'a> UnwindCompletionInfo<'a> {
+    #[inline]
+    pub(crate) fn new(payload: &'a (dyn Any + Send), was_caught: bool) -> Self {
+        UnwindCompletionInfo { payload, was_caught }
+    }
+
+    /// Returns the payload associated with the panic.
+    ///
+    /// This will commonly, but not always, be a `&'static str` or [`String`].
+    ///
+    /// [`String`]: ../../std/string/struct.String.html
+    #[must_use]
+    #[inline]
+    #[unstable(feature = "unwind_completion_hook", issue = "none")]
+    pub fn payload(&self) -> &(dyn Any + Send) {
+        self.payload
+    }
+
+    /// Returns whether the unwind completed normally (caught by `catch_unwind`).
+    ///
+    /// - Returns `true` when the panic was caught by `catch_unwind` after
+    ///   unwinding completed (destructors ran).
+    /// - Returns `false` when the panic will abort the process (e.g., `panic="abort"`,
+    ///   `panic="immediate-abort"`, or `!can_unwind` scenarios). In these cases,
+    ///   destructors do NOT run before the hook is called.
+    ///
+    /// [`catch_unwind`]: ./fn.catch_unwind.html
+    #[must_use]
+    #[inline]
+    #[unstable(feature = "unwind_completion_hook", issue = "none")]
+    pub fn was_caught(&self) -> bool {
+        self.was_caught
+    }
+}
+
 #[doc(hidden)]
 #[unstable(feature = "edition_panic", issue = "none", reason = "use panic!() instead")]
 #[allow_internal_unstable(libstd_sys_internals, const_format_args, panic_internals, rt)]
@@ -243,6 +331,8 @@ pub use core::panic::{AssertUnwindSafe, RefUnwindSafe, UnwindSafe};
 pub use crate::panicking::update_hook;
 #[stable(feature = "panic_hooks", since = "1.10.0")]
 pub use crate::panicking::{set_hook, take_hook};
+#[unstable(feature = "unwind_completion_hook", issue = "none")]
+pub use crate::panicking::{set_unwind_hook, take_unwind_hook};
 
 /// Panics the current thread with the given message as the panic payload.
 ///

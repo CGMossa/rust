@@ -30,22 +30,31 @@ pub unsafe extern "C" fn __rust_panic_cleanup(_: *mut u8) -> *mut (dyn Any + Sen
 
 // "Leak" the payload and shim to the relevant abort on the platform in question.
 #[rustc_std_internal_symbol]
-pub unsafe fn __rust_start_panic(_payload: &mut dyn PanicPayload) -> u32 {
+pub unsafe fn __rust_start_panic(payload: &mut dyn PanicPayload) -> u32 {
     // Android has the ability to attach a message as part of the abort.
     #[cfg(target_os = "android")]
     unsafe {
-        android::android_set_abort_message(_payload);
+        android::android_set_abort_message(payload);
     }
     #[cfg(target_os = "zkvm")]
     unsafe {
-        zkvm::zkvm_set_abort_message(_payload);
+        zkvm::zkvm_set_abort_message(payload);
     }
 
     unsafe extern "Rust" {
         // This is defined in std::rt.
         #[rustc_std_internal_symbol]
         safe fn __rust_abort() -> !;
+
+        // This is defined in std::rt - invokes the unwind completion hook.
+        #[rustc_std_internal_symbol]
+        #[allow(improper_ctypes)]
+        safe fn __rust_invoke_unwind_hook(payload: &mut dyn PanicPayload);
     }
+
+    // Invoke the unwind completion hook before aborting.
+    // In abort mode, destructors don't run, but the hook still gets called.
+    __rust_invoke_unwind_hook(payload);
 
     __rust_abort()
 }

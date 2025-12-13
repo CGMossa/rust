@@ -33,6 +33,15 @@ fn __rust_abort() {
     crate::process::abort();
 }
 
+// This function is called by the panic_abort runtime before aborting
+// to invoke the unwind completion hook with the panic payload.
+#[cfg(not(test))]
+#[rustc_std_internal_symbol]
+#[allow(improper_ctypes_definitions)]
+fn __rust_invoke_unwind_hook(payload: &mut dyn core::panic::PanicPayload) {
+    crate::panicking::invoke_unwind_hook(payload.get(), false);
+}
+
 // Prints to the "panic output", depending on the platform this may be:
 // - the standard error output
 // - some dedicated platform specific output
