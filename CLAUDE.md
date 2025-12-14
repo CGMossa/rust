@@ -119,7 +119,7 @@ pub fn take_unwind_hook() -> Box<dyn Fn(&crate::panic::UnwindCompletionInfo<'_>)
         panic!("cannot modify the unwind hook from a panicking thread");
     }
 
-    let mut hook = UNWIND_HOOK.write().unwrap_or_else(PoisonError::into_inner);
+    let mut hook = UNWIND_HOOK.write();
     let old_hook = mem::take(&mut *hook);
     drop(hook);
 
@@ -135,7 +135,7 @@ Add near the hook functions:
 /// Invokes the unwind completion hook if one is registered.
 /// This runs after all cleanup has completed.
 pub(crate) fn invoke_unwind_hook(payload: &(dyn Any + Send), was_caught: bool) {
-    let hook = UNWIND_HOOK.read().unwrap_or_else(PoisonError::into_inner);
+    let hook = UNWIND_HOOK.read();
     match *hook {
         UnwindHook::Default => {}
         UnwindHook::Custom(ref f) => {
@@ -148,40 +148,30 @@ pub(crate) fn invoke_unwind_hook(payload: &(dyn Any + Send), was_caught: bool) {
 
 ### Step 5: Modify `cleanup()` in `library/std/src/panicking.rs`
 
-Change the `cleanup` function (lines 566-574) to call the hook:
+Convert the raw panic payload pointer into a `Box`, and invoke the hook in the
+`catch_unwind` error path (outside the intrinsic's `#[rustc_nounwind]` catch callback):
 
 ```rust
 #[cold]
 #[optimize(size)]
 unsafe fn cleanup(payload: *mut u8) -> Box<dyn Any + Send + 'static> {
-    let obj = unsafe { Box::from_raw(__rust_panic_cleanup(payload)) };
-    panic_count::decrease();
-
-    // Invoke unwind completion hook AFTER all cleanup
-    invoke_unwind_hook(&*obj, true /* was_caught */);
-
-    obj
+    unsafe { Box::from_raw(__rust_panic_cleanup(payload)) }
 }
 ```
 
-### Step 6: Modify `lang_start_internal` in `library/std/src/rt.rs`
+### Step 6: Wire `panic_abort` to call the hook
 
-Modify the uncaught panic handling (lines 175-184) to call the hook:
+Expose a `std::rt` symbol that the `panic_abort` runtime can call before aborting:
 
 ```rust
-let ret_code = panic::catch_unwind(main).unwrap_or_else(move |payload| {
-    // Invoke unwind hook for uncaught panics (was_caught = false)
-    crate::panicking::invoke_unwind_hook(&*payload, false);
-
-    // Carefully dispose of the panic payload.
-    let payload = panic::AssertUnwindSafe(payload);
-    panic::catch_unwind(move || drop({ payload }.0)).unwrap_or_else(move |e| {
-        mem::forget(e);
-        rtabort!("drop of the panic payload panicked");
-    });
-    // Return error code for panicking programs.
-    101
-});
+// This function is called by the panic_abort runtime before aborting
+// to invoke the unwind completion hook with the panic payload.
+#[cfg(not(test))]
+#[rustc_std_internal_symbol]
+#[allow(improper_ctypes_definitions)]
+fn __rust_invoke_unwind_hook(payload: &mut dyn core::panic::PanicPayload) {
+    crate::panicking::invoke_unwind_hook_panic_payload(payload, false);
+}
 ```
 
 ### Step 7: Re-export from `library/std/src/panic.rs`
@@ -195,7 +185,8 @@ pub use crate::panicking::{set_unwind_hook, take_unwind_hook};
 
 ### Step 8: Add feature gate
 
-In `library/std/src/lib.rs`, ensure the feature is declared (if not auto-derived).
+No additional compiler feature list entry is required for this: it’s a **library feature**
+defined by `#[unstable(feature = "unwind_completion_hook", ..)]` in `std`.
 
 ## Files to Modify
 
@@ -203,7 +194,7 @@ In `library/std/src/lib.rs`, ensure the feature is declared (if not auto-derived
 |------|---------|
 | `library/std/src/panic.rs` | Add `UnwindCompletionInfo` struct, re-export hook functions |
 | `library/std/src/panicking.rs` | Add `UNWIND_HOOK`, `UnwindHook` enum, `set_unwind_hook`, `take_unwind_hook`, `invoke_unwind_hook`, modify `cleanup()` |
-| `library/std/src/rt.rs` | Call `invoke_unwind_hook` for uncaught panics |
+| `library/std/src/rt.rs` | Expose `__rust_invoke_unwind_hook` for `panic_abort` |
 
 ## Edge Cases
 
@@ -211,7 +202,7 @@ In `library/std/src/lib.rs`, ensure the feature is declared (if not auto-derived
 |----------|----------|
 | Hook panics | Will cause double-panic → abort |
 | Hook never returns (`-> !`) | Program continues in FFI, never returns to Rust |
-| `panic=abort` mode | Hook never called (no unwinding occurs) |
+| `panic=abort` mode | Hook called before abort; destructors do not run |
 | No hook registered | No-op (default behavior) |
 | Multiple threads panic | Each thread's unwind calls the hook independently |
 

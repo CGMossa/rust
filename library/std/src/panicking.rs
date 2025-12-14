@@ -356,6 +356,17 @@ pub(crate) fn invoke_unwind_hook(payload: &(dyn Any + Send), was_caught: bool) {
     }
 }
 
+pub(crate) fn invoke_unwind_hook_panic_payload(payload: &mut dyn PanicPayload, was_caught: bool) {
+    let hook = UNWIND_HOOK.read();
+    match *hook {
+        UnwindHook::Default => {}
+        UnwindHook::Custom(ref f) => {
+            let info = crate::panic::UnwindCompletionInfo::new(payload.get(), was_caught);
+            f(&info);
+        }
+    }
+}
+
 /// The default panic handler.
 #[optimize(size)]
 fn default_hook(info: &PanicHookInfo<'_>) {
@@ -663,7 +674,14 @@ pub unsafe fn catch_unwind<R, F: FnOnce() -> R>(f: F) -> Result<R, Box<dyn Any +
     // See their safety preconditions for more information
     unsafe {
         return if intrinsics::catch_unwind(do_call, &raw mut data, do_catch) {
-            Err(ManuallyDrop::into_inner(data.p))
+            let obj = ManuallyDrop::into_inner(data.p);
+            // The intrinsic's catch callback must be `#[rustc_nounwind]`, so we invoke the
+            // completion hook here. Run it before `panic_count::decrease()` so attempts to
+            // modify the hook from within the hook don't deadlock, and so panics in the hook
+            // abort as a nested panic.
+            invoke_unwind_hook(&*obj, true /* was_caught */);
+            panic_count::decrease();
+            Err(obj)
         } else {
             Ok(ManuallyDrop::into_inner(data.r))
         };
@@ -680,13 +698,7 @@ pub unsafe fn catch_unwind<R, F: FnOnce() -> R>(f: F) -> Result<R, Box<dyn Any +
         // the panic handler `__rust_panic_cleanup`. As such we can only
         // assume it returns the correct thing for `Box::from_raw` to work
         // without undefined behavior.
-        let obj = unsafe { Box::from_raw(__rust_panic_cleanup(payload)) };
-        panic_count::decrease();
-
-        // Invoke unwind completion hook AFTER all cleanup has completed.
-        invoke_unwind_hook(&*obj, true /* was_caught */);
-
-        obj
+        unsafe { Box::from_raw(__rust_panic_cleanup(payload)) }
     }
 
     // SAFETY:
@@ -959,7 +971,7 @@ fn panic_with_hook(
         // through a nounwind function (e.g. extern "C") then we cannot continue
         // unwinding and have to abort immediately.
         // Call the unwind hook before aborting (destructors won't run).
-        invoke_unwind_hook(payload.get(), false);
+        invoke_unwind_hook_panic_payload(payload, false);
         rtprintpanic!("thread caused non-unwinding panic. aborting.\n");
         crate::process::abort();
     }
@@ -1019,6 +1031,6 @@ fn rust_panic(msg: &mut dyn PanicPayload) -> ! {
 #[cfg(panic = "immediate-abort")]
 fn rust_panic(msg: &mut dyn PanicPayload) -> ! {
     // Call the unwind hook before immediate abort.
-    invoke_unwind_hook(msg.get(), false);
+    invoke_unwind_hook_panic_payload(msg, false);
     crate::intrinsics::abort();
 }

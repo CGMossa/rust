@@ -39,7 +39,7 @@ fn __rust_abort() {
 #[rustc_std_internal_symbol]
 #[allow(improper_ctypes_definitions)]
 fn __rust_invoke_unwind_hook(payload: &mut dyn core::panic::PanicPayload) {
-    crate::panicking::invoke_unwind_hook(payload.get(), false);
+    crate::panicking::invoke_unwind_hook_panic_payload(payload, false);
 }
 
 // Prints to the "panic output", depending on the platform this may be:
