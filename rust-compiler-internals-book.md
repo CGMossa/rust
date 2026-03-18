@@ -23,6 +23,16 @@ Grounded in the rustc source code as of March 2026.*
 - [Chapter 8: Calling Conventions and the Rust ABI](#chapter-8-calling-conventions-and-the-rust-abi)
 - [Chapter 9: Symbol Mangling and Linkage](#chapter-9-symbol-mangling-and-linkage)
 - [Chapter 10: Program Layout and Binary Structure](#chapter-10-program-layout-and-binary-structure)
+- [Chapter 11: Tutorials](#chapter-11-tutorials)
+  - [11.1: Building the Rust Compiler from Source](#111-building-the-rust-compiler-from-source)
+  - [11.2: Registering Your Custom Compiler with Rustup](#112-registering-your-custom-compiler-with-rustup)
+  - [11.3: Creating a Custom Target](#113-creating-a-custom-target)
+  - [11.4: Inspecting Compiler Internals Without Recompiling](#114-inspecting-compiler-internals-without-recompiling)
+  - [11.5: Modifying the Standard Library](#115-modifying-the-standard-library)
+  - [11.6: Writing a Custom Lint Pass](#116-writing-a-custom-lint-pass)
+  - [11.7: Building a Tool on Top of rustc (Like Clippy or Miri)](#117-building-a-tool-on-top-of-rustc-like-clippy-or-miri)
+  - [11.8: Debugging MIR Transformations](#118-debugging-mir-transformations)
+  - [11.9: Profiling the Compiler Itself](#119-profiling-the-compiler-itself)
 - [Appendix A: Tools for Inspecting Internals](#appendix-a-tools-for-inspecting-internals)
 
 ---
@@ -2323,6 +2333,1453 @@ cargo +nightly miri test
 
 Miri interprets MIR directly and catches undefined behavior, including layout
 violations, invalid discriminants, and dangling pointers.
+
+---
+
+# Chapter 11: Tutorials
+
+This chapter is a hands-on guide. Each section walks you through a concrete task
+involving the Rust compiler -- from building it, to modifying it, to building
+tools on top of it.
+
+---
+
+## 11.1 Building the Rust Compiler from Source
+
+### Why Build Rustc?
+
+You need to build rustc from source if you want to:
+- Modify the compiler or standard library
+- Test a bug fix or new feature
+- Use a custom target not in the official distribution
+- Experiment with compiler internals
+
+### Prerequisites
+
+```bash
+# You need:
+# - Python 3
+# - A C/C++ compiler (gcc, clang, or MSVC)
+# - cmake, ninja (for LLVM)
+# - git
+# - ~30GB disk space (LLVM is large)
+# - ~8GB RAM minimum (16GB+ recommended)
+
+# On Debian/Ubuntu:
+sudo apt install build-essential python3 cmake ninja-build curl git
+
+# On macOS:
+xcode-select --install
+brew install cmake ninja python3
+```
+
+### Step 1: Clone the Repository
+
+```bash
+git clone https://github.com/rust-lang/rust.git
+cd rust
+```
+
+### Step 2: Configure with `./x setup`
+
+The interactive setup creates a `bootstrap.toml` tailored to your use case:
+
+```bash
+./x setup
+```
+
+It will ask what you're working on:
+
+```
+Welcome to the Rust project! What do you want to do with x.py?
+
+a) library: Contribute to the standard library
+b) compiler: Contribute to the compiler itself
+c) codegen: Contribute to the compiler, and target LLVM or GCC
+d) tools: Contribute to tools which depend on compiler internals
+e) dist: Install Rust from source
+```
+
+Pick the one that matches your intent. For most of this chapter, choose
+**b) compiler** or **a) library**.
+
+### Step 3: Understanding the Bootstrap Stages
+
+Rust compiles itself. This requires a *bootstrap* process with three stages:
+
+```
+Stage 0:  A pre-built beta compiler (downloaded automatically)
+          ↓ compiles your source code
+Stage 1:  First compiler built from YOUR code, using Stage 0's std
+          ↓ compiles the standard library
+Stage 1 + std:  Your compiler with your standard library
+          ↓ compiles itself again (optional, for verification)
+Stage 2:  The "real" compiler -- built by Stage 1, fully self-hosted
+```
+
+**For development, Stage 1 is almost always sufficient.** Stage 2 is for
+distribution and verification.
+
+### Step 4: Build
+
+```bash
+# Build Stage 1 compiler + standard library (recommended for development)
+./x build library
+
+# This takes 10-30 minutes the first time (mostly LLVM).
+# Subsequent builds are incremental and much faster.
+```
+
+The build artifacts land in `build/host/stage1/`.
+
+### Speed Tips
+
+**Download pre-built LLVM** (saves 10-20 minutes):
+
+```toml
+# bootstrap.toml
+[llvm]
+download-ci-llvm = true   # Use pre-built LLVM from CI
+```
+
+**Download pre-built rustc** (only rebuild what you changed):
+
+```toml
+# bootstrap.toml
+[rust]
+download-rustc = "if-unchanged"   # Only rebuild if compiler/ changed
+```
+
+**Use incremental compilation**:
+
+```toml
+# bootstrap.toml
+[rust]
+incremental = true
+```
+
+**Minimal bootstrap.toml for fast compiler development**:
+
+```toml
+# bootstrap.toml -- fast iteration on compiler changes
+[llvm]
+download-ci-llvm = true
+
+[rust]
+download-rustc = "if-unchanged"
+incremental = true
+lld = true                  # Faster linking
+
+[build]
+build-dir = "build"
+```
+
+### Step 5: Verify Your Build
+
+```bash
+# Check that your compiler works:
+build/host/stage1/bin/rustc --version
+# rustc 1.XX.0-dev
+
+# Compile a test program:
+echo 'fn main() { println!("Hello from custom rustc!"); }' > /tmp/test.rs
+build/host/stage1/bin/rustc /tmp/test.rs -o /tmp/test
+/tmp/test
+```
+
+### Running Tests
+
+```bash
+# Run the full test suite (takes a while):
+./x test
+
+# Run tests for a specific compiler crate:
+./x test compiler/rustc_mir_transform
+
+# Run a specific test file:
+./x test tests/ui/borrowck/borrowck-move-out.rs
+
+# Run only the UI tests:
+./x test tests/ui
+
+# Check that everything compiles without running tests:
+./x check
+```
+
+---
+
+## 11.2 Registering Your Custom Compiler with Rustup
+
+Once you've built the compiler, you don't want to type
+`build/host/stage1/bin/rustc` every time. Rustup can manage your custom build
+as a named toolchain.
+
+### Automatic Linking
+
+When you run `./x build library`, the bootstrap system automatically attempts
+to register your Stage 1 build with rustup as the `stage1` toolchain. You'll
+see:
+
+```
+Added `stage1` rustup toolchain; try `cargo +stage1 build` on a separate
+rust project to run a newly-built toolchain
+```
+
+### Manual Linking
+
+If automatic linking didn't work, or you want a custom name:
+
+```bash
+# Link Stage 1:
+rustup toolchain link mystage1 build/host/stage1
+
+# Link Stage 2 (if you built it):
+rustup toolchain link mystage2 build/host/stage2
+
+# Verify:
+rustup toolchain list
+# stable-x86_64-unknown-linux-gnu (default)
+# nightly-x86_64-unknown-linux-gnu
+# mystage1
+# mystage2
+```
+
+### Using Your Custom Toolchain
+
+```bash
+# With cargo (the +toolchain syntax):
+cargo +mystage1 build
+cargo +mystage1 test
+cargo +mystage1 check
+
+# With rustc directly:
+rustc +mystage1 my_file.rs
+
+# Check the version:
+rustc +mystage1 -vV
+# rustc 1.XX.0-dev
+# binary: rustc
+# commit-hash: unknown
+# host: x86_64-unknown-linux-gnu
+# release: 1.XX.0-dev
+```
+
+### Setting as Default for a Project
+
+```bash
+# Set your custom toolchain as default for a specific directory:
+cd my-project/
+rustup override set mystage1
+
+# Now `cargo build` in this directory uses your custom compiler.
+# To undo:
+rustup override unset
+```
+
+### The Toolchain Directory Structure
+
+Rustup expects this layout (which `./x build` creates automatically):
+
+```
+build/host/stage1/
+├── bin/
+│   └── rustc              # The compiler binary
+├── lib/
+│   ├── librustc_driver-*.so    # Compiler shared libraries
+│   ├── libstd-*.so             # Standard library
+│   └── rustlib/
+│       └── x86_64-unknown-linux-gnu/
+│           └── lib/
+│               ├── libcore-*.rlib
+│               ├── libstd-*.rlib
+│               ├── liballoc-*.rlib
+│               └── ...         # All standard library crates
+```
+
+### Rebuilding After Changes
+
+After modifying the compiler source:
+
+```bash
+./x build library   # Rebuild
+# Your rustup link still points to the same directory,
+# so `cargo +mystage1 build` immediately uses the new version.
+# No need to re-link.
+```
+
+---
+
+## 11.3 Creating a Custom Target
+
+Rust's target system is fully extensible. You can define entirely new platforms
+by writing a JSON target specification file.
+
+### Step 1: Start from an Existing Target
+
+The easiest way to create a custom target is to export an existing one and
+modify it:
+
+```bash
+# Export an existing target spec as JSON:
+rustc +nightly -Z unstable-options \
+    --target=x86_64-unknown-linux-gnu \
+    --print target-spec-json > my-custom-target.json
+```
+
+This produces a JSON file with every field the compiler knows about.
+
+### Step 2: Understand the Key Fields
+
+Here's an annotated minimal target spec:
+
+```json
+{
+    "llvm-target": "x86_64-unknown-none",
+    "arch": "x86_64",
+    "data-layout": "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128",
+    "pointer-width": 64,
+    "target-endian": "little",
+    "target-os": "none",
+    "target-env": "",
+    "target-vendor": "unknown",
+
+    "linker-flavor": "gnu-lld",
+    "linker": "rust-lld",
+
+    "executables": true,
+    "panic-strategy": "abort",
+    "disable-redzone": true,
+    "features": "-mmx,-sse,+soft-float"
+}
+```
+
+**Required fields:**
+
+| Field | Meaning |
+|-------|---------|
+| `llvm-target` | The LLVM target triple |
+| `arch` | Architecture: `x86_64`, `aarch64`, `riscv64`, `arm`, `wasm32`, etc. |
+| `data-layout` | LLVM data layout string (get this from LLVM docs or an existing target) |
+| `pointer-width` | 16, 32, or 64 |
+
+**Common optional fields:**
+
+| Field | Default | Meaning |
+|-------|---------|---------|
+| `target-os` | `"none"` | OS name (`linux`, `windows`, `macos`, `none`) |
+| `target-env` | `""` | Environment (`gnu`, `musl`, `msvc`) |
+| `target-vendor` | `"unknown"` | Vendor name |
+| `target-family` | `[]` | Family: `["unix"]`, `["windows"]`, or `[]` |
+| `linker` | platform default | Path to linker |
+| `linker-flavor` | platform default | `gnu-cc`, `gnu-lld`, `msvc-lld`, `em-cc`, etc. |
+| `panic-strategy` | `"unwind"` | `"unwind"` or `"abort"` |
+| `executables` | `false` | Whether the target can produce executables |
+| `dynamic-linking` | `false` | Whether dynamic libraries are supported |
+| `relocation-model` | `"pic"` | `"static"`, `"pic"`, `"dynamic-no-pic"` |
+| `code-model` | `"small"` | LLVM code model |
+| `tls-model` | `"general-dynamic"` | Thread-local storage model |
+| `disable-redzone` | `false` | Important for kernel/embedded code |
+| `features` | `""` | CPU features to enable/disable |
+| `cpu` | `"generic"` | Target CPU for LLVM |
+| `max-atomic-width` | 0 | Maximum atomic operation width in bits |
+| `position-independent-executables` | `false` | PIE support |
+| `has-thread-local` | `false` | `#[thread_local]` attribute support |
+| `pre-link-args` | `{}` | Arguments to pass before user objects |
+| `post-link-args` | `{}` | Arguments to pass after user objects |
+
+### Step 3: Use Your Custom Target
+
+```bash
+# Compile with your custom target:
+rustc +nightly -Z unstable-options \
+    --target my-custom-target.json \
+    my_file.rs
+
+# Or with cargo (place the JSON in the project root):
+cargo +nightly build \
+    -Z build-std=core,alloc \
+    --target my-custom-target.json
+```
+
+Note: Custom targets require `-Z build-std` because there are no pre-built
+standard library artifacts for your target.
+
+### Step 4: Set Up RUST_TARGET_PATH (Optional)
+
+Instead of specifying the full path each time, you can put target specs in
+a directory:
+
+```bash
+export RUST_TARGET_PATH=/home/user/my-targets/
+# Now you can use just the name (without .json):
+rustc +nightly --target my-custom-target my_file.rs
+```
+
+The compiler searches for `$RUST_TARGET_PATH/my-custom-target.json`.
+
+### Example: A Bare-Metal x86_64 Kernel Target
+
+```json
+{
+    "llvm-target": "x86_64-unknown-none",
+    "arch": "x86_64",
+    "data-layout": "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128",
+    "pointer-width": 64,
+    "target-endian": "little",
+    "target-os": "none",
+    "target-env": "",
+    "target-vendor": "unknown",
+
+    "linker-flavor": "gnu-lld",
+    "linker": "rust-lld",
+
+    "executables": true,
+    "panic-strategy": "abort",
+    "disable-redzone": true,
+    "features": "-mmx,-sse,+soft-float",
+
+    "pre-link-args": {
+        "gnu-lld": [
+            "--script=linker.ld",
+            "--gc-sections"
+        ]
+    },
+
+    "position-independent-executables": false,
+    "relocation-model": "static",
+    "code-model": "kernel",
+    "max-atomic-width": 64,
+    "frame-pointer": "always"
+}
+```
+
+Use it:
+
+```bash
+cargo +nightly build \
+    -Z build-std=core,alloc \
+    --target x86_64-kernel.json
+```
+
+### Example: A Custom Embedded ARM Target
+
+```json
+{
+    "llvm-target": "thumbv7em-none-eabihf",
+    "arch": "arm",
+    "data-layout": "e-m:e-p:32:32-Fi8-i64:64-v128:64:128-a:0:32-n32-S64",
+    "pointer-width": 32,
+    "target-endian": "little",
+    "target-os": "none",
+    "target-env": "eabihf",
+    "target-vendor": "unknown",
+
+    "linker": "arm-none-eabi-gcc",
+    "linker-flavor": "gnu-cc",
+
+    "executables": true,
+    "panic-strategy": "abort",
+    "max-atomic-width": 32,
+    "cpu": "cortex-m4",
+    "features": "+vfp4,-d32,+thumb2",
+
+    "pre-link-args": {
+        "gnu-cc": ["-nostartfiles", "-Tlink.x"]
+    }
+}
+```
+
+### Adding a Target to the Compiler Itself
+
+If you want your target built-in to rustc (for upstreaming), you add a Rust
+file to the compiler:
+
+1. Create `compiler/rustc_target/src/spec/targets/your_target_name.rs`:
+
+```rust
+use crate::spec::{base, Arch, Target, TargetMetadata};
+
+pub(crate) fn target() -> Target {
+    let mut base = base::linux_gnu::opts();
+    base.cpu = "generic".into();
+    base.max_atomic_width = Some(64);
+
+    Target {
+        llvm_target: "x86_64-unknown-linux-gnu".into(),
+        metadata: TargetMetadata {
+            description: Some("My custom target".into()),
+            tier: Some(3),
+            host_tools: Some(false),
+            std: Some(true),
+        },
+        pointer_width: 64,
+        data_layout: "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128".into(),
+        arch: Arch::X86_64,
+        options: base,
+    }
+}
+```
+
+2. Register it in `compiler/rustc_target/src/spec/mod.rs` by adding to the
+   target list.
+
+3. Rebuild the compiler: `./x build library`
+
+---
+
+## 11.4 Inspecting Compiler Internals Without Recompiling
+
+You can learn a tremendous amount about what the compiler is doing without
+modifying a single line of source code. These flags and tools work with
+nightly rustc.
+
+### Print Type Sizes and Layout
+
+```bash
+# Show size, alignment, and field layout of every type:
+RUSTFLAGS="-Zprint-type-sizes" cargo +nightly build 2>&1 | head -50
+```
+
+Output looks like:
+
+```
+print-type-size type: `Option<Box<String>>`: 8 bytes, alignment: 8 bytes
+print-type-size     variant `None`: 0 bytes
+print-type-size     variant `Some`: 8 bytes
+print-type-size         field `.0`: 8 bytes
+print-type-size type: `MyStruct`: 24 bytes, alignment: 8 bytes
+print-type-size     field `.name`: 16 bytes
+print-type-size     field `.id`: 4 bytes
+print-type-size     padding: 4 bytes
+```
+
+This is invaluable for finding padding waste and understanding niche
+optimization (Chapter 2).
+
+### View Intermediate Representations
+
+```bash
+# Pretty-print expanded macros:
+cargo +nightly rustc -- -Zunpretty=expanded
+
+# View the HIR (type-resolved AST):
+cargo +nightly rustc -- -Zunpretty=hir
+
+# View the HIR with type annotations:
+cargo +nightly rustc -- -Zunpretty=hir,typed
+
+# View the THIR (Typed High-level IR):
+cargo +nightly rustc -- -Zunpretty=thir-tree
+
+# View MIR (Mid-level IR):
+cargo +nightly rustc -- -Zunpretty=mir
+
+# View MIR as a control flow graph (graphviz):
+cargo +nightly rustc -- -Zunpretty=mir-cfg > cfg.dot
+dot -Tsvg cfg.dot -o cfg.svg
+```
+
+### Emit Specific Outputs
+
+```bash
+# Emit LLVM IR (readable text):
+cargo +nightly rustc -- --emit=llvm-ir
+# Output: target/debug/deps/my_crate-*.ll
+
+# Emit assembly:
+cargo +nightly rustc -- --emit=asm
+# Output: target/debug/deps/my_crate-*.s
+
+# Emit MIR to a file:
+cargo +nightly rustc -- --emit=mir
+# Output: target/debug/deps/my_crate-*.mir
+
+# Emit multiple formats at once:
+cargo +nightly rustc -- --emit=llvm-ir,asm,mir
+```
+
+### Dump MIR for Specific Functions
+
+```bash
+# Dump MIR for ALL functions at ALL optimization stages:
+RUSTFLAGS="-Zdump-mir=all" cargo +nightly build
+ls mir_dump/   # Hundreds of files
+
+# Dump MIR only for functions containing "my_func":
+RUSTFLAGS="-Zdump-mir=my_func" cargo +nightly build
+
+# Dump MIR for a function at a specific pass:
+RUSTFLAGS="-Zdump-mir='my_func & ConstProp'" cargo +nightly build
+
+# Dump with graphviz visualization:
+RUSTFLAGS="-Zdump-mir=my_func -Zdump-mir-graphviz" cargo +nightly build
+dot -Tsvg mir_dump/*.dot -o mir.svg
+
+# Change dump directory:
+RUSTFLAGS="-Zdump-mir=my_func -Zdump-mir-dir=/tmp/mir" cargo +nightly build
+```
+
+### Control MIR Optimization Level
+
+```bash
+# No MIR optimizations (see unoptimized MIR):
+RUSTFLAGS="-Zmir-opt-level=0" cargo +nightly build
+
+# Default debug MIR optimizations:
+RUSTFLAGS="-Zmir-opt-level=1" cargo +nightly build
+
+# Full MIR optimizations (release-like):
+RUSTFLAGS="-Zmir-opt-level=2" cargo +nightly build
+
+# Enable or disable specific MIR passes:
+RUSTFLAGS="-Zmir-enable-passes=+Inline,-ConstProp" cargo +nightly build
+```
+
+### View Monomorphization Decisions
+
+```bash
+# Print which mono items are collected:
+RUSTFLAGS="-Zprint-mono-items=lazy" cargo +nightly build 2>&1 | head -30
+
+# Dump monomorphization statistics:
+RUSTFLAGS="-Zdump-mono-stats=mono-stats.txt" cargo +nightly build
+cat mono-stats.txt
+```
+
+### Enable Debug Logging
+
+The compiler uses the `tracing` crate internally. You can enable verbose
+logging for any compiler module:
+
+```bash
+# Log everything (very noisy):
+RUSTC_LOG=debug cargo +nightly build
+
+# Log a specific module:
+RUSTC_LOG=rustc_mir_transform=debug cargo +nightly build
+
+# Log the borrow checker:
+RUSTC_LOG=rustc_borrowck=debug cargo +nightly build
+
+# Log type inference:
+RUSTC_LOG=rustc_hir_typeck=info cargo +nightly build
+
+# Log trait resolution:
+RUSTC_LOG=rustc_trait_selection=debug cargo +nightly build
+
+# Combine filters:
+RUSTC_LOG=rustc_mir_transform::inline=debug,rustc_monomorphize=info \
+    cargo +nightly build
+```
+
+### Pass Flags to LLVM
+
+```bash
+# Pass arbitrary arguments to LLVM:
+RUSTFLAGS="-C llvm-args=--inline-threshold=200" cargo +nightly build
+
+# Print LLVM optimization passes:
+RUSTFLAGS="-Zprint-llvm-passes" cargo +nightly build
+
+# Time LLVM passes:
+RUSTFLAGS="-Ztime-llvm-passes" cargo +nightly build
+
+# Generate LLVM time trace (viewable in chrome://tracing):
+RUSTFLAGS="-Zllvm-time-trace" cargo +nightly build
+```
+
+### Randomize Layout (For Testing)
+
+```bash
+# Randomize struct field layout (to catch layout-dependent bugs):
+RUSTFLAGS="-Zrandomize-layout" cargo +nightly build
+
+# With a specific seed (reproducible):
+RUSTFLAGS="-Zrandomize-layout -Zlayout-seed=42" cargo +nightly build
+```
+
+### Quick Reference Card
+
+```bash
+# Layout inspection:
+-Zprint-type-sizes              # Print size/alignment of all types
+
+# IR dumps:
+-Zunpretty=expanded             # Expanded macros
+-Zunpretty=hir,typed            # HIR with types
+-Zunpretty=mir                  # MIR
+--emit=llvm-ir                  # LLVM IR
+--emit=asm                      # Assembly
+
+# MIR debugging:
+-Zdump-mir=<selector>           # Dump MIR to files
+-Zmir-opt-level=<0-4>           # MIR optimization level
+-Zmir-enable-passes=+X,-Y      # Toggle specific MIR passes
+-Zvalidate-mir                  # Validate MIR after each pass
+
+# LLVM debugging:
+-C llvm-args=<args>             # Pass args to LLVM
+-Zprint-llvm-passes             # Print LLVM passes
+-Ztime-llvm-passes              # Time LLVM passes
+
+# Logging:
+RUSTC_LOG=<filters>             # Internal debug logging
+
+# Other:
+-Ztime-passes                   # Time each compiler pass
+-Zprint-mono-items              # Print monomorphization items
+-Zrandomize-layout              # Randomize struct layout
+```
+
+---
+
+## 11.5 Modifying the Standard Library
+
+You don't always need to modify the compiler itself. Sometimes you want to
+change `core`, `alloc`, or `std`.
+
+### Method 1: Build from Source (Full Control)
+
+If you've already set up the compiler build (Section 11.1):
+
+```bash
+# Edit the standard library source:
+vim library/std/src/collections/hash_map.rs
+
+# Rebuild just the library (fast):
+./x build library
+
+# Your linked toolchain now has the modified std.
+# Test it:
+cargo +stage1 build  # Uses your modified standard library
+```
+
+### Method 2: `-Z build-std` (No Compiler Build Required)
+
+Cargo can rebuild the standard library from source without building the whole
+compiler:
+
+```bash
+# Install the rust-src component:
+rustup component add rust-src --toolchain nightly
+
+# Build your project with a recompiled std:
+cargo +nightly build -Z build-std
+
+# Build only core and alloc (for no_std targets):
+cargo +nightly build -Z build-std=core,alloc --target thumbv7em-none-eabihf
+```
+
+### Patching std with `-Z build-std`
+
+To actually modify the std source:
+
+```bash
+# Find where rustup stores the source:
+rustc +nightly --print sysroot
+# e.g., /home/user/.rustup/toolchains/nightly-x86_64-unknown-linux-gnu/
+
+# The source is at:
+# <sysroot>/lib/rustlib/src/rust/library/
+
+# Edit it (you may want to copy it first):
+cp -r $(rustc +nightly --print sysroot)/lib/rustlib/src/rust/library /tmp/my-std
+vim /tmp/my-std/std/src/lib.rs
+
+# Point cargo at your modified source:
+# In .cargo/config.toml:
+# [unstable]
+# build-std = ["std"]
+#
+# [env]
+# __CARGO_TESTS_ONLY_SRC_ROOT = "/tmp/my-std/../"
+```
+
+A simpler approach: clone the rust repo, modify `library/`, build with
+`./x build library`, and use the linked toolchain.
+
+### What You Can Do
+
+With a modified standard library, you can:
+
+- Add new methods to existing types
+- Modify collection implementations
+- Change the default allocator behavior
+- Add debug instrumentation
+- Prototype new APIs before upstreaming
+- Test performance changes to core algorithms
+
+### Running Standard Library Tests
+
+```bash
+# Test the standard library:
+./x test library/std
+
+# Test a specific module:
+./x test library/core --test-args "num::tests"
+
+# Test alloc:
+./x test library/alloc
+```
+
+---
+
+## 11.6 Writing a Custom Lint Pass
+
+You can add your own compiler warnings by writing a lint pass. There are two
+approaches: adding to rustc itself, or building a tool like Clippy.
+
+### Approach 1: Adding a Lint to Clippy (Recommended)
+
+Clippy is the standard place for application-level lints. It's easier to add
+lints here than to the compiler itself.
+
+```bash
+# From the rust repo root:
+cd src/tools/clippy
+
+# Use the lint creation helper:
+cargo dev new_lint --name my_custom_lint --pass late --category correctness
+```
+
+This creates a template in `clippy_lints/src/my_custom_lint.rs`:
+
+```rust
+use clippy_utils::diagnostics::span_lint;
+use rustc_hir::*;
+use rustc_lint::{LateContext, LateLintPass};
+use rustc_session::declare_lint_pass;
+
+declare_clippy_lint! {
+    /// ### What it does
+    /// Describe what this lint checks for.
+    ///
+    /// ### Why is this bad?
+    /// Explain why the detected pattern is problematic.
+    ///
+    /// ### Example
+    /// ```rust
+    /// // Bad:
+    /// let x = bad_pattern();
+    ///
+    /// // Good:
+    /// let x = good_pattern();
+    /// ```
+    #[clippy::version = "1.XX.0"]
+    pub MY_CUSTOM_LINT,
+    correctness,
+    "description of what the lint detects"
+}
+
+declare_lint_pass!(MyCustomLint => [MY_CUSTOM_LINT]);
+
+impl<'tcx> LateLintPass<'tcx> for MyCustomLint {
+    fn check_expr(&mut self, cx: &LateContext<'tcx>, expr: &'tcx Expr<'_>) {
+        // Your lint logic here.
+        // Example: warn on any use of `unwrap()`:
+        if let ExprKind::MethodCall(method, receiver, args, span) = &expr.kind {
+            if method.ident.name.as_str() == "unwrap" {
+                span_lint(
+                    cx,
+                    MY_CUSTOM_LINT,
+                    *span,
+                    "consider using `expect()` instead of `unwrap()`",
+                );
+            }
+        }
+    }
+}
+```
+
+### Approach 2: Adding a Lint to the Compiler
+
+For lints that belong in the compiler itself (language-level concerns):
+
+**Step 1:** Define the lint in the appropriate module under
+`compiler/rustc_lint/src/`. For example, to add a type-related lint, edit
+`compiler/rustc_lint/src/types.rs`:
+
+```rust
+declare_lint! {
+    /// The `my_new_lint` lint detects [something].
+    ///
+    /// ### Example
+    ///
+    /// ```rust
+    /// // code that triggers the lint
+    /// ```
+    ///
+    /// ### Explanation
+    ///
+    /// [Why this is worth warning about]
+    pub MY_NEW_LINT,
+    Warn,  // Default level: Allow, Warn, Deny, or Forbid
+    "description of the lint"
+}
+```
+
+**Step 2:** Create a lint pass struct and implement the appropriate trait:
+
+```rust
+// For lints that need type information (most lints):
+pub struct MyNewLint;
+
+impl_lint_pass!(MyNewLint => [MY_NEW_LINT]);
+
+impl<'tcx> LateLintPass<'tcx> for MyNewLint {
+    fn check_item(&mut self, cx: &LateContext<'tcx>, item: &'tcx hir::Item<'tcx>) {
+        // Lint logic here
+        // cx gives you access to type information via cx.tcx
+    }
+}
+```
+
+Available `check_*` methods for **late** (type-aware) lint passes:
+
+```rust
+fn check_body(&mut self, cx: &LateContext<'tcx>, body: &'tcx Body<'tcx>);
+fn check_crate(&mut self, cx: &LateContext<'tcx>);
+fn check_item(&mut self, cx: &LateContext<'tcx>, item: &'tcx Item<'tcx>);
+fn check_expr(&mut self, cx: &LateContext<'tcx>, expr: &'tcx Expr<'tcx>);
+fn check_fn(&mut self, cx: &LateContext<'tcx>, kind: FnKind<'tcx>, ...);
+fn check_stmt(&mut self, cx: &LateContext<'tcx>, stmt: &'tcx Stmt<'tcx>);
+fn check_pat(&mut self, cx: &LateContext<'tcx>, pat: &'tcx Pat<'tcx>);
+fn check_ty(&mut self, cx: &LateContext<'tcx>, ty: &'tcx hir::Ty<'tcx>);
+fn check_struct_def(&mut self, cx: &LateContext<'tcx>, ...);
+fn check_variant(&mut self, cx: &LateContext<'tcx>, ...);
+fn check_impl_item(&mut self, cx: &LateContext<'tcx>, ...);
+fn check_trait_item(&mut self, cx: &LateContext<'tcx>, ...);
+// ... and more
+```
+
+For **early** (AST-level, before type checking) lint passes, use
+`EarlyLintPass` with similar `check_*` methods that take AST types instead
+of HIR types.
+
+**Step 3:** Register the pass in `compiler/rustc_lint/src/lib.rs`:
+
+Add your pass to the appropriate combined pass macro:
+
+```rust
+late_lint_methods!(
+    declare_combined_late_lint_pass,
+    [
+        BuiltinCombinedModuleLateLintPass,
+        [
+            // ... existing passes ...
+            MyNewLint: MyNewLint,     // Add your pass here
+        ]
+    ]
+);
+```
+
+**Step 4:** Rebuild and test:
+
+```bash
+./x build library
+./x test tests/ui/lint/my_new_lint.rs
+```
+
+### Lint Levels
+
+When declaring a lint, you choose its default severity:
+
+| Level | Meaning |
+|-------|---------|
+| `Allow` | Off by default, user must opt-in with `#[warn(my_lint)]` |
+| `Warn` | On by default, produces a warning |
+| `Deny` | On by default, produces a hard error |
+| `Forbid` | Always an error, cannot be suppressed |
+
+Users control lint levels with:
+
+```rust
+#[allow(my_lint)]        // Suppress
+#[warn(my_lint)]         // Show warning
+#[deny(my_lint)]         // Make it an error
+#[forbid(my_lint)]       // Error, can't be overridden
+```
+
+---
+
+## 11.7 Building a Tool on Top of rustc (Like Clippy or Miri)
+
+The Rust compiler is designed to be used as a library. Tools like Clippy,
+Miri, and rust-analyzer demonstrate this. Here's how to build your own.
+
+### The Architecture
+
+Your tool is a Rust binary that:
+
+1. Links to `rustc_driver` (the compiler's main entry point)
+2. Implements the `Callbacks` trait to hook into compilation
+3. Calls `rustc_driver::run_compiler()` with your callbacks
+
+```
+Your Tool Binary
+    │
+    ├── main() parses args
+    ├── Creates MyCallbacks struct
+    └── Calls rustc_driver::run_compiler(args, &mut callbacks)
+            │
+            ├── Compiler parses code
+            ├── Calls callbacks.config()         ← you configure here
+            ├── Compiler expands macros
+            ├── Calls callbacks.after_expansion() ← you can inspect AST
+            ├── Compiler type-checks
+            ├── Calls callbacks.after_analysis()  ← you get full TyCtxt
+            │   └── Your tool does its work here
+            └── Compiler generates code (or stops if you say so)
+```
+
+### The Callbacks Trait
+
+From `compiler/rustc_driver_impl/src/lib.rs`:
+
+```rust
+pub trait Callbacks {
+    /// Called before creating the compiler. Configure it here.
+    fn config(&mut self, config: &mut interface::Config) {}
+
+    /// Called after parsing the crate root (submodules not yet parsed).
+    fn after_crate_root_parsing(
+        &mut self,
+        compiler: &interface::Compiler,
+        krate: &mut ast::Crate,
+    ) -> Compilation {
+        Compilation::Continue
+    }
+
+    /// Called after macro expansion.
+    fn after_expansion<'tcx>(
+        &mut self,
+        compiler: &interface::Compiler,
+        tcx: TyCtxt<'tcx>,
+    ) -> Compilation {
+        Compilation::Continue
+    }
+
+    /// Called after type checking and analysis. Most tools hook in here.
+    fn after_analysis<'tcx>(
+        &mut self,
+        compiler: &interface::Compiler,
+        tcx: TyCtxt<'tcx>,
+    ) -> Compilation {
+        Compilation::Continue
+    }
+}
+```
+
+Return `Compilation::Continue` to let the compiler continue to codegen, or
+`Compilation::Stop` to halt (like Miri does, since it interprets rather than
+compiles).
+
+### Example: A Minimal Analysis Tool
+
+```rust
+// my_tool/src/main.rs
+#![feature(rustc_private)]
+
+extern crate rustc_driver;
+extern crate rustc_interface;
+extern crate rustc_middle;
+extern crate rustc_hir;
+
+use rustc_driver::Callbacks;
+use rustc_interface::interface;
+use rustc_middle::ty::TyCtxt;
+
+struct MyTool;
+
+impl Callbacks for MyTool {
+    fn after_analysis<'tcx>(
+        &mut self,
+        _compiler: &interface::Compiler,
+        tcx: TyCtxt<'tcx>,
+    ) -> rustc_driver::Compilation {
+        // Walk all items in the crate
+        for item_id in tcx.hir_free_items() {
+            let item = tcx.hir_item(item_id);
+            if let rustc_hir::ItemKind::Fn { .. } = item.kind {
+                let name = item.ident.name;
+                let def_id = item.owner_id.def_id;
+                let ty = tcx.type_of(def_id).skip_binder();
+                println!("Function: {} with type: {:?}", name, ty);
+            }
+        }
+
+        rustc_driver::Compilation::Continue
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let mut callbacks = MyTool;
+    rustc_driver::run_compiler(&args, &mut callbacks);
+}
+```
+
+### Example: Registering Custom Lints (Like Clippy)
+
+```rust
+struct MyLinter;
+
+impl Callbacks for MyLinter {
+    fn config(&mut self, config: &mut interface::Config) {
+        // Register custom lints at configuration time
+        config.register_lints = Some(Box::new(|_sess, lint_store| {
+            lint_store.register_lints(&[&MY_CUSTOM_LINT]);
+            lint_store.register_late_pass(|_tcx| {
+                Box::new(MyCustomLintPass)
+            });
+        }));
+    }
+}
+```
+
+### Example: A Custom Interpreter (Like Miri)
+
+```rust
+struct MyInterpreter {
+    // configuration
+}
+
+impl Callbacks for MyInterpreter {
+    fn config(&mut self, config: &mut interface::Config) {
+        // Use a dummy codegen backend -- we won't generate code
+        config.make_codegen_backend = Some(Box::new(|_, _| {
+            Box::new(DummyCodegenBackend)
+        }));
+    }
+
+    fn after_analysis<'tcx>(
+        &mut self,
+        _compiler: &interface::Compiler,
+        tcx: TyCtxt<'tcx>,
+    ) -> rustc_driver::Compilation {
+        // Find the entry point
+        let (entry_def_id, _) = tcx.entry_fn(()).unwrap();
+
+        // Get the MIR for the entry function
+        let mir = tcx.optimized_mir(entry_def_id);
+
+        // Interpret the MIR (your custom logic here)
+        interpret_mir(tcx, mir);
+
+        // Don't continue to codegen
+        rustc_driver::Compilation::Stop
+    }
+}
+```
+
+### What `TyCtxt` Gives You
+
+The `TyCtxt<'tcx>` handle (short for "type context") is your gateway to
+everything the compiler knows. Through it you can:
+
+```rust
+fn explore(tcx: TyCtxt<'_>) {
+    // Get the type of any definition:
+    let ty = tcx.type_of(def_id);
+
+    // Get the MIR for a function:
+    let mir = tcx.optimized_mir(def_id);
+
+    // Walk the HIR:
+    for item_id in tcx.hir_free_items() { /* ... */ }
+
+    // Resolve trait implementations:
+    let impls = tcx.all_impls(trait_def_id);
+
+    // Query layout:
+    let layout = tcx.layout_of(param_env_and_ty);
+
+    // Get the crate's entire type tree, call graph, etc.
+}
+```
+
+### Building Your Tool
+
+Your `Cargo.toml` needs to reference rustc's crates:
+
+```toml
+[package]
+name = "my-tool"
+
+[dependencies]
+# These come from the nightly sysroot, not crates.io
+# You need to build with the nightly toolchain
+```
+
+Build with:
+
+```bash
+# Point to the sysroot so cargo can find rustc crates:
+cargo +nightly build
+```
+
+You'll also need `#![feature(rustc_private)]` to use the compiler's internal
+crates.
+
+---
+
+## 11.8 Debugging MIR Transformations
+
+MIR (Mid-level Intermediate Representation) is where most of the compiler's
+interesting work happens: borrow checking, optimization, and codegen
+preparation. Here's how to see exactly what each pass does.
+
+### Viewing MIR Before and After a Specific Pass
+
+```bash
+# Dump MIR for function `process` before and after the Inline pass:
+RUSTFLAGS="-Zdump-mir='process & Inline'" cargo +nightly build
+
+# The dump directory will contain files like:
+# mir_dump/my_crate.process.003-000.Inline.before.mir
+# mir_dump/my_crate.process.003-000.Inline.after.mir
+```
+
+Compare them:
+
+```bash
+diff mir_dump/*.Inline.before.mir mir_dump/*.Inline.after.mir
+```
+
+### Validating MIR Correctness
+
+```bash
+# Validate MIR after every transformation (catches compiler bugs):
+RUSTFLAGS="-Zvalidate-mir" cargo +nightly build
+
+# Even more aggressive: lint MIR for common mistakes:
+RUSTFLAGS="-Zlint-mir" cargo +nightly build
+```
+
+### Understanding MIR Syntax
+
+A MIR dump looks like this:
+
+```
+fn process(_1: &[u32]) -> u32 {
+    debug input => _1;
+    let mut _0: u32;         // return place
+    let _2: u32;
+    let mut _3: usize;
+
+    bb0: {
+        _3 = Len((*_1));    // Get slice length
+        _2 = (*_1)[_3];     // Index into slice
+        _0 = Add(_2, const 1_u32);  // Add 1
+        return;
+    }
+}
+```
+
+Key elements:
+- `_0` is always the return place
+- `_1`, `_2`, ... are local variables
+- `bb0`, `bb1`, ... are basic blocks
+- Statements end with `;`
+- The last statement in a block is a *terminator* (return, goto, call, etc.)
+
+### Bisecting MIR Optimization Passes
+
+If an optimization introduces a bug, you can binary-search for it:
+
+```bash
+# Only run the first N MIR optimization passes:
+RUSTFLAGS="-Zmir-opt-bisect-limit=10" cargo +nightly build
+# Try different values of N to find which pass introduces the bug.
+```
+
+### A Practical Debugging Workflow
+
+Suppose a function produces wrong results at optimization level 2 but works at
+level 0:
+
+```bash
+# Step 1: Confirm it works at opt-level 0
+RUSTFLAGS="-Zmir-opt-level=0" cargo +nightly test
+
+# Step 2: Confirm it fails at opt-level 2
+RUSTFLAGS="-Zmir-opt-level=2" cargo +nightly test
+
+# Step 3: Dump the MIR for the broken function at both levels
+RUSTFLAGS="-Zmir-opt-level=0 -Zdump-mir=broken_function" \
+    cargo +nightly build
+mv mir_dump mir_dump_opt0
+
+RUSTFLAGS="-Zmir-opt-level=2 -Zdump-mir=broken_function" \
+    cargo +nightly build
+mv mir_dump mir_dump_opt2
+
+# Step 4: Diff the final MIR
+diff mir_dump_opt0/*after.mir mir_dump_opt2/*after.mir
+
+# Step 5: Find which pass introduced the difference
+RUSTFLAGS="-Zmir-opt-bisect-limit=5 -Zdump-mir=broken_function" \
+    cargo +nightly build
+# Adjust the limit until you find the culprit pass
+```
+
+### NLL and Borrow Checker Debugging
+
+```bash
+# Dump NLL (Non-Lexical Lifetime) analysis facts:
+RUSTFLAGS="-Znll-facts" cargo +nightly build
+ls nll-facts/
+
+# Change the dump directory:
+RUSTFLAGS="-Znll-facts -Znll-facts-dir=/tmp/nll" cargo +nightly build
+
+# Use the Polonius borrow checker (experimental alternative):
+RUSTFLAGS="-Zpolonius=next" cargo +nightly build
+```
+
+### Constant Evaluation Debugging
+
+```bash
+# Get backtraces from compile-time function evaluation:
+RUSTC_CTFE_BACKTRACE=immediate cargo +nightly build
+
+# This shows where const-eval panics or hits errors,
+# useful for debugging const fn or const generics issues.
+```
+
+---
+
+## 11.9 Profiling the Compiler Itself
+
+When compilation is slow, you can profile the compiler to find bottlenecks.
+
+### Time Each Compiler Pass
+
+```bash
+# Print time spent in each pass:
+RUSTFLAGS="-Ztime-passes" cargo +nightly build
+
+# Output (example):
+#   time:   0.012; rss:   67MB   parse_crate
+#   time:   0.108; rss:  120MB   expand_crate
+#   time:   0.453; rss:  208MB   type_check_crate
+#   time:   1.204; rss:  356MB   LLVM_passes
+#   time:   0.892; rss:  356MB   link_crate
+```
+
+### JSON Format (For Tooling)
+
+```bash
+RUSTFLAGS="-Ztime-passes -Ztime-passes-format=json" cargo +nightly build 2> passes.json
+```
+
+### Self-Profiling (Detailed)
+
+The self-profiler records fine-grained events:
+
+```bash
+# Generate profiling data:
+RUSTFLAGS="-Zself-profile=my_profile" cargo +nightly build
+
+# This creates:
+#   my_profile.events
+#   my_profile.string_data
+#   my_profile.string_index
+
+# Analyze with measureme tools:
+cargo install measureme
+
+# Summary of time spent:
+summarize my_profile
+
+# Generate a Chrome-compatible trace:
+crox my_profile
+# Open chrome://tracing and load the generated JSON
+
+# Flamegraph:
+flamegraph my_profile
+```
+
+### Profile with Hardware Counters
+
+```bash
+# Count instructions instead of wall time (more deterministic):
+RUSTFLAGS="-Zself-profile=prof -Zself-profile-counter=instructions:u" \
+    cargo +nightly build
+```
+
+### LLVM Time Trace
+
+```bash
+# Generate LLVM's own time trace (per-function optimization time):
+RUSTFLAGS="-Zllvm-time-trace" cargo +nightly build
+
+# Look for chrome_profiler.json in the output directory
+# Open it in chrome://tracing
+```
+
+### Macro Expansion Statistics
+
+```bash
+# See which macros expand the most:
+RUSTFLAGS="-Zmacro-stats" cargo +nightly build
+
+# Output includes expansion counts and sizes per macro
+```
+
+### Print Codegen Statistics
+
+```bash
+# Monomorphization statistics:
+RUSTFLAGS="-Zprint-mono-items=lazy" cargo +nightly build 2>&1 | \
+    sort | uniq -c | sort -rn | head -20
+
+# Codegen unit information:
+RUSTFLAGS="-Zprint-codegen-stats" cargo +nightly build
+```
+
+### Input Statistics
+
+```bash
+# How large is your crate's AST/HIR?
+RUSTFLAGS="-Zinput-stats" cargo +nightly build
+```
+
+### Incremental Compilation Analysis
+
+```bash
+# See what's being reused and what's rebuilt:
+RUSTFLAGS="-Zincremental-info" cargo +nightly build
+
+# Verify incremental compilation hashes:
+RUSTFLAGS="-Zincremental-verify-ich" cargo +nightly build
+
+# Dump the dependency graph:
+RUSTFLAGS="-Zdump-dep-graph" cargo +nightly build
+# Produces /tmp/dep_graph.gv -- view with graphviz
+```
+
+### A Practical Profiling Workflow
+
+```bash
+# 1. Get a high-level picture:
+RUSTFLAGS="-Ztime-passes" cargo +nightly build 2>&1 | tail -20
+
+# 2. If LLVM is slow, find which functions:
+RUSTFLAGS="-Zllvm-time-trace" cargo +nightly build
+
+# 3. If type-checking is slow, profile queries:
+RUSTFLAGS="-Zself-profile=prof" cargo +nightly build
+summarize prof | head -30
+
+# 4. If monomorphization is slow, check for explosion:
+RUSTFLAGS="-Zdump-mono-stats=mono.txt -Zprint-mono-items=lazy" \
+    cargo +nightly build
+sort -t$'\t' -k2 -rn mono.txt | head -20
+
+# 5. If macros are slow:
+RUSTFLAGS="-Zmacro-stats" cargo +nightly build
+```
 
 ---
 
