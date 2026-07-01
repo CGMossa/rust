@@ -1,250 +1,128 @@
-# Plan: Add Unwinding Completion Hook to Rust
+# Working on rust-lang/rust
 
-## Overview
+This is the main Rust repo: the compiler (`compiler/`), standard library
+(`library/`), tools + docs (`src/`), and the test suites (`tests/`). It's one
+giant cargo workspace, but **you almost never invoke `cargo` directly** — the
+build system is `./x` (a wrapper over `x.py`). Use `cargo` only inside
+standalone tools (e.g. `src/tools/rust-analyzer`) that say so.
 
-Add a global hook that runs **after** all Rust cleanup (drops) during panic unwinding completes. The hook allows an FFI function to take control of the program after Rust has properly deallocated its resources.
+The full contributor manual is in-tree at `src/doc/rustc-dev-guide/src/`
+(the [rustc-dev-guide]). This file is the distilled operating cheat-sheet.
 
-## Use Case
+[rustc-dev-guide]: https://rustc-dev-guide.rust-lang.org/
 
-Run an FFI function that never returns (`-> !`) at the end of unwinding, so that:
-1. Rust properly deallocates all resources (no memory leaks)
-2. The FFI function takes control of the program
+## The `./x` build system
 
-## Implementation Steps
+`./x <subcommand> [paths] [flags]`. Path suffixes are accepted, so
+`./x build std` == `./x build library/std`, and `./x test tidy` works.
 
-### Step 1: Add `UnwindCompletionInfo` struct in `library/std/src/panic.rs`
+| Command | Use |
+| --- | --- |
+| `./x check` | Fast "does it compile?" — no codegen. First thing to run after edits. |
+| `./x build <path>` | Build a component (e.g. `./x build library`, `./x build rustc`). |
+| `./x test <path>` | Run a test suite (see Testing). |
+| `./x fmt` | Format everything (uses the pinned rustfmt). |
+| `./x doc <path> --open` | Build & open docs. |
+| `./x clean` | Nuke `build/` **without** rebuilding LLVM (prefer over `rm -rf build`). |
 
-Add after line ~47 (after `PanicHookInfo`):
+### Stages (the thing that trips everyone up)
 
-```rust
-/// A struct providing information about a completed unwind operation.
-///
-/// This is passed to hooks registered with [`set_unwind_hook`].
-#[unstable(feature = "unwind_completion_hook", issue = "none")]
-#[non_exhaustive]
-#[derive(Debug)]
-pub struct UnwindCompletionInfo<'a> {
-    payload: &'a (dyn Any + Send),
-    was_caught: bool,
-}
+Bootstrap is staged: **stage0** = the downloaded beta compiler; **stage1** =
+built by stage0 (this is what you normally test with); **stage2** = built by
+stage1 (what CI ships, rarely needed locally).
 
-impl<'a> UnwindCompletionInfo<'a> {
-    #[inline]
-    pub(crate) fn new(payload: &'a (dyn Any + Send), was_caught: bool) -> Self {
-        UnwindCompletionInfo { payload, was_caught }
-    }
+- Compiler changes → `./x build` / `./x test` default to producing/using stage1.
+- **std/library changes → run with `--stage 0`** for the fast path
+  (`./x test --stage 0 library/std`). Stage 1 std requires building a stage1
+  compiler first.
+- `./x test` with **no path builds stage1 and runs the *entire* suite** (tests/,
+  library/, compiler/, tools/) — minutes-to-hours. Never do this to check one
+  thing; always pass a path.
 
-    /// Returns the payload associated with the panic.
-    #[must_use]
-    #[inline]
-    #[unstable(feature = "unwind_completion_hook", issue = "none")]
-    pub fn payload(&self) -> &(dyn Any + Send) {
-        self.payload
-    }
+### Fast iteration
 
-    /// Returns whether the unwind was caught by `catch_unwind`.
-    ///
-    /// Returns `true` if caught, `false` if the panic reached thread termination.
-    #[must_use]
-    #[inline]
-    #[unstable(feature = "unwind_completion_hook", issue = "none")]
-    pub fn was_caught(&self) -> bool {
-        self.was_caught
-    }
-}
-```
+- `./x check` on save is usually all you need while refactoring.
+- `--keep-stage-std=1` reuses the existing std build to skip its rebuild
+  (`./x build library --keep-stage-std=1`). If you get weird ICEs, drop the flag
+  and rebuild — it's a deliberate cache bypass.
+- `--incremental` (or `[rust] incremental=true` in `bootstrap.toml`) speeds up
+  rebuilds at the cost of disk.
+- Narrow tests with a path and/or `--test-args <substring>`.
 
-### Step 2: Add hook storage in `library/std/src/panicking.rs`
+## This checkout's config
 
-Add after the existing `HOOK` static (around line 103):
+`bootstrap.toml` here sets `profile = "library"`, `rust.download-rustc =
+"if-unchanged"`, `build.submodules = false`, `build.docs = false`. Implications:
 
-```rust
-enum UnwindHook {
-    Default,
-    Custom(Box<dyn Fn(&crate::panic::UnwindCompletionInfo<'_>) + 'static + Sync + Send>),
-}
+- **`download-rustc`**: if you *haven't* touched `compiler/`, bootstrap downloads
+  a prebuilt compiler instead of building rustc — big time save for std/tool work.
+- **Known caveat**: `./x test library/std` is broken while `download-rustc` is
+  active (rust#142505). Workaround: `./x test library/std --set
+  rust.download-rustc=false` (this forces a stage1 compiler build).
+- `submodules = false` → you manage submodule checkouts yourself (see below).
 
-impl UnwindHook {
-    fn into_box(self) -> Box<dyn Fn(&crate::panic::UnwindCompletionInfo<'_>) + 'static + Sync + Send> {
-        match self {
-            UnwindHook::Default => Box::new(|_| {}),
-            UnwindHook::Custom(hook) => hook,
-        }
-    }
-}
+## Repo layout
 
-impl Default for UnwindHook {
-    fn default() -> UnwindHook {
-        UnwindHook::Default
-    }
-}
-
-static UNWIND_HOOK: RwLock<UnwindHook> = RwLock::new(UnwindHook::Default);
-```
-
-### Step 3: Add `set_unwind_hook` and `take_unwind_hook` in `library/std/src/panicking.rs`
-
-Add after `update_hook` function (around line 244):
-
-```rust
-/// Registers a hook to be called when unwinding completes.
-///
-/// The hook is invoked **after** all destructors have executed during unwinding,
-/// just before `catch_unwind` returns or the thread terminates.
-///
-/// If the hook function diverges (never returns), it takes control of the program.
-/// This is useful for handing off to an FFI function after Rust cleanup.
-///
-/// # Panics
-///
-/// Panics if called from a panicking thread.
-#[unstable(feature = "unwind_completion_hook", issue = "none")]
-pub fn set_unwind_hook(hook: Box<dyn Fn(&crate::panic::UnwindCompletionInfo<'_>) + 'static + Sync + Send>) {
-    if thread::panicking() {
-        panic!("cannot modify the unwind hook from a panicking thread");
-    }
-
-    let new = UnwindHook::Custom(hook);
-    let mut hook = UNWIND_HOOK.write().unwrap_or_else(PoisonError::into_inner);
-    let old = mem::replace(&mut *hook, new);
-    drop(hook);
-    drop(old);
-}
-
-/// Unregisters the current unwind completion hook, returning it.
-#[must_use]
-#[unstable(feature = "unwind_completion_hook", issue = "none")]
-pub fn take_unwind_hook() -> Box<dyn Fn(&crate::panic::UnwindCompletionInfo<'_>) + 'static + Sync + Send> {
-    if thread::panicking() {
-        panic!("cannot modify the unwind hook from a panicking thread");
-    }
-
-    let mut hook = UNWIND_HOOK.write();
-    let old_hook = mem::take(&mut *hook);
-    drop(hook);
-
-    old_hook.into_box()
-}
-```
-
-### Step 4: Add `invoke_unwind_hook` helper in `library/std/src/panicking.rs`
-
-Add near the hook functions:
-
-```rust
-/// Invokes the unwind completion hook if one is registered.
-/// This runs after all cleanup has completed.
-pub(crate) fn invoke_unwind_hook(payload: &(dyn Any + Send), was_caught: bool) {
-    let hook = UNWIND_HOOK.read();
-    match *hook {
-        UnwindHook::Default => {}
-        UnwindHook::Custom(ref f) => {
-            let info = crate::panic::UnwindCompletionInfo::new(payload, was_caught);
-            f(&info);
-        }
-    }
-}
-```
-
-### Step 5: Modify `cleanup()` in `library/std/src/panicking.rs`
-
-Convert the raw panic payload pointer into a `Box`, and invoke the hook in the
-`catch_unwind` error path (outside the intrinsic's `#[rustc_nounwind]` catch callback):
-
-```rust
-#[cold]
-#[optimize(size)]
-unsafe fn cleanup(payload: *mut u8) -> Box<dyn Any + Send + 'static> {
-    unsafe { Box::from_raw(__rust_panic_cleanup(payload)) }
-}
-```
-
-### Step 6: Wire `panic_abort` to call the hook
-
-Expose a `std::rt` symbol that the `panic_abort` runtime can call before aborting:
-
-```rust
-// This function is called by the panic_abort runtime before aborting
-// to invoke the unwind completion hook with the panic payload.
-#[cfg(not(test))]
-#[rustc_std_internal_symbol]
-#[allow(improper_ctypes_definitions)]
-fn __rust_invoke_unwind_hook(payload: &mut dyn core::panic::PanicPayload) {
-    crate::panicking::invoke_unwind_hook_panic_payload(payload, false);
-}
-```
-
-### Step 7: Re-export from `library/std/src/panic.rs`
-
-Add re-exports after the existing ones:
-
-```rust
-#[unstable(feature = "unwind_completion_hook", issue = "none")]
-pub use crate::panicking::{set_unwind_hook, take_unwind_hook};
-```
-
-### Step 8: Add feature gate
-
-No additional compiler feature list entry is required for this: it’s a **library feature**
-defined by `#[unstable(feature = "unwind_completion_hook", ..)]` in `std`.
-
-## Files to Modify
-
-| File | Changes |
-|------|---------|
-| `library/std/src/panic.rs` | Add `UnwindCompletionInfo` struct, re-export hook functions |
-| `library/std/src/panicking.rs` | Add `UNWIND_HOOK`, `UnwindHook` enum, `set_unwind_hook`, `take_unwind_hook`, `invoke_unwind_hook`, modify `cleanup()` |
-| `library/std/src/rt.rs` | Expose `__rust_invoke_unwind_hook` for `panic_abort` |
-
-## Edge Cases
-
-| Scenario | Behavior |
-|----------|----------|
-| Hook panics | Will cause double-panic → abort |
-| Hook never returns (`-> !`) | Program continues in FFI, never returns to Rust |
-| `panic=abort` mode | Hook called before abort; destructors do not run |
-| No hook registered | No-op (default behavior) |
-| Multiple threads panic | Each thread's unwind calls the hook independently |
-
-## Example Usage
-
-```rust
-#![feature(unwind_completion_hook)]
-use std::panic;
-
-extern "C" {
-    fn take_control() -> !;
-}
-
-fn main() {
-    panic::set_unwind_hook(Box::new(|info| {
-        println!("Rust cleanup complete, handing off to FFI...");
-        // All Rust resources have been dropped at this point
-        unsafe { take_control(); }
-    }));
-
-    panic!("trigger unwind");
-}
-```
+- `compiler/` — ~75 `rustc_*` crates. Entry: `rustc` (binary) → `rustc_driver` →
+  `rustc_interface` → everything. `rustc_middle` holds the central data
+  structures; `rustc_span`/`rustc_data_structures`/`rustc_errors` are the
+  low-level foundations. `cargo tree -p rustc_driver` shows the real graph.
+- `library/` — `core`, `alloc`, `std`, `proc_macro`, `test`, plus runtime bits
+  (`backtrace`, `unwind`, `panic_*`, `rtstartup`). Several are submodules.
+- `tests/` — compiler test suites (see Testing). Not cargo tests.
+- `src/` — `rustdoc`, `bootstrap` (the build system itself), `tools/` (clippy,
+  miri, rustfmt, rust-analyzer, cargo, …), and `doc/` (the books & dev-guide).
+- `compiler/rustc_target/src/spec/` — target definitions (e.g. the
+  `windows_gnu` base this branch edits).
 
 ## Testing
 
-Add tests in `library/std/src/panic/tests.rs` or a new test file:
+Test suites live under `tests/`; the big one is `tests/ui`. Run a subset:
 
-```rust
-#[test]
-fn test_unwind_hook_called_on_catch() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    static CALLED: AtomicBool = AtomicBool::new(false);
-
-    panic::set_unwind_hook(Box::new(|info| {
-        assert!(info.was_caught());
-        CALLED.store(true, Ordering::SeqCst);
-    }));
-
-    let _ = panic::catch_unwind(|| panic!("test"));
-
-    assert!(CALLED.load(Ordering::SeqCst));
-    let _ = panic::take_unwind_hook();
-}
+```bash
+./x test tests/ui                        # whole UI suite
+./x test tests/ui/panics                 # one subdir
+./x test tests/ui/panics/foo.rs          # one file
+./x test tests/ui --test-args issue-1234 # filter by substring
+./x test --stage 0 library/std           # std unit/integration tests
+./x test tidy                            # style/lint checks (fast, run before pushing)
 ```
+
+- UI tests compare compiler output against committed `.stderr`/`.stdout` files.
+  When your change alters diagnostics, **regenerate them with `--bless`**:
+  `./x test tests/ui/... --bless`, then review the diff — a blessed file is only
+  correct if the new output is what you intended. (See the `/bless` skill.)
+- Results are cached; passing tests are skipped. Use `--force-rerun` if a change
+  isn't picked up.
+- `tidy` failures block CI. `./x test tidy --bless` fixes the auto-fixable ones.
+
+## Using the compiler you built
+
+```bash
+rustup toolchain link stage1 build/host/stage1
+rustc +stage1 -vV     # version ends in -dev → it's your local build
+cargo +stage1 build   # borrows cargo from your nightly/beta toolchain
+```
+
+The linked toolchain updates whenever you re-run `./x build`/`./x test`.
+
+## Submodules vs subtrees
+
+- **Submodules** (e.g. `library/backtrace`, `src/tools/cargo`, `src/llvm-project`
+  — see `.gitmodules`): changes belong in the *upstream* repo, not here. A dirty
+  submodule shows in `git status` as a commit-hash change; **don't stage a
+  submodule bump** unless you deliberately mean to update the pin. Reset with
+  `git -C library/backtrace checkout -- .` or
+  `git submodule update --init library/backtrace`.
+- **Subtrees** (e.g. clippy, rustfmt, miri, rust-analyzer): edited in-tree, but
+  prefer a PR to the subtree's own repo when the change doesn't need to land with
+  a compiler change. `src/tools/rust-analyzer/CLAUDE.md` has its own guidance.
+
+## Contribution norms
+
+- PRs target `main`; keep history rebased (no merge commits — CI flags them).
+- CI runs against current `main`, not your base — only rebase when you hit
+  conflicts or a maintainer asks.
+- **Disclose AI assistance** in commit messages / PR descriptions. Undisclosed
+  AI-assisted contributions may be rejected outright.
+- `@rustbot` and `@bors` drive review/merge; `./x test tidy` must pass.
