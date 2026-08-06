@@ -103,18 +103,19 @@ impl Hook {
 
 static HOOK: RwLock<Hook> = RwLock::new(Hook::Default);
 
-/// Distinguishes the runtime's own outermost catches from user
-/// `catch_unwind` calls, so the unwind completion hook can report whether a
-/// panic was actually recovered.
+/// Distinguishes the runtime's own catches from user `catch_unwind` calls,
+/// so the unwind completion hook can report whether a panic was actually
+/// recovered.
 #[derive(Copy, Clone)]
 pub(crate) enum CatchScope {
     /// A user-visible [`crate::panic::catch_unwind`]: the panic is recovered
     /// and the program continues.
     User,
-    /// The runtime's outermost catch at the root of a thread, of `main`, or
-    /// around runtime cleanup: unwinding has ended this thread's normal
-    /// execution.
-    ThreadRoot,
+    /// One of the runtime's own catches, which never recover the panic: the
+    /// outermost catch at the root of a thread, of `main`, or around runtime
+    /// cleanup, and internal suspend-and-rethrow catches (`thread::scope`,
+    /// TLS destructor cleanup) that unconditionally continue the unwind.
+    Runtime,
 }
 
 type UnwindHookFn = dyn Fn(&crate::panic::UnwindCompletionInfo<'_>) + 'static + Sync + Send;

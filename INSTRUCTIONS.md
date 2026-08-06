@@ -187,6 +187,7 @@ To rebuild after making changes:
 |----------|--------------|----------------|
 | `catch_unwind` catches panic | Yes (after unwinding) | `true` |
 | Uncaught panic (main or spawned thread terminates; payload still delivered to `join()`) | Yes (after unwinding, on the panicking thread) | `false` |
+| Runtime suspend-and-rethrow catch (`thread::scope` closure panic, TLS destructor cleanup) | Yes (unwind continues afterwards) | `false` |
 | `panic = "abort"` mode | Yes (before abort) | `false` |
 | `panic = "immediate-abort"` mode | Yes (before abort) | `false` |
 | `!can_unwind` (e.g., extern "C" panic) | Yes (before abort) | `false` |
@@ -194,10 +195,11 @@ To rebuild after making changes:
 | Hook never returns (`-> !`) | Program continues in hook | N/A |
 
 **Note:** `was_caught()` returns `true` only for user-level `catch_unwind` recoveries.
-`false` means the panic ended the thread's normal execution: the unwind reached the
-thread/main root (destructors ran), or the process aborts without unwinding (destructors
-did NOT run). One logical panic re-thrown with `resume_unwind` through several catch
-layers invokes the hook once per catch.
+`false` means this catch did not recover the panic: thread/main root (destructors ran),
+a runtime suspend-and-rethrow catch (unwind continues), or a non-unwinding abort
+(destructors did NOT run). One logical panic invokes the hook once per catch it unwinds
+into, `false` at every non-recovering catch and `true` if finally recovered — so a
+diverging handoff hook belongs in programs that don't intend to recover panics.
 
 ## Developer Instructions
 

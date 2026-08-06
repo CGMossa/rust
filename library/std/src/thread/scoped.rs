@@ -4,7 +4,7 @@ use super::current::current_or_unnamed;
 use super::lifecycle::{JoinInner, spawn_unchecked};
 use super::thread::Thread;
 use crate::marker::PhantomData;
-use crate::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use crate::panic::{AssertUnwindSafe, catch_unwind_runtime, resume_unwind};
 use crate::sync::Arc;
 use crate::sync::atomic::{Atomic, AtomicBool, AtomicUsize, Ordering};
 use crate::{fmt, io};
@@ -155,7 +155,9 @@ where
     };
 
     // Run `f`, but catch panics so we can make sure to wait for all the threads to join.
-    let result = catch_unwind(AssertUnwindSafe(|| f(&scope)));
+    // This is a suspend-and-rethrow catch, not a recovery: the unwind hook is told
+    // `was_caught == false` (see `catch_unwind_runtime`).
+    let result = catch_unwind_runtime(AssertUnwindSafe(|| f(&scope)));
 
     // Wait until all the threads are finished.
     while scope.data.num_running_threads.load(Ordering::Acquire) != 0 {

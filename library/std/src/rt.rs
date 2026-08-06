@@ -136,7 +136,7 @@ pub(crate) fn thread_cleanup() {
     // This function is run in situations where unwinding leads to an abort
     // (think `extern "C"` functions). Abort here instead so that we can
     // print a nice message.
-    panic::catch_unwind_root(|| {
+    panic::catch_unwind_runtime(|| {
         crate::thread::drop_current();
     })
     .unwrap_or_else(handle_rt_panic);
@@ -177,14 +177,14 @@ fn lang_start_internal(
     //
     // We use `catch_unwind` with `handle_rt_panic` instead of `abort_on_unwind` to make the error
     // in case of a panic a bit nicer.
-    panic::catch_unwind_root(move || {
+    panic::catch_unwind_runtime(move || {
         // SAFETY: Only called once during runtime initialization.
         unsafe { init(argc, argv, sigpipe) };
 
-        let ret_code = panic::catch_unwind_root(main).unwrap_or_else(move |payload| {
+        let ret_code = panic::catch_unwind_runtime(main).unwrap_or_else(move |payload| {
             // Carefully dispose of the panic payload.
             let payload = panic::AssertUnwindSafe(payload);
-            panic::catch_unwind_root(move || drop({ payload }.0)).unwrap_or_else(move |e| {
+            panic::catch_unwind_runtime(move || drop({ payload }.0)).unwrap_or_else(move |e| {
                 mem::forget(e); // do *not* drop the 2nd payload
                 rtabort!("drop of the panic payload panicked");
             });
