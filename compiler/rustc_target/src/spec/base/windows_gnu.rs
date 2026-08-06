@@ -80,8 +80,12 @@ pub(crate) fn opts() -> TargetOptions {
         os: Os::Windows,
         env: Env::Gnu,
         vendor: "pc".into(),
-        // FIXME(#13846) this should be enabled for windows
-        function_sections: false,
+        // Historically disabled because GNU ld could not gc-sections PE/COFF
+        // at all (#13846, binutils PR 11539); long since fixed. Enabling this
+        // lets --gc-sections (which rustc already passes for executables)
+        // drop dead functions, and lets lld also prune the associated
+        // .pdata/.xdata unwind info.
+        function_sections: true,
         linker: Some("gcc".into()),
         dynamic_linking: true,
         dll_tls_export: false,
