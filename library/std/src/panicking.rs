@@ -104,18 +104,22 @@ impl Hook {
 static HOOK: RwLock<Hook> = RwLock::new(Hook::Default);
 
 /// Distinguishes the runtime's own catches from user `catch_unwind` calls,
-/// so the unwind completion hook can report whether a panic was actually
-/// recovered.
+/// so the unwind completion hook fires exactly once per completed unwind,
+/// with an accurate "was the panic recovered?" answer.
 #[derive(Copy, Clone)]
 pub(crate) enum CatchScope {
     /// A user-visible [`crate::panic::catch_unwind`]: the panic is recovered
-    /// and the program continues.
+    /// and the program continues. The hook fires with `was_caught == true`.
     User,
-    /// One of the runtime's own catches, which never recover the panic: the
-    /// outermost catch at the root of a thread, of `main`, or around runtime
-    /// cleanup, and internal suspend-and-rethrow catches (`thread::scope`,
-    /// TLS destructor cleanup) that unconditionally continue the unwind.
-    Runtime,
+    /// The runtime's outermost catch at the root of a thread, of `main`, or
+    /// around runtime cleanup: unwinding has ended this thread's normal
+    /// execution. The hook fires with `was_caught == false`.
+    ThreadRoot,
+    /// A runtime-internal suspend-and-rethrow catch (`thread::scope` closure
+    /// panics, TLS destructor cleanup): the unwind is guaranteed to continue
+    /// afterwards, so this catch is invisible to the hook — it fires later,
+    /// wherever the unwind finally lands.
+    Rethrow,
 }
 
 type UnwindHookFn = dyn Fn(&crate::panic::UnwindCompletionInfo<'_>) + 'static + Sync + Send;
@@ -719,8 +723,13 @@ pub(crate) unsafe fn catch_unwind_with_scope<R, F: FnOnce() -> R>(
             // The intrinsic's catch callback must be `#[rustc_nounwind]`, so we invoke the
             // completion hook here. Run it before `panic_count::decrease()` so attempts to
             // modify the hook from within the hook don't deadlock, and so panics in the hook
-            // abort as a nested panic.
-            invoke_unwind_hook(&*obj, matches!(scope, CatchScope::User));
+            // abort as a nested panic. Rethrow catches are invisible: the unwind is not
+            // complete, it continues right after this catch.
+            match scope {
+                CatchScope::User => invoke_unwind_hook(&*obj, true),
+                CatchScope::ThreadRoot => invoke_unwind_hook(&*obj, false),
+                CatchScope::Rethrow => {}
+            }
             panic_count::decrease();
             Err(obj)
         } else {

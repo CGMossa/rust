@@ -187,19 +187,20 @@ To rebuild after making changes:
 |----------|--------------|----------------|
 | `catch_unwind` catches panic | Yes (after unwinding) | `true` |
 | Uncaught panic (main or spawned thread terminates; payload still delivered to `join()`) | Yes (after unwinding, on the panicking thread) | `false` |
-| Runtime suspend-and-rethrow catch (`thread::scope` closure panic, TLS destructor cleanup) | Yes (unwind continues afterwards) | `false` |
+| Runtime suspend-and-rethrow catch (`thread::scope` closure panic, TLS destructor cleanup) | No — invisible; the unwind continues and the hook fires where it finally lands | — |
 | `panic = "abort"` mode | Yes (before abort) | `false` |
 | `panic = "immediate-abort"` mode | Yes (before abort) | `false` |
 | `!can_unwind` (e.g., extern "C" panic) | Yes (before abort) | `false` |
 | Hook itself panics | Process aborts (double panic) | N/A |
 | Hook never returns (`-> !`) | Program continues in hook | N/A |
 
-**Note:** `was_caught()` returns `true` only for user-level `catch_unwind` recoveries.
-`false` means this catch did not recover the panic: thread/main root (destructors ran),
-a runtime suspend-and-rethrow catch (unwind continues), or a non-unwinding abort
-(destructors did NOT run). One logical panic invokes the hook once per catch it unwinds
-into, `false` at every non-recovering catch and `true` if finally recovered — so a
-diverging handoff hook belongs in programs that don't intend to recover panics.
+**Note:** the hook fires exactly once per completed unwind. `true` means a user-level
+`catch_unwind` recovered the panic; `false` means the unwind ended the thread's normal
+execution — thread/main root (destructors ran) or a non-unwinding abort (destructors did
+NOT run). The runtime's own suspend-and-rethrow catches (`thread::scope`, TLS destructor
+cleanup) are invisible: the unwind continues past them and the hook fires where it finally
+lands. Caveat: a user-level `resume_unwind` starts a new unwind of the same payload, so a
+payload caught and re-thrown by user code reports once per user-level catch.
 
 ## Developer Instructions
 

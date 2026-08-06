@@ -5,7 +5,7 @@ use crate::cell::Cell;
 use crate::marker::PhantomData;
 use crate::mem::ManuallyDrop;
 use crate::ops::Deref;
-use crate::panic::{AssertUnwindSafe, catch_unwind_runtime, resume_unwind};
+use crate::panic::{AssertUnwindSafe, catch_unwind_rethrow, resume_unwind};
 use crate::ptr::{self, NonNull};
 
 #[doc(hidden)]
@@ -143,8 +143,8 @@ impl<T: 'static, const ALIGN: usize> Drop for AlignedSystemBox<T, ALIGN> {
 
         unsafe {
             // Suspend-and-rethrow catch (guarantees the dealloc below), not a recovery:
-            // the unwind hook is told `was_caught == false`.
-            let unwind_result = catch_unwind_runtime(AssertUnwindSafe(|| self.ptr.drop_in_place()));
+            // invisible to the unwind completion hook, which fires where the unwind lands.
+            let unwind_result = catch_unwind_rethrow(AssertUnwindSafe(|| self.ptr.drop_in_place()));
             System.dealloc(self.ptr.as_ptr().cast(), layout);
             if let Err(payload) = unwind_result {
                 resume_unwind(payload);

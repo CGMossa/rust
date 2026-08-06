@@ -2,9 +2,9 @@
 //@ needs-unwind
 //@ needs-threads
 
-// std::thread::scope's internal catch is a suspend-and-rethrow, not a
-// recovery: it must report `was_caught() == false`. The panic then continues
-// and reports truthfully at whatever finally catches it.
+// std::thread::scope's internal catch is a suspend-and-rethrow: it must be
+// invisible to the unwind completion hook. The hook fires only where the
+// unwind finally lands (a user catch or a thread root).
 
 #![feature(unwind_completion_hook)]
 
@@ -20,8 +20,8 @@ fn main() {
     }));
 
     // The scope closure panics: the scope's internal catch suspends the
-    // unwind (false), joins remaining threads, re-throws; the user-level
-    // catch then recovers it (true).
+    // unwind *without* firing the hook, joins remaining threads, re-throws;
+    // the user-level catch then recovers it — one firing, `true`.
     let r = panic::catch_unwind(|| {
         thread::scope(|s| {
             s.spawn(|| 40 + 2).join().unwrap();
@@ -29,7 +29,7 @@ fn main() {
         })
     });
     assert!(r.is_err());
-    assert_eq!(SEQ.lock().unwrap().as_slice(), &[false, true]);
+    assert_eq!(SEQ.lock().unwrap().as_slice(), &[true]);
 
     SEQ.lock().unwrap().clear();
 

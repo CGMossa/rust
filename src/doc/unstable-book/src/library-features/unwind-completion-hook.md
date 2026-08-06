@@ -13,6 +13,10 @@ the unwind reached the root of a thread or of `main`, or the panic aborts withou
 unwinding (`panic = "abort"`, non-unwinding panics), in which case destructors did not
 run.
 
+The hook fires exactly once per completed unwind: the runtime's internal
+suspend-and-rethrow catches (`thread::scope` closure panics, TLS destructor cleanup)
+are invisible to it, and the hook runs only where the unwind finally lands.
+
 This feature currently has no tracking issue.
 
 ## Examples

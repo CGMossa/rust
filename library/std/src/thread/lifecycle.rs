@@ -65,7 +65,7 @@ where
     // initialization is done.
     let rust_start = move || {
         let f = f.into_inner();
-        let try_result = panic::catch_unwind_runtime(panic::AssertUnwindSafe(|| {
+        let try_result = panic::catch_unwind_root(panic::AssertUnwindSafe(|| {
             crate::sys::backtrace::__rust_begin_short_backtrace(|| hooks.inherit_and_run());
             crate::sys::backtrace::__rust_begin_short_backtrace(f)
         }));
@@ -184,7 +184,7 @@ impl<'scope, T> Drop for Packet<'scope, T> {
         // (And even if we tried to handle it somehow, we'd also need to handle
         // the case where the panic payload we get out of it also panics on
         // drop, and so on. See issue #86027.)
-        if let Err(_) = panic::catch_unwind_runtime(panic::AssertUnwindSafe(|| {
+        if let Err(_) = panic::catch_unwind_root(panic::AssertUnwindSafe(|| {
             *self.result.get_mut() = None;
         })) {
             rtabort!("thread result panicked on drop");
