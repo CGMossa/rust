@@ -242,12 +242,13 @@ impl fmt::Display for PanicHookInfo<'_> {
 /// ```should_panic
 /// #![feature(unwind_completion_hook)]
 /// use std::panic;
+/// use std::sync::Arc;
 ///
-/// panic::set_unwind_hook(Box::new(|info| {
+/// panic::set_unwind_hook(Arc::new(|info| {
 ///     if info.was_caught() {
 ///         println!("panic was caught by catch_unwind");
 ///     } else {
-///         println!("panic reached thread termination");
+///         println!("panic ended the thread's normal execution");
 ///     }
 /// }));
 ///
@@ -279,15 +280,27 @@ impl<'a> UnwindCompletionInfo<'a> {
         self.payload
     }
 
-    /// Returns whether the unwind completed normally (caught by `catch_unwind`).
+    /// Returns whether the panic was recovered by a user-level [`catch_unwind`].
     ///
-    /// - Returns `true` when the panic was caught by `catch_unwind` after
-    ///   unwinding completed (destructors ran).
-    /// - Returns `false` when the panic will abort the process (e.g., `panic="abort"`,
-    ///   `panic="immediate-abort"`, or `!can_unwind` scenarios). In these cases,
-    ///   destructors do NOT run before the hook is called.
+    /// - Returns `true` when the panic was caught by a [`catch_unwind`] call
+    ///   after unwinding completed (destructors ran): the program continues.
+    /// - Returns `false` when the panic has ended the thread's normal
+    ///   execution: either the unwind reached the root of a thread or of
+    ///   `main` (destructors ran; for spawned threads the payload is still
+    ///   delivered to [`JoinHandle::join`]), or the panic will abort the
+    ///   process without unwinding (`panic="abort"`,
+    ///   `panic="immediate-abort"`, or `!can_unwind` scenarios — destructors
+    ///   do NOT run in these cases).
+    ///
+    /// A hook performing a diverging FFI handoff should key off this value:
+    /// `false` means this thread will not execute further Rust code.
+    ///
+    /// Note that one logical panic can complete several unwinds: a payload
+    /// re-thrown with [`resume_unwind`] invokes the hook once per catch.
     ///
     /// [`catch_unwind`]: ./fn.catch_unwind.html
+    /// [`resume_unwind`]: ./fn.resume_unwind.html
+    /// [`JoinHandle::join`]: crate::thread::JoinHandle::join
     #[must_use]
     #[inline]
     #[unstable(feature = "unwind_completion_hook", issue = "none")]
@@ -447,6 +460,16 @@ pub use core::panic::abort_on_unwind;
 #[stable(feature = "catch_unwind", since = "1.9.0")]
 pub fn catch_unwind<F: FnOnce() -> R + UnwindSafe, R>(f: F) -> Result<R> {
     unsafe { panicking::catch_unwind(f) }
+}
+
+/// Like [`catch_unwind`], but reports the catch to the unwind completion hook
+/// as the runtime's outermost catch at a thread root rather than a user-level
+/// recovery (`UnwindCompletionInfo::was_caught` will be `false`).
+///
+/// Used by `rt` and `thread` at the points where an unwind ends a thread's
+/// normal execution instead of being recovered from.
+pub(crate) fn catch_unwind_root<F: FnOnce() -> R + UnwindSafe, R>(f: F) -> Result<R> {
+    unsafe { panicking::catch_unwind_with_scope(f, panicking::CatchScope::ThreadRoot) }
 }
 
 /// Triggers a panic without invoking the panic hook.

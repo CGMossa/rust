@@ -4,6 +4,7 @@
 #![feature(unwind_completion_hook)]
 
 use std::panic;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 static HOOK_CALLED: AtomicBool = AtomicBool::new(false);
@@ -12,7 +13,7 @@ static CALL_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 fn main() {
     // Set up the unwind completion hook
-    panic::set_unwind_hook(Box::new(|info| {
+    panic::set_unwind_hook(Arc::new(|info| {
         HOOK_CALLED.store(true, Ordering::SeqCst);
         WAS_CAUGHT.store(info.was_caught(), Ordering::SeqCst);
         CALL_COUNT.fetch_add(1, Ordering::SeqCst);

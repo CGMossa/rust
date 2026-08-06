@@ -7,6 +7,7 @@
 
 use std::env;
 use std::panic;
+use std::sync::Arc;
 use std::process::{Command, Stdio};
 
 fn main() {
@@ -14,7 +15,7 @@ fn main() {
 
     if args.len() > 1 && args[1] == "child" {
         // Child process: set up hook and panic
-        panic::set_unwind_hook(Box::new(|info| {
+        panic::set_unwind_hook(Arc::new(|info| {
             // In abort mode, was_caught() should be false
             if info.was_caught() {
                 eprintln!("HOOK_ERROR: was_caught() returned true in abort mode");

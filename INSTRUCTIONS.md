@@ -72,8 +72,9 @@ Registers a hook called **after** all destructors have run during unwinding.
 
 ```rust
 use std::panic;
+use std::sync::Arc;
 
-panic::set_unwind_hook(Box::new(|info| {
+panic::set_unwind_hook(Arc::new(|info| {
     println!("Unwinding complete!");
     println!("Was caught by catch_unwind: {}", info.was_caught());
 
@@ -86,11 +87,19 @@ panic::set_unwind_hook(Box::new(|info| {
 
 ### `take_unwind_hook`
 
-Unregisters the current hook and returns it:
+Unregisters the current hook and returns it (`None` if no custom hook is
+registered). The hook is an `Arc`, so it can be re-registered as-is:
 
 ```rust
-let old_hook = panic::take_unwind_hook();
+let old_hook = panic::take_unwind_hook();      // Option<Arc<_>>
+if let Some(hook) = old_hook {
+    panic::set_unwind_hook(hook);              // restore
+}
 ```
+
+The `Arc` storage is deliberate: the runtime invokes the hook *without*
+holding the lock, so a diverging hook does not block other threads from
+calling `set_unwind_hook`/`take_unwind_hook`.
 
 ### `UnwindCompletionInfo`
 
@@ -99,7 +108,7 @@ The struct passed to the hook:
 | Method | Returns | Description |
 |--------|---------|-------------|
 | `payload()` | `&(dyn Any + Send)` | The panic payload |
-| `was_caught()` | `bool` | `true` if caught by `catch_unwind`, `false` if uncaught |
+| `was_caught()` | `bool` | `true` = recovered by a user `catch_unwind`; `false` = the panic ended the thread's normal execution (thread/main root, or non-unwinding abort) |
 
 ## Example: FFI Handoff
 
@@ -108,16 +117,21 @@ The primary use case - hand control to an FFI function after Rust cleanup:
 ```rust
 #![feature(unwind_completion_hook)]
 use std::panic;
+use std::sync::Arc;
 
 extern "C" {
     fn ffi_take_control() -> !;
 }
 
 fn main() {
-    panic::set_unwind_hook(Box::new(|_info| {
-        // All Rust destructors have run at this point
-        // Safe to hand off to FFI
-        unsafe { ffi_take_control(); }
+    panic::set_unwind_hook(Arc::new(|info| {
+        // Only take over when the panic actually ends this thread's normal
+        // execution; recovered (caught) panics keep running Rust code.
+        if !info.was_caught() {
+            // All Rust destructors on this unwind path have run at this point
+            // (except in abort modes, where nothing unwinds).
+            unsafe { ffi_take_control(); }
+        }
     }));
 
     // Your code here...
@@ -130,12 +144,13 @@ fn main() {
 ```rust
 #![feature(unwind_completion_hook)]
 use std::panic;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 static UNWIND_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 fn main() {
-    panic::set_unwind_hook(Box::new(|info| {
+    panic::set_unwind_hook(Arc::new(|info| {
         let count = UNWIND_COUNT.fetch_add(1, Ordering::SeqCst);
         eprintln!(
             "[unwind #{}] completed, caught: {}",
@@ -171,15 +186,18 @@ To rebuild after making changes:
 | Scenario | Hook called? | `was_caught()` |
 |----------|--------------|----------------|
 | `catch_unwind` catches panic | Yes (after unwinding) | `true` |
-| Uncaught panic (thread terminates) | Yes (after unwinding) | `true` |
+| Uncaught panic (main or spawned thread terminates; payload still delivered to `join()`) | Yes (after unwinding, on the panicking thread) | `false` |
 | `panic = "abort"` mode | Yes (before abort) | `false` |
 | `panic = "immediate-abort"` mode | Yes (before abort) | `false` |
 | `!can_unwind` (e.g., extern "C" panic) | Yes (before abort) | `false` |
 | Hook itself panics | Process aborts (double panic) | N/A |
 | Hook never returns (`-> !`) | Program continues in hook | N/A |
 
-**Note:** `was_caught()` returns `true` when unwinding completed normally (caught by `catch_unwind`),
-and `false` when the panic will abort the process. In abort mode, destructors do NOT run before the hook.
+**Note:** `was_caught()` returns `true` only for user-level `catch_unwind` recoveries.
+`false` means the panic ended the thread's normal execution: the unwind reached the
+thread/main root (destructors ran), or the process aborts without unwinding (destructors
+did NOT run). One logical panic re-thrown with `resume_unwind` through several catch
+layers invokes the hook once per catch.
 
 ## Developer Instructions
 

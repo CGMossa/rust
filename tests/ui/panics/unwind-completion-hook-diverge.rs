@@ -6,11 +6,12 @@
 #![feature(unwind_completion_hook)]
 
 use std::panic;
+use std::sync::Arc;
 use std::process::exit;
 
 fn main() {
     // Set up a hook that diverges (never returns)
-    panic::set_unwind_hook(Box::new(|info| {
+    panic::set_unwind_hook(Arc::new(|info| {
         // Verify we got the right payload
         if let Some(msg) = info.payload().downcast_ref::<&str>() {
             if *msg == "trigger diverge" {
