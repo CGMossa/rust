@@ -1,27 +1,37 @@
 //! End-to-end tests: run the built `calc-lens` on `tests/fixtures`.
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock, TryLockError};
 
 fn fixtures() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")
 }
-fn target() -> PathBuf {
-    PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("fixtures")
+fn target(n: usize) -> PathBuf {
+    PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("fixtures{n}"))
 }
 fn lens(args: &[&str]) -> String {
     timed(args).0
 }
-/// The output, and the seconds it took. One run at a time: they would wait for each other in cargo
-/// anyway, and that wait must not count.
+/// The output, and the seconds it took. Runs that share a target directory wait for each other in
+/// cargo, so each of a few directories serves one run at a time, and that wait does not count.
 fn timed(args: &[&str]) -> (String, u64) {
-    static ONE: Mutex<()> = Mutex::new(());
-    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    static FREE: [Mutex<()>; 3] = [const { Mutex::new(()) }; 3];
+    let (n, _held) = loop {
+        let free = FREE.iter().enumerate().find_map(|(n, m)| match m.try_lock() {
+            Ok(held) => Some((n, held)),
+            Err(TryLockError::Poisoned(e)) => Some((n, e.into_inner())),
+            Err(TryLockError::WouldBlock) => None,
+        });
+        match free {
+            Some(x) => break x,
+            None => std::thread::sleep(std::time::Duration::from_millis(20)),
+        }
+    };
     let start = std::time::Instant::now();
     let out = Command::new(env!("CARGO_BIN_EXE_calc-lens"))
         .args(args)
         .arg(fixtures())
-        .env("CARGO_TARGET_DIR", target())
+        .env("CARGO_TARGET_DIR", target(n))
         .output()
         .unwrap();
     assert!(out.status.success(), "calc-lens failed:\n{}", String::from_utf8_lossy(&out.stderr));
@@ -56,7 +66,7 @@ fn every_formula_reproduces_the_real_function_bit_for_bit() {
     let run = Command::new("cargo")
         .args(["run", "-q", "--release", "--example", "cases"])
         .current_dir(fixtures())
-        .env("CARGO_TARGET_DIR", target().join("cases"))
+        .env("CARGO_TARGET_DIR", target(0).join("cases"))
         .env("RUSTC_WRAPPER", "")
         .output()
         .unwrap();
@@ -454,13 +464,22 @@ fn the_search_does_not_blame_a_formula_for_its_roots() {
 /// The high-precision side was wrong here, and blamed the program.
 #[test]
 fn the_reference_is_right_for_tiny_results_and_exact_zeros() {
-    let names = ["bell", "quantile_at_zero", "zero_to_a_power", "exact_zeros"];
+    let names = ["bell", "quantile_at_zero", "zero_to_a_power", "exact_zeros", "over_signed_zero"];
     let ranges = ["x=0..0", "p=0..0", "shape=1e-8..1", "scale=-2..-1"];
     let mut out = measured(&names[1..3], &ranges);
     out += &measured(&["bell"], &["x=38..38.6"]);
     out += &measured(&["exact_zeros"], &["x=1..1"]);
+    out += &measured(&["over_signed_zero"], &["x=-2..-1"]);
     for name in names {
         let s = section(&out, name);
         assert!(worst_and_typical(s).0 > 15.0, "{s}");
+    }
+}
+/// A result that rounds to 1 in high precision too is not 1.
+#[test]
+fn the_reference_asks_for_more_bits_when_a_result_only_rounds_to_a_short_number() {
+    for (name, range) in [("tail_of_tanh", "x=100..120"), ("growth", "x=1e-90..1e-80")] {
+        let out = measured(&[name], &[range]);
+        assert!(worst_and_typical(&out).1 < 1.0, "{out}");
     }
 }

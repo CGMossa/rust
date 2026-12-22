@@ -15,7 +15,8 @@ exclude = ["tests/fixtures"]
 rustc_private = true
 
 [dependencies]
-astro-float = { version = "0.9.6", default-features = false, features = ["std"] }
+# MPFR. Its first build needs a C compiler and `m4`.
+rug = { version = "1.30", default-features = false, features = ["float", "std"] }
 
 # The tests run the debug build; high-precision arithmetic is far too slow without optimisation.
 [profile.dev]

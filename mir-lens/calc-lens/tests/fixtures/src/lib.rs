@@ -385,3 +385,14 @@ pub fn zero_to_a_power(x: f64, scale: f64) -> f64 {
 pub fn exact_zeros(x: f64) -> f64 {
     x.ln() + (x - 1.0).exp_m1() + (x - 1.0).sin() + x.log2() + x.acosh()
 }
+/// 0 in `f64` from about 19 on, but never exactly: 256 bits are not enough to see it either.
+pub fn tail_of_tanh(x: f64) -> f64 {
+    1.0 - x.tanh()
+}
+pub fn growth(x: f64) -> f64 {
+    x.exp() - 1.0
+}
+/// Always minus infinity.
+pub fn over_signed_zero(x: f64) -> f64 {
+    1.0 / (-0.0 * x.abs())
+}

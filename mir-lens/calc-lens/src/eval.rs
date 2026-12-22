@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use E::*;
-use astro_float::BigFloat;
+use rug::Float;
 
 use crate::error::{self, Shadow};
 use crate::expr::*;
@@ -13,7 +13,7 @@ use crate::walk::Calc;
 #[derive(Clone, Debug)]
 pub enum X {
     N(Lit),
-    S(Lit, Rc<BigFloat>),
+    S(Lit, Rc<Float>),
     Arr(Rc<Vec<X>>),
     Agg(i128, Rc<Vec<X>>),
 }

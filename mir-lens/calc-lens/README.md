@@ -21,7 +21,7 @@ fn std_dev(xs)
 ## Use
 
 ```sh
-cargo build                                  # needs the pinned nightly, no patched rustc
+cargo build                                  # needs the pinned nightly, no patched rustc; the first time also `m4`
 calc-lens path/to/crate                      # every function that takes or gives floats
 calc-lens --fn std_dev --depth 0 .           # only the outermost calls
 calc-lens --fn std_dev --depth 0 --expand variance .   # open one of them
@@ -39,7 +39,7 @@ plain function per calculation of interest, as `tests/fixtures` does for interpn
 
 ## How accurate is each line?
 
-`--error` runs the calculation twice on sampled inputs: in floats, and with 256 bits or more. The column
+`--error` runs the calculation twice on sampled inputs: in floats, and with 256 bits or more (MPFR). The column
 on the left is the smallest number of digits that were still correct (a `f64` has 16, a `f32` 7.2).
 
 ```text
@@ -103,7 +103,7 @@ The measurement tells all ten apart. The `!!` patterns catch four of them, so us
 `acosh` is flagged too, and rightly: it still loses digits very close to 1 (`ln_1p` would keep them; std has since
 moved to the C library's version). The tests also cover three versions of std's `asinh`.
 
-On whole crates: statrs takes about three minutes with `--error` (636 functions, 504 measured, 41 given up), interpn about one
+On whole crates: statrs takes about a minute and a half with `--error` (636 functions, 504 measured, 41 given up), interpn about one
 (136 functions). In statrs it found the accuracy losses in `Exp::cdf`, `Cauchy::sf` and `Laplace::ln_pdf`,
 which others had already reported (issues 492, 473, 453). "Gave up" means more than ten thousand calls; try `--stop`, `--depth` or fixed sizes.
 

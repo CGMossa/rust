@@ -4,263 +4,172 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use astro_float::{BigFloat, Consts, NAN, RoundingMode};
+use rug::Float;
+use rug::float::{Constant, Round};
+use rug::ops::Pow;
 
 use crate::Opts;
 use crate::eval::{Machine, X, parse};
 use crate::expr::*;
 use crate::walk::Calc;
 
-const RM: RoundingMode = RoundingMode::ToEven;
-/// For functions: correct rounding would retry forever where the result is exact, as in `4^1.5`.
-const FREE: RoundingMode = RoundingMode::None;
-const START_BITS: usize = 256;
+const START_BITS: u32 = 256;
 /// Enough to add the largest and the smallest `f64` exactly.
-const MAX_BITS: usize = 4096;
+const MAX_BITS: u32 = 4096;
 /// Fewer digits lost than this is ordinary rounding.
 const NOTABLE: f64 = 3.0;
 /// How many inputs the search improves side by side.
 const STARTS: usize = 4;
 
-/// High-precision arithmetic that notices when its precision may not be enough.
+/// High-precision arithmetic (MPFR) that notices when its precision may not be enough.
 pub struct Exact {
-    p: usize,
-    cc: Consts,
+    p: u32,
     pub short: bool,
 }
 impl Exact {
-    fn new(p: usize) -> Exact {
-        Exact { p, cc: Consts::new().expect("constants cache"), short: false }
+    fn new(p: u32) -> Exact {
+        Exact { p, short: false }
     }
-    pub fn lit(&self, l: Lit) -> Option<BigFloat> {
+    pub fn lit(&self, l: Lit) -> Option<Float> {
         Some(match l {
-            Lit::F64(f) => exactly(f, self.p),
-            Lit::F32(f) => exactly(f as f64, self.p),
-            Lit::Int(i) => BigFloat::from_i128(i, self.p),
+            Lit::F64(f) => Float::with_val(self.p, f),
+            Lit::F32(f) => Float::with_val(self.p, f),
+            Lit::Int(i) => Float::with_val(self.p, i),
             Lit::Bool(_) => return None,
         })
     }
     /// A constant of the source that is a rounded π, e, ln 2, ... means the real one.
-    pub fn constant(&mut self, l: Lit) -> Option<BigFloat> {
+    pub fn constant(&mut self, l: Lit) -> Option<Float> {
         use std::f64::consts as c;
         let (p, near) = (self.p, |x: f64| match l {
             Lit::F64(f) => f.abs() == x,
             Lit::F32(f) => f.abs() == x as f32,
             _ => false,
         });
-        let int = |i: f64| exactly(i, p);
+        let int = |i: u32| Float::with_val(p, i);
+        let pi = || Float::with_val(p, Constant::Pi);
         let mut found = None;
         for (x, over) in [
-            (c::PI, 1.0),
-            (c::TAU, 0.5),
-            (c::FRAC_PI_2, 2.0),
-            (c::FRAC_PI_3, 3.0),
-            (c::FRAC_PI_4, 4.0),
-            (c::FRAC_PI_6, 6.0),
-            (c::FRAC_PI_8, 8.0),
-            (c::PI / 180.0, 180.0),
+            (c::PI, 1),
+            (c::FRAC_PI_2, 2),
+            (c::FRAC_PI_3, 3),
+            (c::FRAC_PI_4, 4),
+            (c::FRAC_PI_6, 6),
+            (c::FRAC_PI_8, 8),
+            (c::PI / 180.0, 180),
         ] {
             if near(x) {
-                found = Some(self.cc.pi(p, RM).div(&int(over), p, RM))
+                found = Some(pi() / over)
             }
         }
-        for (x, times) in [(c::FRAC_1_PI, 1.0), (c::FRAC_2_PI, 2.0), (180.0 / c::PI, 180.0)] {
+        for (x, times) in [(c::FRAC_1_PI, 1), (c::FRAC_2_PI, 2), (180.0 / c::PI, 180)] {
             if near(x) {
-                found = Some(int(times).div(&self.cc.pi(p, RM), p, RM))
+                found = Some(int(times) / pi())
             }
+        }
+        if near(c::TAU) {
+            found = Some(pi() * 2)
         }
         if near(c::E) {
-            found = Some(self.cc.e(p, RM))
+            found = Some(int(1).exp())
         }
         if near(c::LN_2) {
-            found = Some(self.cc.ln_2(p, RM))
+            found = Some(int(2).ln())
         }
         if near(c::LN_10) {
-            found = Some(self.cc.ln_10(p, RM))
+            found = Some(int(10).ln())
         }
         if near(c::SQRT_2) {
-            found = Some(int(2.0).sqrt(p, RM))
+            found = Some(int(2).sqrt())
         }
         if near(c::FRAC_1_SQRT_2) {
-            found = Some(int(0.5).sqrt(p, RM))
+            found = Some(int(2).recip_sqrt())
         }
         let negative = matches!(l, Lit::F64(f) if f < 0.0) || matches!(l, Lit::F32(f) if f < 0.0);
-        found.map(|x| if negative { x.neg() } else { x })
+        found.map(|x| if negative { -x } else { x })
     }
-    fn add(&mut self, a: &BigFloat, b: &BigFloat) -> BigFloat {
-        let r = a.add(b, self.p, RM);
-        let (Some(x), Some(y)) = (a.exponent(), b.exponent()) else { return r };
-        if a.is_zero() || b.is_zero() {
-            return r;
-        }
+    fn add(&mut self, a: &Float, b: &Float) -> Float {
+        let r = Float::with_val(self.p, a + b);
+        // `None` for zero, infinity and NaN.
+        let (Some(x), Some(y)) = (a.get_exp(), b.get_exp()) else { return r };
         let room = self.p as i64 - 64;
         // The smaller operand is partly rounded away.
         if (x as i64 - y as i64).abs() > room {
             self.short = true
         }
         // Nearly everything cancelled: what is left may be rounding error of this arithmetic.
-        if !r.is_zero() && x.max(y) as i64 - r.exponent().unwrap_or(0) as i64 > room {
-            if self.p < MAX_BITS { self.short = true } else { return BigFloat::new(self.p) }
+        if r.get_exp().is_some_and(|e| x.max(y) as i64 - e as i64 > room) {
+            if self.p < MAX_BITS { self.short = true } else { return Float::new(self.p) }
         }
         r
     }
-    fn mul(&self, a: &BigFloat, b: &BigFloat) -> BigFloat {
-        a.mul(b, self.p, RM)
-    }
-    fn div(&self, a: &BigFloat, b: &BigFloat) -> BigFloat {
-        a.div(b, self.p, RM)
-    }
-    fn one(&self) -> BigFloat {
-        exactly(1.0, self.p)
-    }
-    /// `exp(x) - 1` and `ln(1 + x)` near 0 need as many extra bits as `x` has leading zeros.
-    fn near_zero(&self, x: &BigFloat) -> usize {
-        self.p + x.exponent().map_or(0, |e| (-(e as i64)).clamp(0, MAX_BITS as i64)) as usize
-    }
     /// `None`: no rule for this operation.
-    pub fn apply(&mut self, op: &str, x: &[BigFloat]) -> Option<BigFloat> {
-        if let Some(r) = simple(op, x, self.p) {
-            return Some(r);
-        }
-        let r = self.rule(op, x)?;
-        Some(match op {
-            "+" | "-" | "*" | "/" | "sqrt" | "mul_add" => r,
-            _ => self.snap(r),
-        })
-    }
-    /// Functions are computed to a few units in the last place. A result that close to a short
-    /// number is that number: `log2(8) - 3` is 0.
-    fn snap(&self, x: BigFloat) -> BigFloat {
-        if x.is_nan() || x.is_inf() || x.is_zero() {
-            return x;
-        }
-        let mut short = x.clone();
-        if short.set_precision(self.p - 64, RM).is_err() {
-            return x;
-        }
-        let off = x.sub(&short, self.p, RM);
-        if off.is_zero() || log2(&off) < log2(&x) - (self.p - 8) as f64 { short } else { x }
-    }
-    fn rule(&mut self, op: &str, x: &[BigFloat]) -> Option<BigFloat> {
+    pub fn apply(&mut self, op: &str, x: &[Float]) -> Option<Float> {
         let p = self.p;
-        Some(match (op, x) {
-            ("+", [a, b]) => self.add(a, b),
-            ("-", [a, b]) => self.add(a, &b.neg()),
-            ("*", [a, b]) => self.mul(a, b),
-            ("/", [a, b]) => self.div(a, b),
-            ("%", [a, b]) => a.rem(b),
-            ("neg", [a]) => a.neg(),
-            ("as", [a]) => a.clone(),
-            ("abs", [a]) => a.abs(),
-            ("sqrt", [a]) => a.sqrt(p, RM),
-            ("cbrt", [a]) => a.cbrt(p, RM),
-            ("exp", [a]) => a.exp(p, FREE, &mut self.cc),
-            ("exp_m1", [a]) => {
-                let q = self.near_zero(a);
-                a.exp(q, FREE, &mut self.cc).sub(&self.one(), q, RM)
-            }
-            ("ln", [a]) => a.ln(p, FREE, &mut self.cc),
-            ("ln_1p", [a]) => {
-                let q = self.near_zero(a);
-                self.one().add(a, q, RM).ln(q, FREE, &mut self.cc)
-            }
-            ("log2", [a]) => a.log2(p, FREE, &mut self.cc),
-            ("log10", [a]) => a.log10(p, FREE, &mut self.cc),
-            ("sin", [a]) => a.sin(p, FREE, &mut self.cc),
-            ("cos", [a]) => a.cos(p, FREE, &mut self.cc),
-            ("tan", [a]) => a.tan(p, FREE, &mut self.cc),
-            ("asin", [a]) => a.asin(p, FREE, &mut self.cc),
-            ("acos", [a]) => a.acos(p, FREE, &mut self.cc),
-            ("atan", [a]) => a.atan(p, FREE, &mut self.cc),
-            ("sinh", [a]) => a.sinh(p, FREE, &mut self.cc),
-            ("cosh", [a]) => a.cosh(p, FREE, &mut self.cc),
-            ("tanh", [a]) => a.tanh(p, FREE, &mut self.cc),
-            ("asinh", [a]) => a.asinh(p, FREE, &mut self.cc),
-            ("acosh", [a]) => a.acosh(p, FREE, &mut self.cc),
-            ("atanh", [a]) => a.atanh(p, FREE, &mut self.cc),
-            ("hypot", [a, b]) => {
-                let s = self.mul(a, a).add(&self.mul(b, b), p, RM);
-                s.sqrt(p, RM)
-            }
-            ("copysign", [a, b]) => {
-                if a.is_negative() == b.is_negative() {
-                    a.clone()
-                } else {
-                    a.neg()
-                }
-            }
+        // The result, and whether it was rounded.
+        macro_rules! f {
+            ($e:expr) => {
+                Float::with_val_round(p, $e, Round::Nearest)
+            };
+        }
+        let (r, rounded) = match (op, x) {
+            ("+", [a, b]) => return Some(self.add(a, b)),
+            ("-", [a, b]) => return Some(self.add(a, &Float::with_val(p, -b))),
             ("mul_add", [a, b, c]) => {
-                let m = self.mul(a, b);
-                self.add(&m, c)
+                let m = Float::with_val(p, a * b);
+                return Some(self.add(&m, c));
             }
-            ("powf" | "powi", [a, b]) => {
-                let is_whole = b.fract().is_zero();
-                // By multiplication where possible: that is exact for as long as the bits suffice.
-                let r = if let Some(n) = whole(b) {
-                    let r = a.abs().powi(n, p, RM);
-                    if b.is_negative() { self.one().div(&r, p, RM) } else { r }
-                } else {
-                    a.abs().pow(b, p, FREE, &mut self.cc)
-                };
-                match a.is_negative() {
-                    true if !is_whole => NAN,
-                    true if !b.div(&exactly(2.0, p), p, RM).fract().is_zero() => r.neg(),
-                    _ => r,
-                }
-            }
+            ("as", [a]) => return Some(a.clone()),
+            ("*", [a, b]) => f!(a * b),
+            ("/", [a, b]) => f!(a / b),
+            ("%", [a, b]) => f!(a % b),
+            ("neg", [a]) => f!(-a),
+            ("abs", [a]) => f!(a.abs_ref()),
+            ("copysign", [a, b]) => f!(a.copysign_ref(b)),
+            ("sqrt", [a]) => f!(a.sqrt_ref()),
+            ("cbrt", [a]) => f!(a.cbrt_ref()),
+            ("hypot", [a, b]) => f!(a.hypot_ref(b)),
+            ("exp", [a]) => f!(a.exp_ref()),
+            ("exp_m1", [a]) => f!(a.exp_m1_ref()),
+            ("ln", [a]) => f!(a.ln_ref()),
+            ("ln_1p", [a]) => f!(a.ln_1p_ref()),
+            ("log2", [a]) => f!(a.log2_ref()),
+            ("log10", [a]) => f!(a.log10_ref()),
+            ("sin", [a]) => f!(a.sin_ref()),
+            ("cos", [a]) => f!(a.cos_ref()),
+            ("tan", [a]) => f!(a.tan_ref()),
+            ("asin", [a]) => f!(a.asin_ref()),
+            ("acos", [a]) => f!(a.acos_ref()),
+            ("atan", [a]) => f!(a.atan_ref()),
+            ("sinh", [a]) => f!(a.sinh_ref()),
+            ("cosh", [a]) => f!(a.cosh_ref()),
+            ("tanh", [a]) => f!(a.tanh_ref()),
+            ("asinh", [a]) => f!(a.asinh_ref()),
+            ("acosh", [a]) => f!(a.acosh_ref()),
+            ("atanh", [a]) => f!(a.atanh_ref()),
+            ("powf" | "powi", [a, b]) => f!(a.pow(b)),
             _ => return None,
-        })
+        };
+        // `tanh(100)` is not 1, but rounds to it: the difference needs more bits. Once is enough for
+        // nearly all of `f64`, and `exp(ln(2))` would ask forever. So would `x * (1 / x)`; there the
+        // arguments are rounded already, and more bits only help the functions.
+        let function = !matches!(op, "*" | "/" | "%" | "sqrt" | "cbrt");
+        let more = function && self.p == START_BITS && rounded != Ordering::Equal;
+        if more && r.is_normal() && is_short(&r) {
+            self.short = true
+        }
+        Some(r)
     }
+}
+/// Whether the last 64 bits of `x` are zeros.
+fn is_short(x: &Float) -> bool {
+    Float::with_val_round(x.prec() - 64, x, Round::Nearest).1 == Ordering::Equal
 }
 
-/// `f`, exactly. astro-float 0.9.6 reads a subnormal as half its value, so those are scaled first.
-fn exactly(f: f64, p: usize) -> BigFloat {
-    if !f.is_subnormal() {
-        return BigFloat::from_f64(f, p);
-    }
-    let two64 = BigFloat::from_f64(2f64.powi(64), p);
-    BigFloat::from_f64(f * 2f64.powi(64), p).div(&two64, p, RM)
-}
-/// Results that are exactly 0, 1 or infinite. The general rules only come close to them.
-fn simple(op: &str, x: &[BigFloat], p: usize) -> Option<BigFloat> {
-    let one = exactly(1.0, p);
-    let is_one = |x: &BigFloat| x.cmp(&one) == Some(0);
-    let zero = || exactly(0.0, p);
-    Some(match (op, x) {
-        (
-            "exp_m1" | "ln_1p" | "sin" | "tan" | "asin" | "atan" | "sinh" | "tanh" | "asinh"
-            | "atanh" | "cbrt",
-            [a],
-        ) if a.is_zero() => a.clone(),
-        ("exp" | "cos" | "cosh", [a]) if a.is_zero() => one,
-        ("ln" | "log2" | "log10" | "acosh" | "acos", [a]) if is_one(a) => zero(),
-        ("powf" | "powi", [_, b]) if b.is_zero() => one,
-        ("powf" | "powi", [a, b]) if a.is_zero() && !b.is_nan() => {
-            let odd = b.fract().is_zero() && !b.div(&exactly(2.0, p), p, RM).fract().is_zero();
-            match (b.is_negative(), odd && a.is_negative()) {
-                (true, true) => astro_float::INF_NEG,
-                (true, false) => astro_float::INF_POS,
-                (false, _) => zero(),
-            }
-        }
-        _ => return None,
-    })
-}
-/// The whole number `b`, if it is at most 1000 in size.
-fn whole(b: &BigFloat) -> Option<usize> {
-    if b.is_nan() || b.is_inf() || !b.fract().is_zero() {
-        return None;
-    }
-    if b.is_zero() {
-        return Some(0);
-    }
-    let n = 2f64.powf(log2(b)).round();
-    (n <= 1000.0).then_some(n as usize)
-}
 /// log2 of |x|, for finite nonzero `x`.
-fn log2(x: &BigFloat) -> f64 {
-    let (m, _, _, e, _) = x.as_raw_parts().expect("finite");
-    e as f64 + (*m.last().unwrap() as f64 / 2f64.powi(64)).log2()
+fn log2(x: &Float) -> f64 {
+    let (m, e) = x.to_f64_exp();
+    e as f64 + m.abs().log2()
 }
 fn cap(l: Lit) -> f64 {
     if matches!(l, Lit::F32(_)) { 7.2 } else { 16.0 }
@@ -268,38 +177,38 @@ fn cap(l: Lit) -> f64 {
 /// Correct decimal digits of `got`, at most as many as the type can hold.
 /// Whether the true value does not fit the format and `got` is what the format has for it:
 /// an infinity, or zero or a subnormal next to it. That is the right answer, not a loss.
-fn out_of_range(got: Lit, exact: &BigFloat) -> bool {
+fn out_of_range(got: Lit, exact: &Float) -> bool {
     let (g, infinite, max, min, step) = match got {
-        Lit::F64(f) => (exactly(f, MAX_BITS), f.is_infinite(), 1024.0, -1022.0, -1074.0),
-        Lit::F32(f) => (exactly(f as f64, MAX_BITS), f.is_infinite(), 128.0, -126.0, -149.0),
+        Lit::F64(f) => (Float::with_val(MAX_BITS, f), f.is_infinite(), 1024.0, -1022.0, -1074.0),
+        Lit::F32(f) => (Float::with_val(MAX_BITS, f), f.is_infinite(), 128.0, -126.0, -149.0),
         _ => return false,
     };
     if g.is_nan() || exact.is_nan() || exact.is_zero() {
         return false;
     }
-    if infinite || exact.is_inf() {
-        let large = exact.is_inf() || log2(exact) >= max;
-        return infinite && large && g.is_negative() == exact.is_negative();
+    if infinite || exact.is_infinite() {
+        let large = exact.is_infinite() || log2(exact) >= max;
+        return infinite && large && g.is_sign_negative() == exact.is_sign_negative();
     }
-    let err = g.sub(exact, MAX_BITS, RM);
+    let err = Float::with_val(MAX_BITS, &g - exact);
     log2(exact) < min && (err.is_zero() || log2(&err) <= step)
 }
-pub fn digits(got: Lit, exact: &BigFloat) -> f64 {
+pub fn digits(got: Lit, exact: &Float) -> f64 {
     let g = match got {
-        Lit::F64(f) => exactly(f, MAX_BITS),
-        Lit::F32(f) => exactly(f as f64, MAX_BITS),
+        Lit::F64(f) => Float::with_val(MAX_BITS, f),
+        Lit::F32(f) => Float::with_val(MAX_BITS, f),
         _ => return 16.0,
     };
     if g.is_nan() || exact.is_nan() {
         return if g.is_nan() && exact.is_nan() { cap(got) } else { 0.0 };
     }
-    if g.cmp(exact) == Some(0) || out_of_range(got, exact) {
+    if g == *exact || out_of_range(got, exact) {
         return cap(got);
     }
-    if g.is_inf() || exact.is_inf() || exact.is_zero() {
+    if g.is_infinite() || exact.is_infinite() || exact.is_zero() {
         return 0.0;
     }
-    let err = g.sub(exact, MAX_BITS, RM);
+    let err = Float::with_val(MAX_BITS, &g - exact);
     ((log2(exact) - log2(&err)) * std::f64::consts::LOG10_2).clamp(0.0, cap(got))
 }
 
@@ -319,13 +228,13 @@ pub fn round() -> bool {
     work(20)
 }
 /// The cost of `op` with `p` bits.
-fn cost(op: &str, p: usize) -> usize {
+fn cost(op: &str, p: u32) -> usize {
     let one = match op {
         "+" | "-" | "*" | "neg" | "abs" | "mul_add" => 1,
         "/" | "sqrt" => 4,
         _ => 150,
     };
-    one * (p / START_BITS).pow(2).max(1)
+    one * (p / START_BITS).pow(2).max(1) as usize
 }
 
 #[derive(Clone, Copy)]
@@ -352,7 +261,7 @@ pub struct Shadow {
     pub stats: Stats,
 }
 impl Shadow {
-    pub fn seen(&mut self, v: &V, l: Lit, x: &BigFloat) {
+    pub fn seen(&mut self, v: &V, l: Lit, x: &Float) {
         let d = digits(l, x);
         self.stats.entry(Rc::as_ptr(v)).or_insert(Stat::FINE).worse(&Stat {
             digits: d,
@@ -383,7 +292,7 @@ impl Shadow {
         match op {
             // Decisions: the exact computation follows the program, and we record where it would not have.
             "==" | "!=" | "<" | "<=" | ">" | ">=" => {
-                let c = big[0].cmp(&big[1]).map(|c| c.cmp(&0));
+                let c = big[0].partial_cmp(&big[1]);
                 let e = match op {
                     "==" => c == Some(Ordering::Equal),
                     "!=" => c != Some(Ordering::Equal),
@@ -398,19 +307,15 @@ impl Shadow {
                 return Ok(plain);
             }
             "floor" | "ceil" | "round" | "trunc" | "float_to_int_unchecked" => {
-                let x = &big[0];
+                let x = big.swap_remove(0);
                 let e = match op {
                     "floor" => x.floor(),
                     "ceil" => x.ceil(),
                     // Halfway cases go away from zero.
-                    "round" => {
-                        let half = exactly(0.5, self.exact.p);
-                        let r = x.abs().add(&half, self.exact.p, RM).floor();
-                        if x.is_negative() { r.neg() } else { r }
-                    }
-                    _ => x.int(),
+                    "round" => x.round(),
+                    _ => x.trunc(),
                 };
-                if self.exact.lit(l).is_some_and(|l| l.cmp(&e) != Some(0)) {
+                if self.exact.lit(l).is_some_and(|l| l != e) {
                     self.flip(v)
                 }
                 return Ok(plain);
@@ -470,7 +375,7 @@ fn run(calc: &Calc, args: &[X]) -> Result<Run, String> {
         p *= 4;
     }
 }
-fn floats(x: &X, f: &mut dyn FnMut(Lit, &BigFloat)) {
+fn floats(x: &X, f: &mut dyn FnMut(Lit, &Float)) {
     match x {
         X::S(l, x) => f(*l, x),
         X::N(l @ (Lit::F64(_) | Lit::F32(_))) => f(*l, &Exact::new(START_BITS).lit(*l).unwrap()),
@@ -719,8 +624,8 @@ fn conditioning(calc: &Calc, args: &[X], base: &[X]) -> Option<f64> {
     let mut moved = vec![0f64; base.len()];
     for a in neighbours(args) {
         for (i, x) in values(&run(calc, &a).ok()?.out).iter().enumerate().take(base.len()) {
-            let d = x.sub(&base[i], MAX_BITS, RM);
-            if !d.is_zero() && !d.is_nan() && !base[i].is_zero() && !d.is_inf() {
+            let d = Float::with_val(MAX_BITS, x - &base[i]);
+            if !d.is_zero() && !d.is_nan() && !base[i].is_zero() && !d.is_infinite() {
                 // A neighbour is a whole step away; rounding moves a value by at most half of one.
                 moved[i] += 2f64.powf(log2(&d) - log2(&base[i])) / 2.0
             }
@@ -846,7 +751,9 @@ impl Tried {
         };
         if is_nan(&r.out) {
             let mut known = false;
-            r.out.iter().for_each(|x| floats(x, &mut |_, x| known |= !x.is_nan() && !x.is_inf()));
+            r.out
+                .iter()
+                .for_each(|x| floats(x, &mut |_, x| known |= !x.is_nan() && !x.is_infinite()));
             if known {
                 self.lost += 1;
                 for (k, s) in &r.stats {

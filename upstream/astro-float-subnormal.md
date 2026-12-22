@@ -18,5 +18,5 @@ only. Subnormals have the same scale as the smallest normal numbers, so theirs c
 fixing `from_f64` makes `num::tests::test_number` fail. `to_f64` needs `shift = 1 - e` for `e <= 1` as well. With both
 changes the 58 library tests that run by default pass, and no random subnormal is read wrongly.
 
-**State:** reported as issue 49 on 2026-12-22, at Mossa's request and marked as AI-written. `calc-lens` scales such
-numbers by 2^64 first; that can go once a fixed version is released.
+**State:** reported as issue 49 on 2026-12-22, at Mossa's request and marked as AI-written.
+`calc-lens` used astro-float then; since the same day it uses MPFR (through `rug`).
