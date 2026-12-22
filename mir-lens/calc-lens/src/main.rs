@@ -31,7 +31,7 @@ const USAGE: &str = "usage: calc-lens [options] [crate directory]
   --example NAME  look at a library-type example instead of the library
   --with T=TYPE   open generic functions with this type, or N=3 for a constant (repeatable)
   --fold          hide lines that only compute indices; the names stay listed
-  --check FILE    evaluate the printed formulas on recorded cases and compare
+  --check FILE    evaluate the formulas on recorded cases and compare (not the printed text)
   --error         measure rounding error against high-precision arithmetic, on made-up
                   inputs or on those of --check
   --range X=A..B  inputs for argument X, or for its length with len(X)=A..B (repeatable)

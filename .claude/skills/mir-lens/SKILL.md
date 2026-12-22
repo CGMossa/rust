@@ -1,9 +1,9 @@
 ---
 name: mir-lens
-description: Run the numerical-accuracy "inlined-calculation lens" on a crate - flatten a numerical computation across all function boundaries via forced MIR inlining and pretty-print the composed floating-point expressions. Use when the user wants to see the "full code" / composed calculation of numerical or simulation code, review floating-point accuracy (cancellation, divide/rescale round-trips, convergence stopping criteria), or says "lens", "mir-lens", or "show the inlined calculation".
+description: Use when the user names mir-lens, wants the raw inlined MIR of a calculation, works on mir_lens.py or the rust-mir-lens toolchain, or when calc-lens cannot model a function. For checking or showing a calculation use calc-lens.
 ---
 
-# The inlined-calculation lens
+# mir-lens: the older lens, on raw inlined MIR
 
 _A portable copy of this skill is installed at
 `~/.claude/skills/mir-lens/SKILL.md` (absolute paths), so `/mir-lens` works
@@ -17,27 +17,8 @@ kept as loops — so a reviewer can spot accuracy hazards that live across
 function boundaries. Full background: `numerical-accuracy-lens.md` (repo
 root, claude-dev). Pretty-printer: `mir-lens/mir_lens.py`.
 
-## Use calc-lens first
-
-`mir-lens/calc-lens` (on `claude-dev`) replaces the recipe below for most work. It follows calls on
-demand, prints only what reaches the result, flags hazards, and needs no patched rustc.
-
-```bash
-calc-lens --fn NAME --depth 0 path/to/crate          # start with the outermost calls
-calc-lens --fn NAME --depth 0 --expand CALLEE path   # open one call at a time
-calc-lens --check cases.txt path                     # compare the formulas with the real program
-calc-lens --fn NAME --error --range x=0..1 path      # correct digits per line, measured
-calc-lens --fn NAME --with T=f64 --with N=3 path     # generic functions
-calc-lens --fn NAME --fold path                      # hide index arithmetic (shown by default: it can be wrong too)
-```
-
-Decide with `--error`, not with the `!!` patterns alone: on ten historical bugs it told all ten from their fixes,
-the patterns caught four. It tries random inputs and then searches for bad ones, but a high score only means none was
-found. Give realistic `--range`s, and compare the worst case with
-"rounding the inputs alone" before calling something a bug. Check a finding independently before reporting it.
-
-Anything listed after `NOT MODELLED` was not analysed. Its README has the details.
-Use the older recipe below when calc-lens cannot model a function, or to see the full inlined MIR.
+**For checking a calculation use the `calc-lens` skill.** It needs no patched rustc and prints only what reaches the result.
+This skill is for the raw inlined MIR, or for a function that calc-lens cannot model.
 
 ## Prerequisites
 
