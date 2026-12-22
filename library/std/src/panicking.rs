@@ -356,8 +356,8 @@ pub fn set_unwind_hook(
 /// [`Arc`]: crate::sync::Arc
 #[must_use]
 #[unstable(feature = "unwind_completion_hook", issue = "none")]
-pub fn take_unwind_hook(
-) -> Option<Arc<dyn Fn(&crate::panic::UnwindCompletionInfo<'_>) + 'static + Sync + Send>> {
+pub fn take_unwind_hook()
+-> Option<Arc<dyn Fn(&crate::panic::UnwindCompletionInfo<'_>) + 'static + Sync + Send>> {
     if thread::panicking() {
         panic!("cannot modify the unwind hook from a panicking thread");
     }
