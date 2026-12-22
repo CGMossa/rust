@@ -10,6 +10,7 @@ extern crate rustc_middle;
 extern crate rustc_public;
 extern crate rustc_public_bridge;
 
+mod error;
 mod eval;
 mod expr;
 mod hazard;
@@ -19,13 +20,22 @@ mod walk;
 use std::ops::ControlFlow;
 use std::process::{Command, exit};
 
+use rustc_public::mir::mono::Instance;
+use rustc_public::ty::*;
+
 const USAGE: &str = "usage: calc-lens [options] [crate directory]
   --fn NAME       only functions whose name contains NAME (repeatable)
   --depth N       open calls at most N levels deep; std is always opened
   --expand NAME   open calls to NAME even below --depth (repeatable)
   --stop NAME     keep calls to NAME closed (repeatable)
   --example NAME  look at a library-type example instead of the library
-  --check FILE    evaluate the printed formulas on recorded cases and compare";
+  --with T=TYPE   open generic functions with this type, or N=3 for a constant (repeatable)
+  --fold          hide lines that only compute indices; the names stay listed
+  --check FILE    evaluate the printed formulas on recorded cases and compare
+  --error         measure rounding error against high-precision arithmetic, on made-up
+                  inputs or on those of --check
+  --range X=A..B  inputs for argument X, or for its length with len(X)=A..B (repeatable)
+  --samples N     how many inputs to make up (default 200)";
 
 #[derive(Default, Clone, Debug)]
 pub struct Opts {
@@ -34,10 +44,20 @@ pub struct Opts {
     pub expand: Vec<String>,
     pub stop: Vec<String>,
     pub check: Option<String>,
+    pub with: Vec<(String, String)>,
+    pub fold: bool,
+    pub error: bool,
+    pub ranges: Vec<(String, f64, f64)>,
+    pub samples: usize,
+}
+fn bad(what: String) -> ! {
+    eprintln!("{what}\n{USAGE}");
+    exit(2)
 }
 
 fn parse(args: impl Iterator<Item = String>) -> (Opts, Option<String>, String) {
-    let (mut o, mut example, mut dir, mut args) = (Opts::default(), None, ".".to_string(), args);
+    let (mut o, mut example, mut dir, mut args) =
+        (Opts { samples: 200, ..Opts::default() }, None, ".".to_string(), args);
     while let Some(a) = args.next() {
         let mut val = || {
             args.next().unwrap_or_else(|| {
@@ -65,6 +85,29 @@ fn parse(args: impl Iterator<Item = String>) -> (Opts, Option<String>, String) {
                         .display()
                         .to_string(),
                 )
+            }
+            "--fold" => o.fold = true,
+            "--error" => o.error = true,
+            "--samples" => {
+                o.samples = val().parse().unwrap_or_else(|_| bad("--samples needs a number".into()))
+            }
+            "--with" => {
+                let v = val();
+                let Some((n, t)) = v.split_once('=') else {
+                    bad(format!("--with {v}: expected T=f64"))
+                };
+                o.with.push((n.into(), t.into()))
+            }
+            "--range" => {
+                let v = val();
+                let range = v.split_once('=').and_then(|(n, r)| {
+                    let (a, b) = r.split_once("..")?;
+                    Some((n.to_string(), a.parse().ok()?, b.parse().ok()?))
+                });
+                match range {
+                    Some(r) if r.1 <= r.2 => o.ranges.push(r),
+                    _ => bad(format!("--range {v}: expected x=1e-3..10")),
+                }
             }
             "--example" => example = Some(val()),
             "-h" | "--help" => {
@@ -103,6 +146,18 @@ fn front_end() {
     if let Some(d) = opts.depth {
         flat.extend(["--depth".into(), d.to_string()])
     }
+    for (n, t) in &opts.with {
+        flat.extend(["--with".into(), format!("{n}={t}")])
+    }
+    for (n, a, b) in &opts.ranges {
+        flat.extend(["--range".into(), format!("{n}={a:e}..{b:e}")])
+    }
+    flat.extend(["--samples".into(), opts.samples.to_string()]);
+    for (on, k) in [(opts.fold, "--fold"), (opts.error, "--error")] {
+        if on {
+            flat.push(k.into())
+        }
+    }
     if let Some(c) = &opts.check {
         flat.extend(["--check".into(), c.clone()])
     }
@@ -127,6 +182,8 @@ fn front_end() {
         .env("RUSTC_WORKSPACE_WRAPPER", std::env::current_exe().unwrap())
         .env("RUSTFLAGS", "-Zalways-encode-mir -Zinline-mir=no -Zmir-opt-level=1 -Awarnings")
         .env("RUST_MIN_STACK", "1073741824")
+        // rustc aborts when type names were written but no warning followed, unless this is set.
+        .env("RUSTC_LOG", std::env::var_os("RUSTC_LOG").unwrap_or("off".into()))
         .env(OPTS, format!("\u{1f}{}", flat.join("\u{1f}")));
     exit(c.status().map(|s| s.code().unwrap_or(1)).unwrap_or_else(|e| {
         eprintln!("cannot run cargo: {e}");
@@ -154,7 +211,67 @@ fn wrapper(opts: Opts) {
     }
 }
 
+/// The function with `--with` filled in, or how it reads with its open parameters.
+fn instance(item: rustc_public::CrateItem, name: &str, opts: &Opts) -> Result<Instance, String> {
+    if let Ok(i) = Instance::try_from(item) {
+        return Ok(i);
+    }
+    let kind = item.ty().kind();
+    let Some(RigidTy::FnDef(def, args)) = kind.rigid() else { return Err(name.into()) };
+    let (mut open, mut full) = (vec![], vec![]);
+    let given = |n: &str| opts.with.iter().find(|w| w.0 == n).map(|w| w.1.as_str());
+    for a in &args.0 {
+        full.push(match a {
+            GenericArgKind::Lifetime(_) => {
+                GenericArgKind::Lifetime(Region { kind: RegionKind::ReErased })
+            }
+            GenericArgKind::Type(t) => {
+                let TyKind::Param(p) = t.kind() else { return Err(name.into()) };
+                match given(&p.name).and_then(plain_type) {
+                    Some(t) => GenericArgKind::Type(t),
+                    None => {
+                        open.push(p.name.clone());
+                        continue;
+                    }
+                }
+            }
+            GenericArgKind::Const(c) => {
+                let TyConstKind::Param(p) = c.kind() else { return Err(name.into()) };
+                match given(&p.name).and_then(|n| n.parse().ok()) {
+                    Some(n) => GenericArgKind::Const(
+                        TyConst::try_from_target_usize(n).map_err(|_| name.to_string())?,
+                    ),
+                    None => {
+                        open.push(p.name.clone());
+                        continue;
+                    }
+                }
+            }
+        })
+    }
+    if open.is_empty() {
+        Instance::resolve(*def, &GenericArgs(full)).map_err(|_| name.into())
+    } else {
+        Err(format!("{name}<{}>", open.join(", ")))
+    }
+}
+fn plain_type(n: &str) -> Option<Ty> {
+    Some(match n {
+        "f64" => Ty::from_rigid_kind(RigidTy::Float(FloatTy::F64)),
+        "f32" => Ty::from_rigid_kind(RigidTy::Float(FloatTy::F32)),
+        "usize" => Ty::usize_ty(),
+        "u32" => Ty::unsigned_ty(UintTy::U32),
+        "u64" => Ty::unsigned_ty(UintTy::U64),
+        "i32" => Ty::signed_ty(IntTy::I32),
+        "i64" => Ty::signed_ty(IntTy::I64),
+        "isize" => Ty::signed_ty(IntTy::Isize),
+        "bool" => Ty::bool_ty(),
+        _ => return None,
+    })
+}
+
 fn report(opts: &Opts) {
+    let (mut generic, mut other) = (vec![], 0);
     let cases = opts.check.as_ref().map(|f| eval::read_cases(f));
     for item in rustc_public::all_local_items() {
         use rustc_public::CrateDef;
@@ -170,14 +287,41 @@ fn report(opts: &Opts) {
         if cases.as_ref().is_some_and(|c| !c.contains_key(&name)) {
             continue;
         }
-        let Ok(inst) = rustc_public::mir::mono::Instance::try_from(item) else { continue };
-        let Some(calc) = walk::calculation(inst, opts) else {
-            println!("\nfn {name}()\n  never returns");
+        let inst = match instance(item, &name, opts) {
+            Ok(i) => i,
+            Err(n) => {
+                generic.push(n);
+                continue;
+            }
+        };
+        let name = if cases.is_some() { name } else { walk::qualified(&inst.name()) };
+        if opts.fns.is_empty() && !walk::is_numeric(inst) {
+            other += 1;
             continue;
+        }
+        let calc = match walk::calculation(inst, opts) {
+            Ok(c) => c,
+            Err(why) => {
+                println!("\nfn {name}()\n  {why}");
+                continue;
+            }
         };
         match &cases {
-            Some(c) => eval::check(&name, &calc, &c[&name]),
-            None => print::show(&name, &calc),
+            Some(c) if !opts.error => eval::check(&name, &calc, &c[&name]),
+            c => {
+                let inputs = c.as_ref().map(|c| error::inputs(&c[&name]));
+                let m = opts.error.then(|| error::measure(&calc, opts, inputs));
+                print::show(&name, &calc, opts.fold, m.as_ref())
+            }
         }
+    }
+    if other > 0 {
+        println!("\n{other} functions without floats skipped; name them with --fn to see them")
+    }
+    if !generic.is_empty() {
+        println!(
+            "\ngeneric, skipped: {} (give types with --with, e.g. --with T=f64)",
+            generic.join(", ")
+        )
     }
 }

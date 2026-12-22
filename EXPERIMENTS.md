@@ -103,8 +103,9 @@ exploring Rust for scientific computing; keeping our own rustc is fine.
 - **Current tool (2026-12-22): `mir-lens/calc-lens`.** A walker on `rustc_public` that prints only what
   reaches the result. It runs on a stock pinned nightly, so the patched rustc and the
   `rust-mir-lens` toolchain are no longer needed for it. `std_dev` is 10 lines (was 25), interpn's
-  1-D interpolation 12 (was 60). `--check` reproduces 17 test functions bit for bit. Usage and
-  limits are in its README. This is the "tier-2 target" described below. The rest of this section is the
+  1-D interpolation 12 (was 60). `--check` reproduces the test functions bit for bit. `--error` measures
+  the correct digits of every line and tells ten historical accuracy bugs from their fixes. It runs over
+  all of statrs and interpn. Usage and limits are in its README. This is the "tier-2 target" described below. The rest of this section is the
   history of the older flatten-and-filter lens.
 - **Branch:** `claude-dev` only so far (design notes, no tree changes).
 - **Goal:** Tooling that shows the *composed* floating-point computation of a

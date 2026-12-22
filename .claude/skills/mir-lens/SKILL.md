@@ -26,7 +26,14 @@ demand, prints only what reaches the result, flags hazards, and needs no patched
 calc-lens --fn NAME --depth 0 path/to/crate          # start with the outermost calls
 calc-lens --fn NAME --depth 0 --expand CALLEE path   # open one call at a time
 calc-lens --check cases.txt path                     # compare the formulas with the real program
+calc-lens --fn NAME --error --range x=0..1 path      # correct digits per line, measured
+calc-lens --fn NAME --with T=f64 --with N=3 path     # generic functions
+calc-lens --fn NAME --fold path                      # hide index arithmetic (shown by default: it can be wrong too)
 ```
+
+Decide with `--error`, not with the `!!` patterns alone: on ten historical bugs it told all ten from their fixes,
+the patterns caught four and gave one false alarm. Give realistic `--range`s, and compare the worst case with
+"rounding the inputs alone" before calling something a bug. Check a finding independently before reporting it.
 
 Anything listed after `NOT MODELLED` was not analysed. Its README has the details.
 Use the older recipe below when calc-lens cannot model a function, or to see the full inlined MIR.

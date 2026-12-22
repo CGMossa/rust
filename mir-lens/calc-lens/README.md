@@ -22,15 +22,46 @@ fn std_dev(xs)
 
 ```sh
 cargo build                                  # needs the pinned nightly, no patched rustc
-calc-lens path/to/crate                      # every public function that is not generic
+calc-lens path/to/crate                      # every function that takes or gives floats
 calc-lens --fn std_dev --depth 0 .           # only the outermost calls
 calc-lens --fn std_dev --depth 0 --expand variance .   # open one of them
 calc-lens --fn update --stop normalize .     # keep one call closed
 calc-lens --check cases.txt .                # evaluate the formulas on recorded cases
+calc-lens --fn lerp --with T=f64 --with N=3 .  # generic functions, with these types and sizes
+calc-lens --fn linear1d --fold .             # hide the index arithmetic, and say what was hidden
+calc-lens --fn linear1d --error .            # how many digits are still correct, line by line
 ```
+
+Index arithmetic is shown unless `--fold` is given: a wrong index is a wrong result.
 
 Start with `--depth 0` and open calls one at a time. For a library, write a small crate with one
 plain function per calculation of interest, as `tests/fixtures` does for interpn.
+
+## How accurate is each line?
+
+`--error` runs the calculation twice on sampled inputs: in floats, and with 256 bits or more. The column
+on the left is the smallest number of digits that were still correct (a `f64` has 16, a `f32` 7.2).
+
+```text
+fn linear1d(start, step, vals, x)   (left: digits still correct)
+  16.0  x0 = start + (step * v'2)                              ← at mod.rs:125
+  15.9  x1 = x0 + step                                         ← at mod.rs:126
+   8.2  slope = (y1 - y0) / (x1 - x0)                          ← eval_one linear.rs:30
+  measured on 200 sampled inputs: correct digits at worst 8.3, typically 9.2
+    there, rounding the inputs alone would leave 8.2
+    loses up to 7.8 digits: `x1 - x0`  [eval_one linear.rs:30]
+```
+
+Compare the worst case with "rounding the inputs alone". If they are close, no formula does much better on those inputs.
+If the result has far fewer digits, the formula loses them.
+
+- **Choose the inputs.** `--range x=0..1`, `--range 'len(xs)=5..20'`, `--range self.sd=0.1..10`, `--samples 1000`.
+  Without a range, inputs run from 1e-8 to 1e8 in size, which is often far outside what the function is for.
+- Inputs count as exact. So do constants, except that a rounded π, e, ln 2 or √2 stands for the real one.
+- Both runs take the same branches. Where exact arithmetic would have decided otherwise, that is reported.
+- The reference follows the same steps. It shows rounding errors, not a wrong formula or a series cut too early.
+- An error term that should be zero, as in compensated sums, shows 0 digits. Look at the result there.
+- A result too large or too small for the format counts as correct if it is the nearest the format has.
 
 Lines starting with `!!` are hazards: a division undone by a multiplication, a step added and then
 subtracted, a stopping test on a rounded difference, `ln` of a sum near 1, and `x + sqrt(x*x + c)`.
@@ -39,14 +70,36 @@ They are places to look, not proven errors.
 ## Can the output be trusted?
 
 `--check` evaluates the same expressions that are printed and compares with the compiled program,
-bit for bit. The tests do this for 17 functions with 200 inputs each. The check covers the
+bit for bit. The tests do this for some 30 functions with 200 inputs each. The check covers the
 expressions, not the printed text; names have a separate test.
 
 The lens assumes no panic, no integer overflow, and that loops end. What it cannot follow is printed
 as `⟨…⟩` and listed after `NOT MODELLED`. Treat such a function as not analysed.
 
-It was tried on three versions of std's `asinh`. It flags the two old ones, each with the bug that was
-later fixed, and says nothing about the fixed one from 2022.
+## Does it find real bugs?
+
+Ten accuracy bugs that were found and fixed in published Rust code, with the formula before and after the
+fix (`tests/fixtures/src/history.rs`). Digits are the worst of 200 inputs in an ordinary range.
+
+| Bug | Before | After | `!!` before | `!!` after |
+|---|---:|---:|---|---|
+| std `acosh` | 11.3 | 14.3 | yes | yes |
+| std `f32::to_degrees` | 6.9 | 7.2 | | |
+| featrs Yeo-Johnson transform | 3.8 | 15.3 | | |
+| apex-solver L1 loss | 11.7 | 15.6 | | |
+| apex-solver Cauchy loss | 2.6 | 15.5 | yes | |
+| apex-solver Welsch loss | 2.8 | 15.5 | | |
+| scirust Weibull distribution | 0.0 | 15.5 | | |
+| scirust Rayleigh quantile | 4.8 | 15.7 | yes | |
+| gridcraft loan payment | 10.1 | 15.5 | | |
+| xsf-rust `log_softmax` | 0.0 | 14.5 | yes | |
+
+The measurement tells all ten apart. The `!!` patterns catch four and give one false alarm, so use
+`--error` to decide. The tests also cover three versions of std's `asinh`.
+
+On whole crates: statrs takes about a minute (636 functions, 493 measured, 54 given up), interpn also
+(136 functions). In statrs it found the accuracy losses in `Exp::cdf`, `Cauchy::sf` and `Laplace::ln_pdf`,
+which others had already reported (issues 492, 473, 453). "Gave up" means more than ten thousand calls; try `--stop`, `--depth` or fixed sizes.
 
 ## How it works
 
@@ -62,5 +115,5 @@ Lines printed for the calculation:
 | interpn `linear1d` | 60 | 12 |
 | interpn `multilinear2d` | 172 | 28 |
 
-`src/walk.rs` is the walker, `expr.rs` the expression graph, `eval.rs` the check, `hazard.rs` the rules,
-`print.rs` the output.
+`src/walk.rs` and `src/walk/` are the walker (`flow` branches and loops, `calls`, `values`, `memory`, `types`),
+`expr.rs` the expression graph, `eval.rs` the check, `error.rs` the measurement, `hazard.rs` the rules, `print.rs` the output.

@@ -13,3 +13,12 @@ exclude = ["tests/fixtures"]
 
 [package.metadata.rust-analyzer]
 rustc_private = true
+
+[dependencies]
+astro-float = { version = "0.9.6", default-features = false, features = ["std"] }
+
+# The tests run the debug build; high-precision arithmetic is far too slow without optimisation.
+[profile.dev]
+opt-level = 1
+[profile.dev.package."*"]
+opt-level = 3

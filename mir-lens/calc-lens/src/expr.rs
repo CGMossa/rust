@@ -1,9 +1,30 @@
 //! The expression graph: values are shared nodes, so a subexpression used twice is one node.
-use std::cell::OnceCell;
+use std::cell::{Cell, OnceCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
 pub type V = Rc<E>;
+
+/// Steps of simplification allowed per function. Merged branches can make expressions explode;
+/// when this runs out the lens says so instead of working for hours.
+const WORK: usize = 10_000_000;
+/// What opening a call costs, so that at most ten thousand are opened.
+pub const CALL: usize = 1000;
+thread_local! { static LEFT: Cell<usize> = const { Cell::new(WORK) } }
+pub fn refill() {
+    LEFT.set(WORK)
+}
+pub fn spend() -> bool {
+    let n = LEFT.get();
+    LEFT.set(n.saturating_sub(1));
+    n > 0
+}
+pub fn charge(n: usize) {
+    LEFT.set(LEFT.get().saturating_sub(n))
+}
+pub fn exhausted() -> bool {
+    LEFT.get() == 0
+}
 
 #[derive(Clone, Copy, Debug)]
 pub enum Lit {
@@ -81,6 +102,30 @@ pub enum E {
 }
 use E::*;
 
+/// What kind of value an argument is.
+#[derive(Clone, Debug)]
+pub enum Shape {
+    F64,
+    F32,
+    /// signed?
+    Int(bool),
+    Bool,
+    /// element, length if fixed
+    Array(Box<Shape>, Option<usize>),
+    /// field names and shapes
+    Struct(Vec<(String, Shape)>),
+    Other(String),
+}
+impl Shape {
+    pub fn has_float(&self) -> bool {
+        match self {
+            Shape::F64 | Shape::F32 => true,
+            Shape::Array(e, _) => e.has_float(),
+            Shape::Struct(f) => f.iter().any(|f| f.1.has_float()),
+            _ => false,
+        }
+    }
+}
 pub struct LoopRec {
     pub at: String,
     pub names: Vec<String>,
@@ -166,6 +211,31 @@ pub fn copied(v: &V) -> Option<V> {
     let a = all.next()??;
     all.all(|b| b.is_some_and(|b| same(&a, &b))).then_some(a)
 }
+/// Certainly an integer. `false` means a float, or not known.
+pub fn is_int(v: &V) -> bool {
+    // One integer operand is enough. Shared parts are visited once.
+    let (mut todo, mut seen) = (vec![v.clone()], std::collections::HashSet::new());
+    while let Some(v) = todo.pop() {
+        let v = peel(&v);
+        if !seen.insert(Rc::as_ptr(v)) {
+            continue;
+        }
+        match &**v {
+            Num(Lit::Int(_)) | Len(_) | Discr(..) | Cast(Scalar::Int { .. }, _) => return true,
+            Call(n, _) if n == "float_to_int_unchecked" => return true,
+            Bin("+" | "-" | "*" | "/" | "%" | "&" | "|" | "^" | "<<" | ">>", a, b)
+            | Ite(_, a, b) => todo.extend([a.clone(), b.clone()]),
+            Neg(a) | LoopVar(_, _, _, a, _) => todo.push(a.clone()),
+            Call(n, x)
+                if matches!(n.as_str(), "max" | "min" | "saturating_sub" | "saturating_add") =>
+            {
+                todo.extend(x.iter().cloned())
+            }
+            _ => {}
+        }
+    }
+    false
+}
 /// Structural equality with a work limit; `false` only means "not proven equal".
 pub fn same(a: &V, b: &V) -> bool {
     eq(a, b, &mut 2000)
@@ -175,7 +245,7 @@ fn eq(a: &V, b: &V, fuel: &mut usize) -> bool {
     if Rc::ptr_eq(a, b) {
         return true;
     }
-    if *fuel == 0 {
+    if *fuel == 0 || !spend() {
         return false;
     }
     *fuel -= 1;
@@ -214,26 +284,29 @@ fn eq(a: &V, b: &V, fuel: &mut usize) -> bool {
 
 /// `v`, given that `fact` is known to be `truth`. Looks only through conditions.
 pub fn assume(v: &V, fact: &V, truth: bool) -> V {
-    under(v, fact, truth, 12)
+    match (&**peel(fact), truth) {
+        (Not(f), _) => assume(v, f, !truth),
+        (Bin("&&", a, b), true) | (Bin("||", a, b), false) => {
+            assume(&assume(v, a, truth), b, truth)
+        }
+        _ => under(v, fact, truth, &mut HashMap::new()),
+    }
 }
-fn under(v: &V, fact: &V, truth: bool, depth: usize) -> V {
-    if depth == 0 || as_bool(v).is_some() {
+/// `memo`: a shared part is visited once, or the work doubles with every merged branch.
+fn under(v: &V, fact: &V, truth: bool, memo: &mut HashMap<*const E, V>) -> V {
+    if as_bool(v).is_some() || !matches!(**v, Bin(..) | Not(_) | Ite(..)) || !spend() {
         return v.clone();
     }
-    match (&**peel(fact), truth) {
-        (Not(f), _) => return under(v, f, !truth, depth),
-        (Bin("&&", a, b), true) | (Bin("||", a, b), false) => {
-            return under(&under(v, a, truth, depth), b, truth, depth);
-        }
-        _ => {}
+    if let Some(x) = memo.get(&Rc::as_ptr(v)) {
+        return x.clone();
     }
-    match &**v {
+    let x = match &**v {
         Bin("&&" | "||" | "==" | "!=" | "<" | "<=" | ">" | ">=", ..) if same(v, fact) => {
             boolean(truth)
         }
         Bin("==" | "!=", ..) if same(&not(v.clone()), fact) => boolean(!truth),
         Bin(o @ ("&&" | "||"), a, b) => {
-            let (x, y) = (under(a, fact, truth, depth - 1), under(b, fact, truth, depth - 1));
+            let (x, y) = (under(a, fact, truth, memo), under(b, fact, truth, memo));
             if Rc::ptr_eq(&x, a) && Rc::ptr_eq(&y, b) {
                 v.clone()
             } else if *o == "&&" {
@@ -243,14 +316,14 @@ fn under(v: &V, fact: &V, truth: bool, depth: usize) -> V {
             }
         }
         Not(a) => {
-            let x = under(a, fact, truth, depth - 1);
+            let x = under(a, fact, truth, memo);
             if Rc::ptr_eq(&x, a) { v.clone() } else { not(x) }
         }
         Ite(c, a, b) => {
             let (d, x, y) = (
-                under(c, fact, truth, depth - 1),
-                under(a, fact, truth, depth - 1),
-                under(b, fact, truth, depth - 1),
+                under(c, fact, truth, memo),
+                under(a, fact, truth, memo),
+                under(b, fact, truth, memo),
             );
             if Rc::ptr_eq(&d, c) && Rc::ptr_eq(&x, a) && Rc::ptr_eq(&y, b) {
                 v.clone()
@@ -259,7 +332,9 @@ fn under(v: &V, fact: &V, truth: bool, depth: usize) -> V {
             }
         }
         _ => v.clone(),
-    }
+    };
+    memo.insert(Rc::as_ptr(v), x.clone());
+    x
 }
 pub fn not(v: V) -> V {
     if let Some(b) = as_bool(&v) {
@@ -373,6 +448,9 @@ fn choose(c: &V, a: V, b: V) -> V {
 pub fn mentions(v: &V, l: usize) -> bool {
     let (mut todo, mut seen) = (vec![v.clone()], std::collections::HashSet::new());
     while let Some(v) = todo.pop() {
+        if !spend() {
+            return true;
+        }
         if !seen.insert(Rc::as_ptr(&v)) {
             continue;
         }
@@ -391,6 +469,9 @@ pub fn mentions(v: &V, l: usize) -> bool {
 }
 /// `v` with every part for which `f` gives a replacement replaced. Changed parts lose their source names.
 pub fn rewrite(v: &V, f: &dyn Fn(&V) -> Option<V>, memo: &mut HashMap<*const E, V>) -> V {
+    if !spend() {
+        return v.clone();
+    }
     if let Some(x) = memo.get(&Rc::as_ptr(v)) {
         return x.clone();
     }
@@ -430,6 +511,9 @@ pub fn rewrite(v: &V, f: &dyn Fn(&V) -> Option<V>, memo: &mut HashMap<*const E, 
 }
 
 pub fn project(v: &V, p: &Proj) -> V {
+    if !spend() {
+        return opaque("gave up");
+    }
     let q = peel(v);
     match (&**q, p) {
         (Never, _) => q.clone(),
@@ -504,6 +588,9 @@ pub fn replace(v: Option<&V>, path: &[Proj], new: V) -> V {
 }
 /// The length of an array or slice; writes to elements never change it.
 pub fn len(v: &V) -> V {
+    if !spend() {
+        return opaque("gave up");
+    }
     match &**peel(v) {
         Agg(n, _, _, f) if n == "[]" => int(f.len() as i128),
         Store(a, ..) | LoopVar(_, _, _, a, _) => len(a),

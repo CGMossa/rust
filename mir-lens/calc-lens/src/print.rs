@@ -4,13 +4,17 @@ use std::rc::Rc;
 
 use E::*;
 
+use crate::error::{self, Measured};
 use crate::expr::*;
 use crate::hazard;
 use crate::walk::Calc;
 
-pub fn show(name: &str, calc: &Calc) {
+pub fn show(name: &str, calc: &Calc, fold: bool, measured: Option<&Measured>) {
     let mut p = Printer {
         calc,
+        measured,
+        fold,
+        hidden: vec![],
         uses: HashMap::new(),
         done: HashMap::new(),
         lets: HashMap::new(),
@@ -31,17 +35,18 @@ pub fn show(name: &str, calc: &Calc) {
     let mut results = vec![];
     if !matches!(&*calc.result, Agg(n, ..) if n == "()") {
         let s = p.expr(&calc.result);
-        results.push(format!("  RESULT = {s}"))
+        results.push(p.text(format!("  RESULT = {s}"), "", &calc.result))
     }
     for (n, v) in &calc.outs {
         if !matches!(&**v, Sym(s) if s == n)
             && !matches!(copied(v).as_deref(), Some(Sym(s)) if s == n)
         {
             let s = p.expr(v);
-            results.push(format!("  *{n} = {s}"))
+            results.push(p.text(format!("  *{n} = {s}"), "", v))
         }
     }
-    println!("\nfn {name}({})", calc.params.join(", "));
+    let head = format!("fn {name}({})", calc.params.join(", "));
+    println!("\n{head}{}", if measured.is_some() { "   (left: digits still correct)" } else { "" });
     let lines = std::mem::take(&mut p.out);
     for l in lines.iter().chain(&results) {
         println!("{l}")
@@ -49,6 +54,17 @@ pub fn show(name: &str, calc: &Calc) {
     // Asking for the name of something already printed adds no lines.
     for f in hazard::find(calc, &mut |v| p.expr(v)) {
         println!("  !! {f}")
+    }
+    if let Some(m) = measured {
+        for l in &m.summary {
+            println!("  {l}")
+        }
+        for l in error::blame(calc, m, &mut |v| p.expr(v)) {
+            println!("    {l}")
+        }
+    }
+    if !p.hidden.is_empty() {
+        println!("  -- {} index lines hidden by --fold: {}", p.hidden.len(), p.hidden.join(", "))
     }
     let notes: Vec<String> = calc
         .notes
@@ -68,6 +84,9 @@ pub fn show(name: &str, calc: &Calc) {
 
 struct Printer<'a> {
     calc: &'a Calc,
+    measured: Option<&'a Measured>,
+    fold: bool,
+    hidden: Vec<String>,
     uses: HashMap<*const E, usize>,
     done: HashMap<*const E, String>,
     lets: HashMap<usize, String>,
@@ -100,9 +119,28 @@ impl Printer<'_> {
         *c += 1;
         if *c == 1 { n.into() } else { format!("{n}'{c}") }
     }
-    fn line(&mut self, text: String, at: &str) {
+    fn line(&mut self, text: String, at: &str, v: Option<&V>) {
         let text = format!("{}{text}", "  ".repeat(self.indent));
-        self.out.push(if at.is_empty() { text } else { format!("{text:<56} ← {at}") })
+        let text = match v {
+            Some(v) => self.text(text, at, v),
+            None => {
+                let margin = if self.measured.is_some() { "      " } else { "" };
+                let s = if at.is_empty() { text } else { format!("{text:<56} ← {at}") };
+                format!("{margin}{s}")
+            }
+        };
+        self.out.push(text)
+    }
+    /// A line that gives the value `v`: with its worst accuracy, if that was measured.
+    fn text(&self, text: String, at: &str, v: &V) -> String {
+        let s = if at.is_empty() { text } else { format!("{text:<56} ← {at}") };
+        let Some(m) = self.measured else { return s.trim_end().to_string() };
+        // On the left, where long lines cannot push it out of its column.
+        let s = match m.stats.get(&Rc::as_ptr(peel(v))) {
+            Some(d) if d.digits.is_finite() => format!("{:>6.1}{s}", d.digits),
+            _ => format!("{:6}{s}", ""),
+        };
+        s.trim_end().to_string()
     }
     /// In parentheses unless it reads as one unit.
     fn unit(&mut self, v: &V) -> String {
@@ -122,10 +160,16 @@ impl Printer<'_> {
         }
         let s = self.render(v);
         let shared = self.uses.get(&Rc::as_ptr(v)).is_some_and(|n| *n > 1);
-        if shared && s.len() > 24 && matches!(&**v, Bin(..) | Ite(..) | Call(..) | Cast(..)) {
+        // Whatever is long gets a name when it is used twice, or the text doubles at every step.
+        let named = match &**v {
+            Let(_) | LoopVar(..) | AddrOf(_) | Ptr(_) | Elem(..) => false,
+            Bin(..) | Ite(..) | Call(..) | Cast(..) => s.len() > if shared { 24 } else { 240 },
+            _ => shared && s.len() > 60,
+        };
+        if named {
             self.temps += 1;
             let t = format!("t{}", self.temps);
-            self.line(format!("{t} = {s}"), "");
+            self.line(format!("{t} = {s}"), "", Some(v));
             self.done.insert(Rc::as_ptr(v), t.clone());
             return t;
         }
@@ -171,6 +215,9 @@ impl Printer<'_> {
             }
             Bits(_, a) => format!("bits({})", self.expr(a)),
             Agg(..) if copied(v).is_some() => self.expr(&copied(v).unwrap()),
+            Agg(n, _, _, x) if n == "[]" && x.len() > 12 => {
+                format!("[{}, … {} values]", self.list(&x[..3]), x.len())
+            }
             Agg(n, _, _, x) => {
                 let x = self.list(x);
                 match n.as_str() {
@@ -217,7 +264,13 @@ impl Printer<'_> {
                 };
                 let n = known.unwrap_or_else(|| {
                     let n = self.unique(&b.name);
-                    self.line(format!("{n} = {s}"), &b.at);
+                    // Integers and their conversions to float.
+                    let index = is_int(&b.val) || matches!(&*b.val, Cast(_, a) if is_int(a));
+                    if self.fold && index {
+                        self.hidden.push(n.clone())
+                    } else {
+                        self.line(format!("{n} = {s}"), &b.at, Some(&b.val));
+                    }
                     self.texts.insert(s, n.clone());
                     n
                 });
@@ -285,10 +338,10 @@ impl Printer<'_> {
         for i in &need {
             self.taken.entry(r.names[*i].clone()).or_insert(1);
         }
-        self.line(format!("loop L{} from {}", l + 1, init.join(", ")), &r.at);
+        self.line(format!("loop L{} from {}", l + 1, init.join(", ")), &r.at, None);
         self.indent += 1;
         let c = self.expr(&r.cond);
-        self.line(format!("while {c}"), "");
+        self.line(format!("while {c}"), "", None);
         for i in need {
             let next = &r.vars[i].1;
             let direct = match &**next {
@@ -298,12 +351,12 @@ impl Printer<'_> {
             let s = match direct {
                 Some(b) => {
                     let s = self.render(&b.val);
-                    self.line(format!("{} ← {s}", r.names[i]), &b.at);
+                    self.line(format!("{} ← {s}", r.names[i]), &b.at, Some(&b.val));
                     continue;
                 }
                 None => self.expr(next),
             };
-            self.line(format!("{} ← {s}", r.names[i]), "");
+            self.line(format!("{} ← {s}", r.names[i]), "", Some(next));
         }
         self.indent -= 1;
     }

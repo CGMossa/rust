@@ -23,5 +23,18 @@ It matters for grids far from zero with small steps, such as time stamps. The N-
 
 **Likely fix.** Use the known `step` for regular grids instead of `x1 - x0`.
 
-**Before reporting:** measure the error of the interpolated value itself, not only of the step.
-The table bounds the slope, and the effect on the result depends on the data.
+**Effect on the interpolated value**, correct digits at worst. Checked twice: with `calc-lens --error` and with
+exact fractions in Python (4,000 inputs, step 0.01, 12 values between 1 and 2):
+
+| Grid start | Where | interpn | Dividing by `step` | Rounding the inputs alone |
+|---:|---|---:|---:|---:|
+| 0 | inside | 15.1 | 15.3 | 15.2 |
+| 1e3 | inside | 11.0 | 11.3 | 11.0 |
+| 1e6 | inside | 8.1 | 8.4 | 8.0 |
+| 1 | outside | 11.0 | 13.0 | 12.8 |
+| 1e3 | outside | 10.5 | 12.8 | 12.0 |
+| 1e6 | outside | 5.8 | 8.7 | 8.3 |
+
+**So:** inside the grid the result is as good as the inputs allow, and the fix gains little. Beyond the grid
+(extrapolation, here 100 to 1,000 steps out) the slope error is multiplied by the distance and costs 2 to 3 digits.
+This is a small improvement for extrapolation, not a serious bug.

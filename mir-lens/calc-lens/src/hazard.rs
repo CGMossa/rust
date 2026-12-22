@@ -27,14 +27,6 @@ struct Hunt<'a> {
 fn squared(v: &V) -> Option<V> {
     if let Bin("*", a, b) = &**peel(v) { same(a, b).then(|| peel(a).clone()) } else { None }
 }
-fn is_int(v: &V) -> bool {
-    match &**peel(v) {
-        E::Num(Lit::Int(_)) | Len(_) => true,
-        Cast(Scalar::Int { .. }, _) => true,
-        Bin("+" | "-" | "*" | "/" | "%", a, b) => is_int(a) || is_int(b),
-        _ => false,
-    }
-}
 fn one(v: &V) -> bool {
     matches!(&**peel(v), E::Num(Lit::F64(x)) if *x == 1.0)
         || matches!(&**peel(v), E::Num(Lit::F32(x)) if *x == 1.0)

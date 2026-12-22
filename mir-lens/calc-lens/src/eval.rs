@@ -3,19 +3,28 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use E::*;
+use astro_float::BigFloat;
 
+use crate::error::{self, Shadow};
 use crate::expr::*;
 use crate::walk::Calc;
 
+/// A value. Floats carry their exact counterpart when error is measured.
 #[derive(Clone, Debug)]
-enum X {
+pub enum X {
     N(Lit),
+    S(Lit, Rc<BigFloat>),
     Arr(Rc<Vec<X>>),
     Agg(i128, Rc<Vec<X>>),
 }
+impl X {
+    fn plain(&self) -> X {
+        if let X::S(l, _) = self { X::N(*l) } else { self.clone() }
+    }
+}
 type R = Result<X, String>;
 pub struct Case {
-    args: Vec<String>,
+    pub args: Vec<String>,
     want: Vec<String>,
 }
 
@@ -31,7 +40,7 @@ pub fn read_cases(file: &str) -> HashMap<String, Vec<Case>> {
     }
     m
 }
-fn parse(s: &str) -> X {
+pub fn parse(s: &str) -> X {
     if let Some(s) = s.strip_prefix('[') {
         let (mut v, mut depth, mut cur) = (vec![], 0, String::new());
         for c in s[..s.len() - 1].chars() {
@@ -60,6 +69,7 @@ fn parse(s: &str) -> X {
 }
 fn show(x: &X) -> String {
     match x {
+        X::S(l, _) => show(&X::N(*l)),
         X::N(Lit::F64(f)) => format!("d{:x}", f.to_bits()),
         X::N(Lit::F32(f)) => format!("s{:x}", f.to_bits()),
         X::N(Lit::Int(i)) => i.to_string(),
@@ -72,8 +82,7 @@ fn show(x: &X) -> String {
 pub fn check(name: &str, calc: &Calc, cases: &[Case]) {
     let (mut good, mut first) = (0, None);
     for c in cases {
-        let env = calc.params.iter().cloned().zip(c.args.iter().map(|a| parse(a))).collect();
-        let mut m = Machine { calc, env, memo: HashMap::new(), loops: HashMap::new(), steps: 0 };
+        let mut m = Machine::new(calc, c.args.iter().map(|a| parse(a)).collect(), None);
         let got: Result<Vec<String>, String> = std::iter::once(&calc.result)
             .chain(calc.outs.iter().map(|(_, v)| v))
             .map(|v| m.eval(v).map(|x| show(&x)))
@@ -96,19 +105,37 @@ pub fn check(name: &str, calc: &Calc, cases: &[Case]) {
     }
 }
 
-struct Machine<'a> {
+pub struct Machine<'a> {
     calc: &'a Calc,
     env: HashMap<String, X>,
     memo: HashMap<*const E, X>,
     loops: HashMap<usize, Vec<X>>,
     steps: usize,
+    pub shadow: Option<Shadow>,
+}
+impl<'a> Machine<'a> {
+    pub fn new(calc: &'a Calc, args: Vec<X>, shadow: Option<Shadow>) -> Self {
+        let env = calc.params.iter().cloned().zip(args).collect();
+        Machine { calc, env, memo: HashMap::new(), loops: HashMap::new(), steps: 0, shadow }
+    }
 }
 impl Machine<'_> {
-    fn eval(&mut self, v: &V) -> R {
+    /// The result of `op` on `args`, with its exact counterpart if one is wanted.
+    fn follow(&mut self, v: &V, op: &str, args: &[X], f: impl FnOnce(Vec<X>) -> R) -> R {
+        let plain = f(args.iter().map(X::plain).collect())?;
+        match &mut self.shadow {
+            Some(s) => s.follow(v, op, args, plain),
+            None => Ok(plain),
+        }
+    }
+    pub fn eval(&mut self, v: &V) -> R {
         if let Some(x) = self.memo.get(&Rc::as_ptr(v)) {
             return Ok(x.clone());
         }
         let x = self.compute(v)?;
+        if let (Some(s), X::S(l, e)) = (&mut self.shadow, &x) {
+            s.seen(v, *l, e)
+        }
         self.memo.insert(Rc::as_ptr(v), x.clone());
         Ok(x)
     }
@@ -128,25 +155,41 @@ impl Machine<'_> {
     fn compute(&mut self, v: &V) -> R {
         Ok(match &**v {
             Sym(s) => self.env.get(s).cloned().ok_or_else(|| format!("no value for {s}"))?,
-            E::Num(n) => X::N(*n),
+            E::Num(n) => match self.shadow.as_mut().and_then(|s| s.exact.constant(*n)) {
+                Some(x) => X::S(*n, Rc::new(x)),
+                None => X::N(*n),
+            },
             Bin("&&", a, b) => X::N(Lit::Bool(self.truth(a)? && self.truth(b)?)),
             Bin("||", a, b) => X::N(Lit::Bool(self.truth(a)? || self.truth(b)?)),
             Bin(o, a, b) => {
-                let (a, b) = (self.eval(a)?, self.eval(b)?);
-                arith(o, a, b)?
+                let args = [self.eval(a)?, self.eval(b)?];
+                self.follow(v, o, &args, |mut x| {
+                    let b = x.pop().unwrap();
+                    arith(o, x.pop().unwrap(), b)
+                })?
             }
-            Neg(a) => match self.eval(a)? {
-                X::N(Lit::F64(x)) => X::N(Lit::F64(-x)),
-                X::N(Lit::F32(x)) => X::N(Lit::F32(-x)),
-                X::N(Lit::Int(x)) => X::N(Lit::Int(-x)),
-                x => return Err(format!("-{x:?}")),
-            },
+            Neg(a) => {
+                let args = [self.eval(a)?];
+                self.follow(v, "neg", &args, |x| {
+                    Ok(X::N(match x[0] {
+                        X::N(Lit::F64(x)) => Lit::F64(-x),
+                        X::N(Lit::F32(x)) => Lit::F32(-x),
+                        X::N(Lit::Int(x)) => Lit::Int(-x),
+                        _ => return Err(format!("-{x:?}")),
+                    }))
+                })?
+            }
             Not(a) => X::N(Lit::Bool(!self.truth(a)?)),
             Cast(t, a) => {
-                let X::N(n) = self.eval(a)? else { return Err("cast of an aggregate".into()) };
-                X::N(cast(t, n)?)
+                let args = [self.eval(a)?];
+                let op =
+                    if matches!(t, Scalar::Int { .. }) { "float_to_int_unchecked" } else { "as" };
+                self.follow(v, op, &args, |x| match x[0] {
+                    X::N(n) => Ok(X::N(cast(t, n)?)),
+                    _ => Err("cast of an aggregate".into()),
+                })?
             }
-            Bits(t, a) => match (t, self.eval(a)?) {
+            Bits(t, a) => match (t, self.eval(a)?.plain()) {
                 (Scalar::F64, X::N(Lit::Int(i))) => X::N(Lit::F64(f64::from_bits(i as u64))),
                 (Scalar::Int { .. }, X::N(Lit::F64(f))) => X::N(Lit::Int(f.to_bits() as i128)),
                 (Scalar::F32, X::N(Lit::Int(i))) => X::N(Lit::F32(f32::from_bits(i as u32))),
@@ -202,7 +245,13 @@ impl Machine<'_> {
             },
             Call(n, x) => {
                 let x = x.iter().map(|x| self.eval(x)).collect::<Result<Vec<_>, _>>()?;
-                call(n, &x)?
+                let op = n.trim_end_matches("num").trim_end_matches("imum");
+                let op = match op {
+                    "minimum" => "min",
+                    "maximum" => "max",
+                    o => o,
+                };
+                self.follow(v, op, &x, |x| call(op, &x))?
             }
             Ite(c, a, b) => {
                 if self.truth(c)? {
@@ -234,8 +283,9 @@ impl Machine<'_> {
         let base = self.memo.clone();
         loop {
             self.steps += 1;
-            if self.steps > 2_000_000 {
-                return Err("too many iterations".into());
+            let most = if self.shadow.is_some() { error::ROUNDS } else { 2_000_000 };
+            if self.steps > most || !error::round() {
+                return Err(error::TOO_LONG.into());
             }
             self.loops = outer.clone();
             self.memo = base.clone();
@@ -357,6 +407,18 @@ fn call(n: &str, x: &[X]) -> R {
                 "sin" => |x| x.sin(),
                 "cos" => |x| x.cos(),
                 "tan" => |x| x.tan(),
+                "asin" => |x| x.asin(),
+                "acos" => |x| x.acos(),
+                "atan" => |x| x.atan(),
+                "sinh" => |x| x.sinh(),
+                "cosh" => |x| x.cosh(),
+                "tanh" => |x| x.tanh(),
+                "asinh" => |x| x.asinh(),
+                "acosh" => |x| x.acosh(),
+                "atanh" => |x| x.atanh(),
+                "log2" => |x| x.log2(),
+                "log10" => |x| x.log10(),
+                "cbrt" => |x| x.cbrt(),
                 n => return Err(format!("no evaluation rule for {n}")),
             })
         };
@@ -372,10 +434,22 @@ fn call(n: &str, x: &[X]) -> R {
         ("copysign", [X::N(Lit::F64(a)), X::N(Lit::F64(b))]) => Ok(X::N(Lit::F64(a.copysign(*b)))),
         ("powf", [X::N(Lit::F64(a)), X::N(Lit::F64(b))]) => Ok(X::N(Lit::F64(a.powf(*b)))),
         ("powi", [X::N(Lit::F64(a)), X::N(Lit::Int(b))]) => Ok(X::N(Lit::F64(a.powi(*b as i32)))),
+        ("hypot", [X::N(Lit::F32(a)), X::N(Lit::F32(b))]) => Ok(X::N(Lit::F32(a.hypot(*b)))),
+        ("copysign", [X::N(Lit::F32(a)), X::N(Lit::F32(b))]) => Ok(X::N(Lit::F32(a.copysign(*b)))),
+        ("powf", [X::N(Lit::F32(a)), X::N(Lit::F32(b))]) => Ok(X::N(Lit::F32(a.powf(*b)))),
+        ("powi", [X::N(Lit::F32(a)), X::N(Lit::Int(b))]) => Ok(X::N(Lit::F32(a.powi(*b as i32)))),
+        ("mul_add", [X::N(Lit::F32(a)), X::N(Lit::F32(b)), X::N(Lit::F32(c))]) => {
+            Ok(X::N(Lit::F32(a.mul_add(*b, *c))))
+        }
         ("mul_add", [X::N(Lit::F64(a)), X::N(Lit::F64(b)), X::N(Lit::F64(c))]) => {
             Ok(X::N(Lit::F64(a.mul_add(*b, *c))))
         }
         ("float_to_int_unchecked", [X::N(Lit::F64(f))]) => Ok(X::N(Lit::Int(*f as i128))),
+        ("float_to_int_unchecked", [X::N(Lit::F32(f))]) => Ok(X::N(Lit::Int(*f as i128))),
+        ("max", [X::N(Lit::F64(a)), X::N(Lit::F64(b))]) => Ok(X::N(Lit::F64(a.max(*b)))),
+        ("min", [X::N(Lit::F64(a)), X::N(Lit::F64(b))]) => Ok(X::N(Lit::F64(a.min(*b)))),
+        ("max", [X::N(Lit::F32(a)), X::N(Lit::F32(b))]) => Ok(X::N(Lit::F32(a.max(*b)))),
+        ("min", [X::N(Lit::F32(a)), X::N(Lit::F32(b))]) => Ok(X::N(Lit::F32(a.min(*b)))),
         ("max", [X::N(Lit::Int(a)), X::N(Lit::Int(b))]) => Ok(X::N(Lit::Int(*a.max(b)))),
         ("min", [X::N(Lit::Int(a)), X::N(Lit::Int(b))]) => Ok(X::N(Lit::Int(*a.min(b)))),
         ("saturating_sub", [X::N(Lit::Int(a)), X::N(Lit::Int(b))]) => {

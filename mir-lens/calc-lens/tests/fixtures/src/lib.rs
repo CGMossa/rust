@@ -1,6 +1,7 @@
 //! One small function per behaviour the lens has to get right.
 //! `examples/cases.rs` runs each of them on random inputs, and the lens must
 //! reproduce every result bit for bit from its own expression graph.
+pub mod history;
 use interpn::one_dim::linear::Linear1D;
 use interpn::one_dim::{Interp1D, RegularGrid1D};
 
@@ -149,4 +150,181 @@ pub fn asinh_2022(x: f64) -> f64 {
     let ax = x.abs();
     let ix = 1.0 / ax;
     (ax + (ax / (f64::hypot(1.0, ix) + ix))).ln_1p().copysign(x)
+}
+
+// --- for `--error`
+/// Overflows long before the true result does.
+pub fn naive_norm(x: f64, y: f64) -> f64 {
+    (x * x + y * y).sqrt()
+}
+/// `(1 + x) - 1`: with `x` near 1e-10, about 6 of 16 digits survive.
+pub fn there_and_back(x: f64) -> f64 {
+    (1.0 + x) - 1.0
+}
+
+// --- for `--with`
+pub fn lerp<
+    T: Copy + std::ops::Add<Output = T> + std::ops::Sub<Output = T> + std::ops::Mul<Output = T>,
+>(
+    a: T,
+    b: T,
+    t: T,
+) -> T {
+    a + (b - a) * t
+}
+pub fn sum_of<const N: usize>(x: [f64; N]) -> f64 {
+    let mut s = 0.0;
+    for i in 0..N {
+        s += x[i];
+    }
+    s
+}
+
+// --- structs of numbers as inputs, constants behind references
+pub struct Normal {
+    pub mean: f64,
+    pub sd: f64,
+}
+impl Normal {
+    pub fn log_density(&self, x: f64) -> f64 {
+        let z = (x - self.mean) / self.sd;
+        -0.5 * z * z - self.sd.ln()
+    }
+}
+pub fn clamp_unit(x: f64) -> f64 {
+    const LIMITS: &(f64, f64) = &(0.25, 0.75);
+    if x < LIMITS.0 {
+        LIMITS.0
+    } else if x > LIMITS.1 {
+        LIMITS.1
+    } else {
+        x
+    }
+}
+/// Its many merged branches once kept the lens busy for minutes.
+pub fn rectilinear(grids: &[&[f64]], vals: &[f64], x: &[&[f64]], out: &mut [f64]) -> bool {
+    interpn::multilinear::rectilinear::interpn(grids, vals, x, out).is_ok()
+}
+const REFERENCE: Normal = Normal { mean: 0.5, sd: 2.0 };
+pub fn standardized(x: f64) -> f64 {
+    let r = REFERENCE;
+    (x - r.mean) / r.sd
+}
+/// Calls itself twice, so opening the calls doubles the work at every level.
+pub fn reflected(x: f64) -> f64 {
+    if x < 0.5 { reflected(1.0 - x) / (x * reflected(x + 1.0)) } else { x.ln() }
+}
+fn power(x: f64, n: u32) -> f64 {
+    if n == 0 { 1.0 } else { x * power(x, n - 1) }
+}
+pub fn cube(x: f64) -> f64 {
+    power(x, 3)
+}
+const COEFFICIENTS: &[f64] = &[0.25, -1.5, 3.0];
+static FACTORIALS: [f64; 80] = {
+    let (mut t, mut i) = ([1.0; 80], 1);
+    while i < 80 {
+        t[i] = t[i - 1] * i as f64;
+        i += 1;
+    }
+    t
+};
+pub fn horner_table(x: f64) -> f64 {
+    COEFFICIENTS.iter().rev().fold(0.0, |acc, c| acc * x + c)
+}
+pub fn over_factorial(x: f64, n: usize) -> f64 {
+    x / FACTORIALS[n]
+}
+pub fn tail(x: f64) -> f64 {
+    (-x).exp()
+}
+pub fn logistic(x: f64) -> f64 {
+    x.exp() / (1.0 + x.exp())
+}
+/// Takes about `x` rounds.
+pub fn slow_sum(x: f64) -> f64 {
+    let (mut s, mut k) = (0.0, 1.0);
+    while k < x {
+        s += 1.0 / k;
+        k += 1.0;
+    }
+    s
+}
+
+// --- numbers kept as pairs, whose parts are used many times over
+type Pair = (f64, f64);
+fn two_sum(a: f64, b: f64) -> Pair {
+    let s = a + b;
+    let v = s - a;
+    (s, (a - (s - v)) + (b - v))
+}
+fn pair_mul(a: Pair, b: Pair) -> Pair {
+    let p = a.0 * b.0;
+    two_sum(p, a.0.mul_add(b.0, -p) + a.0 * b.1 + a.1 * b.0 + a.1 * b.1)
+}
+fn pair_add(a: Pair, b: Pair) -> Pair {
+    let (s, e) = two_sum(a.0, b.0);
+    two_sum(s, e + a.1 + b.1)
+}
+fn pair_div(a: Pair, d: f64) -> Pair {
+    let q = a.0 / d;
+    two_sum(q, ((-q).mul_add(d, a.0) + a.1) / d)
+}
+fn pair_ratio(a: Pair, b: Pair) -> Pair {
+    let q = a.0 / b.0;
+    let p = pair_mul((q, 0.0), b);
+    let r = pair_add(a, (-p.0, -p.1));
+    pair_add((q, 0.0), ((r.0 + r.1) / b.0, 0.0))
+}
+pub fn pair_log(x: f64) -> f64 {
+    let x = if x > 1.5 { x * 0.5 } else { x };
+    let r = pair_ratio(pair_add((x, 0.0), (-1.0, 0.0)), pair_add((x, 0.0), (1.0, 0.0)));
+    let r2 = pair_mul(r, r);
+    let (mut term, mut sum) = (r, r);
+    for i in 1..=24 {
+        term = pair_mul(term, r2);
+        sum = pair_add(sum, pair_div(term, f64::from(2 * i + 1)));
+        if term.0.abs() <= f64::EPSILON * f64::EPSILON * sum.0.abs() {
+            break;
+        }
+    }
+    let s = pair_mul((2.0, 0.0), sum);
+    s.0 + s.1
+}
+/// The same logarithm with its exponent, over the shape that once took the printer forever.
+pub fn pair_log_full(value: f64) -> (f64, f64) {
+    if value <= 0.0 || !value.is_finite() {
+        return (value.ln(), 0.0);
+    }
+    if value == 1.0 {
+        return (0.0, 0.0);
+    }
+    let (mut scaled, mut shift) = (value, 0_i32);
+    if scaled < f64::MIN_POSITIVE {
+        scaled *= 18_014_398_509_481_984.0;
+        shift = -54;
+    }
+    let bits = scaled.to_bits();
+    let mut exponent = ((bits >> 52) & 0x7ff) as i32 - 1023 + shift;
+    let mut m = f64::from_bits((bits & 0x000f_ffff_ffff_ffff) | (1023_u64 << 52));
+    if m > std::f64::consts::SQRT_2 {
+        m *= 0.5;
+        exponent += 1;
+    }
+    let r = pair_ratio(pair_add((m, 0.0), (-1.0, 0.0)), pair_add((m, 0.0), (1.0, 0.0)));
+    let r2 = pair_mul(r, r);
+    let (mut term, mut sum) = (r, r);
+    for i in 1..=24 {
+        term = pair_mul(term, r2);
+        sum = pair_add(sum, pair_div(term, f64::from(2 * i + 1)));
+        if term.0.abs() <= f64::EPSILON * f64::EPSILON * sum.0.abs() {
+            break;
+        }
+    }
+    let ln2 = (std::f64::consts::LN_2, 2.3190468138462996e-17);
+    pair_add(pair_mul((f64::from(exponent), 0.0), ln2), pair_mul((2.0, 0.0), sum))
+}
+/// The third power is exact in the reference precision.
+pub fn skew_term(x: f64, mean: f64) -> f64 {
+    (x - mean).powi(3) / ((x - mean) * (x - mean)).powf(1.5)
 }

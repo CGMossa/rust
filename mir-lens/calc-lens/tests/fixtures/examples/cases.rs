@@ -1,4 +1,5 @@
 //! Prints `name<TAB>arg...<TAB>=><TAB>result[<TAB>out-argument]`, floats as raw bits.
+use fixtures::history::*;
 use fixtures::*;
 struct Rng(u64);
 impl Rng {
@@ -77,5 +78,19 @@ fn main() {
         case!(asinh_2019, [f(t)], f(asinh_2019(t)));
         case!(asinh_2020, [f(t)], f(asinh_2020(t)));
         case!(asinh_2022, [f(t)], f(asinh_2022(t)));
+        case!(horner_table, [f(t)], f(horner_table(t)));
+        let t = 10f64.powf(r.f(-12.0, 1.0));
+        case!(acosh_old, [f(1.0 + t)], f(acosh_old(1.0 + t)));
+        case!(acosh_new, [f(1.0 + t)], f(acosh_new(1.0 + t)));
+        case!(to_degrees_old, [s(t as f32)], s(to_degrees_old(t as f32)));
+        case!(yeo_johnson_old, [f(t), f(d)], f(yeo_johnson_old(t, d)));
+        case!(yeo_johnson_new, [f(t), f(d)], f(yeo_johnson_new(t, d)));
+        case!(l1_loss_old, [f(t)], f(l1_loss_old(t)));
+        case!(cauchy_loss_old, [f(t), f(d)], f(cauchy_loss_old(t, d)));
+        case!(welsch_loss_new, [f(t), f(d)], f(welsch_loss_new(t, d)));
+        case!(weibull_cdf_old, [f(t), f(c), f(d)], f(weibull_cdf_old(t, c, d)));
+        case!(rayleigh_quantile_new, [f(t / 20.0), f(d)], f(rayleigh_quantile_new(t / 20.0, d)));
+        case!(pmt_old, [f(t / 20.0), f(c), f(a)], f(pmt_old(t / 20.0, c, a)));
+        case!(pmt_new, [f(t / 20.0), f(c), f(a)], f(pmt_new(t / 20.0, c, a)));
     }
 }

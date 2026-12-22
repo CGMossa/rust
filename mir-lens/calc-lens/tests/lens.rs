@@ -25,9 +25,9 @@ fn all() -> &'static str {
 }
 /// The section the lens printed for one function.
 fn section<'a>(text: &'a str, name: &str) -> &'a str {
-    let head = format!("fn {name}(");
+    let (head, method) = (format!("fn {name}("), format!("::{name}("));
     text.split("\n\n")
-        .find(|s| s.trim_start().starts_with(&head))
+        .find(|s| s.trim_start().starts_with(&head) || s.lines().next().unwrap().contains(&method))
         .unwrap_or_else(|| panic!("no section for {name} in:\n{text}"))
 }
 fn body_lines(s: &str) -> usize {
@@ -74,6 +74,19 @@ fn every_formula_reproduces_the_real_function_bit_for_bit() {
         "asinh_2019",
         "asinh_2020",
         "asinh_2022",
+        "horner_table",
+        "acosh_old",
+        "acosh_new",
+        "to_degrees_old",
+        "yeo_johnson_old",
+        "yeo_johnson_new",
+        "l1_loss_old",
+        "cauchy_loss_old",
+        "welsch_loss_new",
+        "weibull_cdf_old",
+        "rayleigh_quantile_new",
+        "pmt_old",
+        "pmt_new",
     ] {
         has(&report, &format!("{name}: 200/200 bit-identical"));
     }
@@ -165,4 +178,214 @@ fn a_printed_name_means_one_thing() {
             seen.push(name);
         }
     }
+}
+
+/// Correct digits of the result: (worst, typical).
+fn digits(name: &str, ranges: &[&str]) -> (f64, f64) {
+    worst_and_typical(&measured(&[name], ranges))
+}
+fn measured(names: &[&str], ranges: &[&str]) -> String {
+    let mut args = vec!["--error"];
+    names.iter().for_each(|n| args.extend(["--fn", n]));
+    ranges.iter().for_each(|r| args.extend(["--range", r]));
+    lens(&args)
+}
+fn worst_and_typical(out: &str) -> (f64, f64) {
+    let line = out
+        .lines()
+        .find(|l| l.contains("correct digits at worst"))
+        .unwrap_or_else(|| panic!("no measurement in:\n{out}"));
+    let num: Vec<f64> = line
+        .split_whitespace()
+        .filter_map(|w| w.trim_matches([',', '(', ')']).parse().ok())
+        .collect();
+    (num[num.len() - 2], num[num.len() - 1])
+}
+#[test]
+fn error_matches_a_loss_worked_out_by_hand() {
+    // 1 + 1e-10 is rounded by at most 2^-53, so the difference keeps -log10(2^-53 / 1e-10) = 5.95 digits.
+    let (worst, _) = digits("there_and_back", &["x=1e-10..1.0001e-10"]);
+    assert!((5.9..6.3).contains(&worst), "{worst}");
+}
+#[test]
+fn error_separates_the_old_asinh_from_the_fixed_one() {
+    for (name, range, ok) in [
+        ("asinh_2019", "x=-1e9..-1e8", 0.0..1.0),
+        ("asinh_2020", "x=1e-9..1e-7", 6.0..9.5),
+        ("asinh_2022", "x=1e-9..1e-7", 15.0..17.0),
+        ("asinh_2022", "x=-1e9..-1e8", 15.0..17.0),
+    ] {
+        let (worst, _) = digits(name, &[range]);
+        assert!(ok.contains(&worst), "{name} on {range}: {worst}");
+    }
+}
+/// `1 + 1e-200` needs far more than the 256 bits the reference starts with.
+#[test]
+fn error_reference_is_precise_enough_for_tiny_inputs() {
+    assert!(digits("asinh_2020", &["x=1e-200..2e-200"]).0 < 1.0);
+    assert!(digits("asinh_2022", &["x=1e-200..2e-200"]).0 > 15.0);
+}
+#[test]
+fn error_sees_overflow_of_an_intermediate_value() {
+    assert!(digits("naive_norm", &["x=1e200..2e200", "y=1e200..2e200"]).0 < 1.0);
+    assert!(digits("naive_norm", &["x=1..2", "y=1..2"]).0 > 15.0);
+    let out = measured(&["naive_norm"], &["x=1e200..2e200", "y=1e200..2e200"]);
+    has(&out, "out of range on 200 inputs: `x * x`");
+}
+#[test]
+fn error_counts_a_correct_underflow_as_correct() {
+    // The true value is below the smallest f64, so 0 is the right answer.
+    assert_eq!(digits("tail", &["x=800..900"]).0, 16.0);
+}
+#[test]
+fn error_reports_nan_where_there_is_a_true_value() {
+    let out = measured(&["logistic"], &["x=700..900"]);
+    has(&out, "gave NaN although the exact result is a number");
+}
+#[test]
+fn error_blames_the_line_and_shows_when_a_pattern_is_harmless() {
+    // x0 near 1e6 is rounded by 5.8e-11; relative to the step 0.01 that leaves about 8 digits.
+    let s = lens(&[
+        "--fn",
+        "linear1d",
+        "--error",
+        "--range",
+        "start=1e6..1.001e6",
+        "--range",
+        "step=0.01..0.0101",
+        "--range",
+        "x=1e6..1.001e6",
+    ]);
+    has(&s, "digits: `x1 - x0`");
+    has(&s, "worst at start = ");
+    let (worst, _) = digits("update", &["x=1..2", "delta=1..2", "scale=1..2"]);
+    assert!(worst > 15.0, "{worst}");
+}
+#[test]
+fn index_arithmetic_is_shown_unless_folded() {
+    let args = ["--fn", "multilinear2d"];
+    has(&lens(&args), "i'2 = i + (loc + 1)");
+    let s = lens(&[&args[..], &["--fold"]].concat());
+    lacks(&s, "i'2 = ");
+    has(&s, "interped'3 = ");
+    has(&s, "hidden by --fold: ");
+}
+#[test]
+fn generic_functions_are_opened_with_given_types_and_never_skipped_silently() {
+    has(section(&lens(&["--fn", "lerp", "--with", "T=f64"]), "lerp"), "RESULT = a + ((b - a) * t)");
+    has(section(&lens(&["--fn", "sum_of", "--with", "N=3"]), "sum_of"), "x[2]");
+    has(all(), "generic, skipped: lerp<T>, sum_of<N>");
+}
+
+/// Bugs from published code, on inputs that are ordinary for the formula rather than chosen for the bug.
+#[test]
+fn error_tells_every_historical_bug_from_its_fix() {
+    let small = ["x=1e-12..10", "s=1e-12..10", "lambda=0.1..3", "scale=0.1..10", "p=1e-12..0.999"];
+    let more = ["sigma=0.1..10", "rate=1e-6..0.1", "nper=1..360", "pv=1e3..1e6"];
+    // One run per set of ranges: a run compiles the fixtures and is what takes the time.
+    let runs: &[(&[&str], Vec<&str>)] = &[
+        (&["acosh"], vec!["x=1.000000000001..1.01"]),
+        (&["to_degrees"], vec!["x=0.001..10"]),
+        (
+            &["yeo_johnson", "l1_loss", "cauchy_loss", "welsch_loss", "rayleigh_quantile", "pmt"],
+            [&small[..], &more].concat(),
+        ),
+        (
+            &["weibull_cdf", "log_softmax"],
+            vec![
+                "x=1e-6..10",
+                "scale=0.1..10",
+                "shape=0.5..3",
+                "a=10..30",
+                "b=-10..10",
+                "c=-10..10",
+            ],
+        ),
+    ];
+    let mut wrong = vec![];
+    for (names, ranges) in runs {
+        let versions: Vec<String> =
+            names.iter().flat_map(|n| [format!("{n}_old"), format!("{n}_new")]).collect();
+        let out = measured(&versions.iter().map(String::as_str).collect::<Vec<_>>(), ranges);
+        for name in *names {
+            let digits = |v| worst_and_typical(section(&out, &format!("{name}_{v}"))).0;
+            let mark =
+                |v| if section(all(), &format!("{name}_{v}")).contains("!!") { "!!" } else { "  " };
+            let (old, new) = (digits("old"), digits("new"));
+            println!("{name:<18} old {old:>4.1} {} new {new:>4.1} {}", mark("old"), mark("new"));
+            // A rounded π costs one rounding step in f32; the others lose whole digits.
+            if new - old < if *name == "to_degrees" { 0.2 } else { 2.5 } {
+                wrong.push(*name)
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "not told apart: {wrong:?}");
+}
+#[test]
+fn structs_of_numbers_are_measured_too() {
+    let s = lens(&["--fn", "log_density", "--error", "--range", "self.sd=0.1..10"]);
+    has(&s, "z = (x - self.mean) / self.sd");
+    has(&s, "correct digits at worst");
+}
+#[test]
+fn constants_behind_references_are_read() {
+    let s = section(all(), "clamp_unit");
+    has(s, "0.25");
+    lacks(s, "const &");
+}
+/// Whatever the input, an answer or an honest refusal has to come in reasonable time.
+#[test]
+fn work_is_bounded() {
+    let start = std::time::Instant::now();
+    let s = lens(&["--fn", "rectilinear"]);
+    has(&s, "gave up");
+    has(&s, "--stop");
+    assert!(start.elapsed().as_secs() < 60, "{:?}", start.elapsed());
+}
+#[test]
+fn recursion_stays_a_call_unless_its_end_is_known() {
+    let s = section(all(), "reflected");
+    has(s, "reflected(1.0 - x)");
+    has(s, "reflected(x + 1.0)");
+    lacks(section(all(), "cube"), "power(");
+}
+#[test]
+fn struct_constants_are_read() {
+    has(section(all(), "standardized"), "(x - 0.5) / 2");
+}
+#[test]
+fn constant_tables_are_read() {
+    let s = section(all(), "horner_table");
+    has(s, "3.0");
+    has(s, "0.25");
+    lacks(s, "const &");
+    let s = section(all(), "over_factorial");
+    has(s, "80 values");
+    lacks(s, "NOT MODELLED");
+}
+#[test]
+fn methods_carry_the_name_of_their_type() {
+    has(all(), "fn Normal::log_density(self, x)");
+}
+#[test]
+fn measuring_long_loops_is_bounded_and_says_so() {
+    let start = std::time::Instant::now();
+    let out = measured(&["slow_sum"], &["x=10..1e7"]);
+    has(&out, "inputs take too many rounds and are left out");
+    assert!(start.elapsed().as_secs() < 60, "{:?}", start.elapsed());
+}
+#[test]
+fn shared_parts_are_written_once_and_lines_stay_readable() {
+    for f in ["pair_log", "pair_log_full"] {
+        let s = section(all(), f);
+        let longest = s.lines().map(|l| l.chars().count()).max().unwrap();
+        assert!(longest < 400, "{longest} columns in:\n{s}");
+        assert!(body_lines(s) < 130, "{} lines", body_lines(s));
+    }
+}
+#[test]
+fn error_handles_powers_that_are_exact() {
+    let start = std::time::Instant::now();
+    assert!(digits("skew_term", &["x=1..2", "mean=3..4"]).0 > 14.0);
+    assert!(start.elapsed().as_secs() < 60, "{:?}", start.elapsed());
 }
