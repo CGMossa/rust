@@ -366,9 +366,44 @@ fn constants_behind_references_are_read() {
 #[test]
 fn work_is_bounded() {
     let (s, seconds) = timed(&["--fn", "rectilinear"]);
-    has(&s, "gave up");
-    has(&s, "--stop");
+    has(&s, "-- kept closed");
     assert!(seconds < 40, "{seconds} s");
+}
+/// Only the heavy calls stay closed, and they are named. The formula around them is shown.
+#[test]
+fn a_function_that_is_too_big_is_shown_around_its_heavy_calls() {
+    let s = lens(&["--fn", "table_then_scale"]);
+    lacks(&s, "gave up");
+    has(&s, "* scale) + 1.0");
+    has(&s, "interpn(grids, vals, true, x");
+    let kept = s.lines().find(|l| l.contains("-- kept closed, or the whole would be too big: "));
+    let kept = kept.expect("no line that names them").split_once("big: ").unwrap().1;
+    for name in kept.split_once("; see").unwrap().0.split(", ") {
+        has(&s, &format!("{name}("));
+    }
+    // Nothing is kept closed where everything fits.
+    lacks(section(all(), "multilinear2d"), "kept closed");
+}
+/// The branches around a closed call are easy, so a score for them alone would look perfect.
+#[test]
+fn there_is_no_score_without_the_heavy_calls() {
+    let s = lens(&["--fn", "table_or_zero", "--error", "--samples", "20"]);
+    lacks(&s, "fewest correct digits found");
+    has(&s, "not measured: the result depends on interpn, which is kept closed; try --fn interpn");
+}
+#[test]
+fn made_up_names_leave_the_names_in_the_code_alone() {
+    let s = section(all(), "own_t1");
+    has(s, "t1 = t2 * t2");
+    has(s, "RESULT = ((t1 * t1) + 1.0) / (t1 + 2.0)");
+}
+#[test]
+fn parallel_halves_are_opened() {
+    let s = section(all(), "both_halves");
+    has(s, "left = a * 2.0");
+    has(s, "right = b + 1.0");
+    has(s, "RESULT = left - right");
+    lacks(s, "NOT MODELLED");
 }
 #[test]
 fn recursion_stays_a_call_unless_its_end_is_known() {

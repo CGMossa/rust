@@ -25,6 +25,7 @@ pub fn show(name: &str, calc: &Calc, fold: bool, measured: Option<&Measured>) {
         out: vec![],
         indent: 1,
         temps: 0,
+        theirs: HashSet::new(),
     };
     for n in &calc.params {
         p.unique(n);
@@ -47,6 +48,7 @@ pub fn show(name: &str, calc: &Calc, fold: bool, measured: Option<&Measured>) {
         &calc.loops,
         calc.outs.iter().map(|(_, v)| v).chain([&calc.result]).cloned().collect(),
     );
+    p.theirs = reached.names.iter().map(|n| n.0.clone()).chain(calc.params.clone()).collect();
     let mut results = vec![];
     if !matches!(&*calc.result, Agg(n, ..) if n == "()") {
         let s = p.expr(&calc.result);
@@ -88,6 +90,14 @@ pub fn show(name: &str, calc: &Calc, fold: bool, measured: Option<&Measured>) {
     }
     if !p.hidden.is_empty() {
         println!("  -- {} index lines hidden by --fold: {}", p.hidden.len(), p.hidden.join(", "))
+    }
+    let names: Vec<&str> =
+        calc.kept.iter().filter(|n| reached.calls.contains(*n)).map(String::as_str).collect();
+    if !names.is_empty() {
+        println!(
+            "  -- kept closed, or the whole would be too big: {}; see inside with --fn NAME",
+            names.join(", ")
+        )
     }
     let notes: Vec<String> = calc
         .notes
@@ -150,6 +160,8 @@ struct Printer<'a> {
     out: Vec<String>,
     indent: usize,
     temps: usize,
+    /// Names the user's code gives to values.
+    theirs: HashSet<String>,
 }
 impl Printer<'_> {
     fn count(&mut self, v: &V) {
@@ -330,8 +342,13 @@ impl Printer<'_> {
             _ => shared && s.len() > 60,
         };
         if named {
-            self.temps += 1;
-            let t = format!("t{}", self.temps);
+            let t = loop {
+                self.temps += 1;
+                let t = format!("t{}", self.temps);
+                if !self.theirs.contains(&t) {
+                    break t;
+                }
+            };
             self.line(format!("{t} = {s}"), "", Some(v));
             self.done.insert(Rc::as_ptr(v), t.clone());
             return t;

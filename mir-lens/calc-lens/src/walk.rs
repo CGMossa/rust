@@ -36,6 +36,10 @@ type Exits = Vec<(usize, V, State)>;
 const RETURN: usize = usize::MAX;
 /// Loops with at most this many constant iterations are unrolled.
 const UNROLL: usize = 9;
+/// Steps after which a round of a loop is too costly to try a few more on the off chance.
+const COSTLY: usize = 100_000;
+/// Steps for one call when a function does not fit as a whole. What needs more is kept closed.
+const SHARES: [usize; 2] = [500_000, 100_000];
 /// Kept as names: their insides are bit manipulation, not the user's calculation.
 const LEAVES: &[&str] = &[
     "floor", "ceil", "round", "trunc", "sqrt", "abs", "exp", "exp_m1", "ln", "ln_1p", "log10",
@@ -52,6 +56,8 @@ pub struct Calc {
     pub loops: Vec<LoopRec>,
     pub calls: usize,
     pub notes: BTreeMap<String, usize>,
+    /// Calls that were too big to open.
+    pub kept: BTreeSet<String>,
     pub checks: Vec<Check>,
     /// Integer operations that would stop the program if they overflowed.
     pub overflows: Vec<V>,
@@ -63,10 +69,16 @@ pub struct Calc {
 
 /// The calculation of `inst`, or why there is none.
 pub fn calculation(inst: Instance, opts: &Opts) -> Result<Calc, &'static str> {
-    refill();
-    forget_names();
-    let calc = walk(inst, opts);
-    let gave_up = exhausted();
+    let (mut calc, mut gave_up) = (None, true);
+    for share in [None].into_iter().chain(SHARES.map(Some)) {
+        refill();
+        forget_names();
+        calc = walk(inst, opts, share);
+        gave_up = exhausted();
+        if !gave_up {
+            break;
+        }
+    }
     refill();
     if gave_up {
         return Err(
@@ -83,12 +95,14 @@ pub fn is_numeric(inst: Instance) -> bool {
         .chain([body.ret_local()])
         .any(|d| shape(&pointee(&d.ty).unwrap_or(d.ty)).has_float())
 }
-fn walk(inst: Instance, opts: &Opts) -> Option<Calc> {
+fn walk(inst: Instance, opts: &Opts, share: Option<usize>) -> Option<Calc> {
     let body = inst.body()?;
     let types: Vec<Ty> = body.arg_locals().iter().map(|d| pointee(&d.ty).unwrap_or(d.ty)).collect();
     let shapes = types.iter().map(shape);
     let mut w = Walker {
         opts,
+        share,
+        closed: HashMap::new(),
         frames: 0,
         ids: 0,
         loops: vec![],
@@ -143,6 +157,7 @@ fn walk(inst: Instance, opts: &Opts) -> Option<Calc> {
         loops: w.loops,
         calls: w.calls,
         notes: w.notes,
+        kept: w.closed.into_values().collect(),
         checks: w.checks,
         overflows: w.overflows,
         needed: reached.vars,
@@ -151,6 +166,10 @@ fn walk(inst: Instance, opts: &Opts) -> Option<Calc> {
 }
 struct Walker<'a> {
     opts: &'a Opts,
+    /// steps that one call may use
+    share: Option<usize>,
+    /// functions that needed more, with their names
+    closed: HashMap<Instance, String>,
     frames: usize,
     ids: usize,
     loops: Vec<LoopRec>,

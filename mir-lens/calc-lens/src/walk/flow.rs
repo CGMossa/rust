@@ -102,7 +102,7 @@ impl Walker<'_> {
                     let args: Vec<V> = args.iter().map(|o| self.operand(f, &s, o)).collect();
                     let result = match func.ty(body.locals()).unwrap().kind().rigid() {
                         Some(RigidTy::FnDef(d, g)) => match Instance::resolve(*d, g) {
-                            Ok(i) => self.call(d, i, args, &types, &mut s),
+                            Ok(i) => self.call(d.krate().name, i, args, &types, &mut s),
                             Err(_) => {
                                 self.note("unresolved call");
                                 Some(opaque("call"))
@@ -204,17 +204,22 @@ impl Walker<'_> {
             return None;
         }
         let (mark, notes, calls) = (self.mark(), self.notes.clone(), self.calls);
-        let (mut s, mut path, mut left) = (start.clone(), boolean(true), vec![]);
+        let (mut s, mut path, mut out) = (start.clone(), boolean(true), vec![]);
+        let all = left();
         for _ in 0..UNROLL {
             let mut again = None;
             for (b, c, s1) in Self::merge(self.exec(f, h, s.clone(), until, true)) {
-                if b == h {
-                    again = Some((c, s1))
-                } else {
-                    left.push((b, and(path.clone(), c), s1))
-                }
+                if b == h { again = Some((c, s1)) } else { out.push((b, and(path.clone(), c), s1)) }
             }
-            let Some((c, s1)) = again else { return Some(Self::merge(left)) };
+            let Some((c, s1)) = again else { return Some(Self::merge(out)) };
+            // A loop that may go on for as long as its data does: eight more rounds are only worth
+            // a try if they are cheap.
+            if as_bool(&c) != Some(true) && all - left() > COSTLY {
+                self.back_to(mark);
+                self.notes = notes;
+                self.calls = calls;
+                return None;
+            }
             path = and(path, c);
             s = s1;
         }

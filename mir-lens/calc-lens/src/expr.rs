@@ -11,6 +11,8 @@ const WORK: usize = 10_000_000;
 /// What opening a call costs, so that at most ten thousand are opened.
 pub const CALL: usize = 1000;
 thread_local! { static LEFT: Cell<usize> = const { Cell::new(WORK) } }
+// The call being opened may use the steps above this.
+thread_local! { static FLOOR: Cell<usize> = const { Cell::new(0) } }
 // Names that a rewritten value has lost, by name and place: it was used, if not in this form.
 thread_local! { static RENAMED: RefCell<HashSet<(String, String)>> = Default::default() }
 /// A part of `v` is about to be taken out of a named choice, which drops the name.
@@ -29,18 +31,31 @@ pub fn rename(b: &Bind) {
     RENAMED.with_borrow_mut(|r| r.insert((b.name.clone(), b.at.clone())));
 }
 pub fn refill() {
-    LEFT.set(WORK)
+    LEFT.set(WORK);
+    FLOOR.set(0)
+}
+/// Lets what follows use `n` steps, or fewer if less is allowed already. Gives the old floor.
+pub fn allow(n: usize) -> usize {
+    FLOOR.replace(FLOOR.get().max(LEFT.get().saturating_sub(n)))
+}
+/// Ends an `allow`. `back` steps are returned, for work that was thrown away.
+pub fn restore(floor: usize, back: usize) {
+    FLOOR.set(floor);
+    LEFT.set(LEFT.get() + back)
 }
 pub fn spend() -> bool {
     let n = LEFT.get();
     LEFT.set(n.saturating_sub(1));
-    n > 0
+    n > FLOOR.get()
 }
 pub fn charge(n: usize) {
     LEFT.set(LEFT.get().saturating_sub(n))
 }
+pub fn left() -> usize {
+    LEFT.get()
+}
 pub fn exhausted() -> bool {
-    LEFT.get() == 0
+    LEFT.get() <= FLOOR.get()
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -186,6 +201,8 @@ pub struct Reached {
     pub seen: HashSet<*const E>,
     pub names: HashSet<(String, String)>,
     pub symbols: HashSet<String>,
+    /// Calls that stayed calls.
+    pub calls: HashSet<String>,
     /// Something the lens could not model, which may depend on anything.
     pub unknown: bool,
     /// Loop variables: loop, position.
@@ -204,6 +221,10 @@ impl Reached {
                 }
                 Let(b) => {
                     self.names.insert((b.name.clone(), b.at.clone()));
+                }
+                // What the call writes to is named `call.out0`.
+                Call(n, _) => {
+                    self.calls.insert(n.split(".out").next().unwrap().to_string());
                 }
                 LoopVar(l, i, ..) => {
                     self.vars.insert((*l, *i));

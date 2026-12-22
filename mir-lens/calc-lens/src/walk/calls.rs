@@ -4,13 +4,13 @@ use super::*;
 impl Walker<'_> {
     pub(super) fn call(
         &mut self,
-        def: &FnDef,
+        krate: String,
         i: Instance,
         mut args: Vec<V>,
         types: &[Ty],
         s: &mut State,
     ) -> Option<V> {
-        let (full, krate) = (i.name(), def.krate().name);
+        let full = i.name();
         let name = short(&full);
         if i.is_empty_shim() {
             return Some(unit());
@@ -18,6 +18,20 @@ impl Walker<'_> {
         let std = matches!(krate.as_str(), "core" | "alloc" | "std");
         if let Some(n) = i.intrinsic_name() {
             return Some(self.intrinsic(&n, args, types, s));
+        }
+        if krate.starts_with("rayon") {
+            match (&name[..], &args[..]) {
+                ("join", [a, b]) => {
+                    let first = self.closure(a, &types[0], s)?;
+                    let second = self.closure(b, &types[1], s)?;
+                    return Some(Rc::new(Agg("(,)".into(), 0, 0, vec![first, second])));
+                }
+                ("current_num_threads", _) => return Some(self.closed(name, args, types, s)),
+                _ => {}
+            }
+        }
+        if self.closed.contains_key(&i) {
+            return Some(self.closed(name, args, types, s));
         }
         let listed = |l: &[String]| l.iter().any(|x| *x == name);
         let too_deep = !std
@@ -77,8 +91,13 @@ impl Walker<'_> {
         self.user_depth += !std as usize;
         charge(CALL);
         self.active.push(i);
-        let before = (depth == 1)
+        // Closures write to what they captured, so they can not be replaced by a name.
+        let own = !matches!(i.def.krate().name.as_str(), "core" | "alloc" | "std")
+            && !matches!(i.ty().kind().rigid(), Some(RigidTy::Closure(..)));
+        let share = self.share.filter(|_| own);
+        let before = (depth == 1 || share.is_some())
             .then(|| (args.clone(), s.clone(), self.mark(), self.notes.clone(), self.calls));
+        let (start, floor) = (left(), share.map(allow));
         let met = self.again.remove(&i);
         let r = self.run(&full, source, args, s);
         self.active.pop();
@@ -86,8 +105,21 @@ impl Walker<'_> {
         if met {
             self.again.insert(i);
         }
+        // The innermost call that used most of the share is the one that is too big.
+        let used = start - left();
+        let too_big = exhausted() && share.is_some_and(|n| used >= n / 2) && start > used;
+        if let Some(floor) = floor {
+            restore(floor, if too_big { used } else { 0 })
+        }
         if let Some((args, state, loops, notes, calls)) = before {
-            if endless {
+            if too_big {
+                self.back_to(loops);
+                (*s, self.notes, self.calls) = (state, notes, calls - 1);
+                self.user_depth -= !std as usize;
+                self.closed.insert(i, name.clone());
+                return Some(self.closed(name, args, types, s));
+            }
+            if depth == 1 && endless {
                 self.back_to(loops);
                 (*s, self.notes, self.calls) = (state, notes, calls - 1);
                 self.user_depth -= !std as usize;
@@ -97,6 +129,20 @@ impl Walker<'_> {
         }
         self.user_depth -= !std as usize;
         r
+    }
+    /// Calls the closure `v` that takes no arguments.
+    fn closure(&mut self, v: &V, ty: &Ty, s: &mut State) -> Option<V> {
+        let known = match ty.kind().rigid() {
+            Some(RigidTy::Closure(d, g)) => {
+                Instance::resolve_closure(*d, g, ClosureKind::FnOnce).ok()
+            }
+            _ => None,
+        };
+        let Some(i) = known else {
+            self.note("call through a function pointer");
+            return Some(self.closed("indirect".into(), vec![v.clone()], &[*ty], s));
+        };
+        self.call(i.def.krate().name, i, vec![v.clone(), unit()], &[*ty, Ty::new_tuple(&[])], s)
     }
     pub(super) fn intrinsic(&mut self, n: &str, args: Vec<V>, types: &[Ty], s: &mut State) -> V {
         match n {

@@ -460,3 +460,28 @@ pub fn gap_above(xs: &[f64], x: f64) -> f64 {
         None => 0.0,
     }
 }
+/// Opening every call takes too long, but the outer formula must stay visible.
+pub fn table_then_scale(grids: &[&[f64]], vals: &[f64], x: &[&[f64]], scale: f64) -> f64 {
+    let mut out = [0.0];
+    if interpn::multicubic::rectilinear::interpn(grids, vals, true, x, &mut out).is_err() {
+        return f64::NAN;
+    }
+    out[0] * scale + 1.0
+}
+/// The calculation is in the two closures, not in rayon's thread pool.
+pub fn both_halves(a: f64, b: f64) -> f64 {
+    let (left, right) = rayon::join(|| a * 2.0, || b + 1.0);
+    left - right
+}
+fn squared(v: f64) -> f64 {
+    v * v
+}
+/// The lens makes up names like `t1` too, and must leave this one alone.
+pub fn own_t1(a: f64, b: f64, c: f64) -> f64 {
+    let t1 = squared(a * b + b * c + c * a - a * b * c + a / b + b / c + c / a);
+    (t1 * t1 + 1.0) / (t1 + 2.0)
+}
+/// Most inputs never reach the table.
+pub fn table_or_zero(grids: &[&[f64]], vals: &[f64], x: &[&[f64]], scale: f64) -> f64 {
+    if scale > 1e-9 { scale * 0.5 } else { table_then_scale(grids, vals, x, scale) }
+}

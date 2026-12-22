@@ -49,6 +49,7 @@ Lines that start with `--` come after the result:
 | `may overflow, in any step: ...` | Integer arithmetic that stops a debug build, and wraps in a release build. |
 | `never used: with_tax (...), argument tax` | A named value or an argument on which neither the result nor a check depends. |
 | `perhaps never used` | The same, but part of the function is not modelled, so it may be used there. |
+| `kept closed, or the whole would be too big: ...` | Calls that are only shown by name. What they need is not listed. See inside with `--fn NAME`. |
 | `NOT MODELLED: ...` | What the lens could not follow. |
 
 Repeated checks are listed once, and a check is left out if a stronger one is listed. The standard library's checks of its
@@ -91,11 +92,15 @@ They are places to look, not proven errors.
 
 ## Can the output be trusted?
 
-`--check` evaluates the same expressions that are printed and compares with the compiled program,
-bit for bit. The tests do this for some 30 functions with 200 inputs each. The check covers the
-expressions, not the printed text; names have a separate test.
+`--check` evaluates the lens's own copy of the formulas on recorded inputs and compares with the compiled program,
+bit for bit. The tests do this for some 30 functions with 200 inputs each. It leaves two gaps:
 
-The lens assumes no panic, no integer overflow, and that loops end. What it cannot follow is printed
+- **The printed text.** Printing comes after, and a passing check does not cover it. Twice, one printed name stood for
+  two values while every check passed. The tests now look for that, but still compare a few lines with the
+  source, above all where names repeat (`x`, `x'2`).
+- **Branches that no recorded input reaches.** Record inputs for every branch.
+
+The lens lists what must hold, and assumes that it does and that loops end. What it cannot follow is printed
 as `⟨…⟩` and listed after `NOT MODELLED`. Treat such a function as not analysed.
 
 ## Does it find real bugs?
@@ -120,9 +125,10 @@ The measurement tells all ten apart. The `!!` patterns catch four of them, so us
 `acosh` is flagged too, and rightly: it still loses digits very close to 1 (`ln_1p` would keep them; std has since
 moved to the C library's version). The tests also cover three versions of std's `asinh`.
 
-On whole crates: statrs takes about a minute and a half with `--error` (636 functions, 504 measured, 41 given up), interpn about one
-(136 functions). In statrs it found the accuracy losses in `Exp::cdf`, `Cauchy::sf` and `Laplace::ln_pdf`,
-which others had already reported (issues 492, 473, 453). "Gave up" means more than ten thousand calls; try `--stop`, `--depth` or fixed sizes.
+On whole crates, with `--error`: statrs (636 functions, 515 measured) takes about two minutes, interpn (136) too.
+Of these, 26 and 25 are too big to open as a whole. Their heaviest calls stay closed, and they get no score, since
+the inputs that avoid a closed call say nothing about it. In statrs it found the accuracy losses in `Exp::cdf`, `Cauchy::sf` and `Laplace::ln_pdf`,
+which others had already reported (issues 492, 473, 453). "Gave up" means that even this did not help; try `--stop`, `--depth` or fixed sizes.
 
 ## How it works
 

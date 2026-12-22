@@ -639,6 +639,21 @@ pub fn measure(calc: &Calc, opts: &Opts, cases: Option<Vec<Vec<X>>>) -> Measured
     let mut r = Rng(0x9E37_79B9_7F4A_7C15);
     let recorded = cases.is_some();
     let mut m = Measured { stats: HashMap::new(), summary: vec![], worst: None };
+    // Inputs that avoid a closed call say nothing about the calculation inside it.
+    let mut reached = Reached::default();
+    reached.add(
+        &calc.loops,
+        calc.outs.iter().map(|(_, v)| v).chain([&calc.result]).cloned().collect(),
+    );
+    let hidden: Vec<&str> =
+        calc.kept.iter().filter(|n| reached.calls.contains(*n)).map(String::as_str).collect();
+    if let [first, ..] = hidden[..] {
+        let all = hidden.join(", ");
+        m.summary.push(format!(
+            "not measured: the result depends on {all}, which is kept closed; try --fn {first}"
+        ));
+        return m;
+    }
     let made = cases.map_or_else(
         || {
             let one = |r: &mut Rng| {
