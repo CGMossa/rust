@@ -46,7 +46,10 @@ pub fn show(name: &str, calc: &Calc, fold: bool, measured: Option<&Measured>) {
         }
     }
     let head = format!("fn {name}({})", calc.params.join(", "));
-    println!("\n{head}{}", if measured.is_some() { "   (left: digits still correct)" } else { "" });
+    println!(
+        "\n{head}{}",
+        if measured.is_some() { "   (left: correct digits, the fewest found)" } else { "" }
+    );
     let lines = std::mem::take(&mut p.out);
     for l in lines.iter().chain(&results) {
         println!("{l}")

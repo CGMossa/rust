@@ -356,3 +356,32 @@ pub fn side(x: f64) -> f64 {
         3.0
     }
 }
+
+// --- for the search behind `--error`: bad inputs that random ones do not hit
+/// `statrs` 55dfea2, `LogNormal::variance`.
+pub fn log_normal_variance(location: f64, scale: f64) -> f64 {
+    let s2 = scale * scale;
+    (s2.exp() - 1.0) * (location + location + s2).exp()
+}
+/// Loses everything only where `a` and `b` nearly agree.
+pub fn relative_gap(a: f64, b: f64) -> f64 {
+    (a / b).ln()
+}
+/// As good as its inputs allow, also next to its root.
+pub fn near_root(x: f64) -> f64 {
+    x * x - 2.0
+}
+
+// --- the reference has to be right where values are tiny or exactly zero
+pub fn bell(x: f64) -> f64 {
+    ((-x * x) / 2.0).exp()
+}
+pub fn quantile_at_zero(p: f64, shape: f64) -> f64 {
+    (-((-p).ln_1p() / 2.0)).powf(1.0 / shape)
+}
+pub fn zero_to_a_power(x: f64, scale: f64) -> f64 {
+    1.0 / (1.0 + (x / scale).powf(1.5))
+}
+pub fn exact_zeros(x: f64) -> f64 {
+    x.ln() + (x - 1.0).exp_m1() + (x - 1.0).sin() + x.log2() + x.acosh()
+}

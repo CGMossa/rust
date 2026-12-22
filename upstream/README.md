@@ -9,7 +9,8 @@ Rust for scientific computing, not to feed rustc. A unit staying in our fork is 
 | [windows-gnu-function-sections](windows-gnu-function-sections.md) | rust-lang/rust | evidence done, change must be rewritten by hand | a run on real Windows, an agreed reviewer |
 | [linkme-windows-gnu](linkme-windows-gnu.md) | dtolnay/linkme | patch tested by linking only | a run on real Windows, Mossa's decision |
 | [interpn-regular-grid-step](interpn-regular-grid-step.md) | jlogan03/interpn | measured: only extrapolation loses digits | Mossa's decision to report it |
-| [statrs-tail-accuracy](statrs-tail-accuracy.md) | statrs-dev/statrs | three of four already reported by others; `LogNormal::variance` is left | Mossa's decision |
+| [statrs-tail-accuracy](statrs-tail-accuracy.md) | statrs-dev/statrs | `LogNormal::variance` reported as issue 501; the rest was already known | an answer from the maintainers |
+| [astro-float-subnormal](astro-float-subnormal.md) | stencillogic/astro-float | shown with a small program | Mossa's decision to report it |
 
 Staying in the fork:
 

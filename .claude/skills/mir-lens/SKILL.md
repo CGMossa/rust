@@ -32,7 +32,8 @@ calc-lens --fn NAME --fold path                      # hide index arithmetic (sh
 ```
 
 Decide with `--error`, not with the `!!` patterns alone: on ten historical bugs it told all ten from their fixes,
-the patterns caught four and gave one false alarm. Give realistic `--range`s, and compare the worst case with
+the patterns caught four. It tries random inputs and then searches for bad ones, but a high score only means none was
+found. Give realistic `--range`s, and compare the worst case with
 "rounding the inputs alone" before calling something a bug. Check a finding independently before reporting it.
 
 Anything listed after `NOT MODELLED` was not analysed. Its README has the details.

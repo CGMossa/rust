@@ -17,8 +17,7 @@ checked at about 16 digits. For the other two, `exp_m1(s2)` and the logarithm wr
 checked independently.
 
 **Already reported** (searched 2026-12-22): `Exp::cdf` is issue 492, `Cauchy::sf` is 473, and the `ln_pdf` functions
-of Laplace and InverseGamma are named in 453. Nothing to add there. No issue found for `LogNormal::variance`
-(its `skewness` also uses `exp(s2) - 1`).
+of Laplace and InverseGamma are named in 453. Nothing to add there. `LogNormal::variance` and `skewness` were new, see below.
 
 ## The one that is left: `LogNormal::variance` and `skewness`
 
@@ -35,4 +34,4 @@ Output of the real crate (commit 55dfea2, location 0, x86-64 Linux), compared wi
 **Cause:** both compute `exp(s2) - 1` with `s2 = scale * scale`. For small `s2` the 1 swallows its digits.
 **Fix:** `s2.exp_m1()` in both. Checked on the same inputs: 15.8 digits or more everywhere.
 
-**State:** not reported. The repository has no contributing guide and its README says nothing about AI-assisted reports.
+**State:** reported as issue 501 on 2026-12-22, at Mossa's request and marked as AI-written.

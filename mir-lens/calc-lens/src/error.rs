@@ -19,6 +19,8 @@ const START_BITS: usize = 256;
 const MAX_BITS: usize = 4096;
 /// Fewer digits lost than this is ordinary rounding.
 const NOTABLE: f64 = 3.0;
+/// How many inputs the search improves side by side.
+const STARTS: usize = 4;
 
 /// High-precision arithmetic that notices when its precision may not be enough.
 pub struct Exact {
@@ -32,8 +34,8 @@ impl Exact {
     }
     pub fn lit(&self, l: Lit) -> Option<BigFloat> {
         Some(match l {
-            Lit::F64(f) => BigFloat::from_f64(f, self.p),
-            Lit::F32(f) => BigFloat::from_f32(f, self.p),
+            Lit::F64(f) => exactly(f, self.p),
+            Lit::F32(f) => exactly(f as f64, self.p),
             Lit::Int(i) => BigFloat::from_i128(i, self.p),
             Lit::Bool(_) => return None,
         })
@@ -46,7 +48,7 @@ impl Exact {
             Lit::F32(f) => f.abs() == x as f32,
             _ => false,
         });
-        let int = |i: f64| BigFloat::from_f64(i, p);
+        let int = |i: f64| exactly(i, p);
         let mut found = None;
         for (x, over) in [
             (c::PI, 1.0),
@@ -109,7 +111,7 @@ impl Exact {
         a.div(b, self.p, RM)
     }
     fn one(&self) -> BigFloat {
-        BigFloat::from_f64(1.0, self.p)
+        exactly(1.0, self.p)
     }
     /// `exp(x) - 1` and `ln(1 + x)` near 0 need as many extra bits as `x` has leading zeros.
     fn near_zero(&self, x: &BigFloat) -> usize {
@@ -117,6 +119,9 @@ impl Exact {
     }
     /// `None`: no rule for this operation.
     pub fn apply(&mut self, op: &str, x: &[BigFloat]) -> Option<BigFloat> {
+        if let Some(r) = simple(op, x, self.p) {
+            return Some(r);
+        }
         let r = self.rule(op, x)?;
         Some(match op {
             "+" | "-" | "*" | "/" | "sqrt" | "mul_add" => r,
@@ -199,7 +204,7 @@ impl Exact {
                 };
                 match a.is_negative() {
                     true if !is_whole => NAN,
-                    true if !b.div(&BigFloat::from_f64(2.0, p), p, RM).fract().is_zero() => r.neg(),
+                    true if !b.div(&exactly(2.0, p), p, RM).fract().is_zero() => r.neg(),
                     _ => r,
                 }
             }
@@ -208,6 +213,39 @@ impl Exact {
     }
 }
 
+/// `f`, exactly. astro-float 0.9.6 reads a subnormal as half its value, so those are scaled first.
+fn exactly(f: f64, p: usize) -> BigFloat {
+    if !f.is_subnormal() {
+        return BigFloat::from_f64(f, p);
+    }
+    let two64 = BigFloat::from_f64(2f64.powi(64), p);
+    BigFloat::from_f64(f * 2f64.powi(64), p).div(&two64, p, RM)
+}
+/// Results that are exactly 0, 1 or infinite. The general rules only come close to them.
+fn simple(op: &str, x: &[BigFloat], p: usize) -> Option<BigFloat> {
+    let one = exactly(1.0, p);
+    let is_one = |x: &BigFloat| x.cmp(&one) == Some(0);
+    let zero = || exactly(0.0, p);
+    Some(match (op, x) {
+        (
+            "exp_m1" | "ln_1p" | "sin" | "tan" | "asin" | "atan" | "sinh" | "tanh" | "asinh"
+            | "atanh" | "cbrt",
+            [a],
+        ) if a.is_zero() => a.clone(),
+        ("exp" | "cos" | "cosh", [a]) if a.is_zero() => one,
+        ("ln" | "log2" | "log10" | "acosh" | "acos", [a]) if is_one(a) => zero(),
+        ("powf" | "powi", [_, b]) if b.is_zero() => one,
+        ("powf" | "powi", [a, b]) if a.is_zero() && !b.is_nan() => {
+            let odd = b.fract().is_zero() && !b.div(&exactly(2.0, p), p, RM).fract().is_zero();
+            match (b.is_negative(), odd && a.is_negative()) {
+                (true, true) => astro_float::INF_NEG,
+                (true, false) => astro_float::INF_POS,
+                (false, _) => zero(),
+            }
+        }
+        _ => return None,
+    })
+}
 /// The whole number `b`, if it is at most 1000 in size.
 fn whole(b: &BigFloat) -> Option<usize> {
     if b.is_nan() || b.is_inf() || !b.fract().is_zero() {
@@ -232,8 +270,8 @@ fn cap(l: Lit) -> f64 {
 /// an infinity, or zero or a subnormal next to it. That is the right answer, not a loss.
 fn out_of_range(got: Lit, exact: &BigFloat) -> bool {
     let (g, infinite, max, min, step) = match got {
-        Lit::F64(f) => (BigFloat::from_f64(f, MAX_BITS), f.is_infinite(), 1024.0, -1022.0, -1074.0),
-        Lit::F32(f) => (BigFloat::from_f32(f, MAX_BITS), f.is_infinite(), 128.0, -126.0, -149.0),
+        Lit::F64(f) => (exactly(f, MAX_BITS), f.is_infinite(), 1024.0, -1022.0, -1074.0),
+        Lit::F32(f) => (exactly(f as f64, MAX_BITS), f.is_infinite(), 128.0, -126.0, -149.0),
         _ => return false,
     };
     if g.is_nan() || exact.is_nan() || exact.is_zero() {
@@ -248,8 +286,8 @@ fn out_of_range(got: Lit, exact: &BigFloat) -> bool {
 }
 pub fn digits(got: Lit, exact: &BigFloat) -> f64 {
     let g = match got {
-        Lit::F64(f) => BigFloat::from_f64(f, MAX_BITS),
-        Lit::F32(f) => BigFloat::from_f32(f, MAX_BITS),
+        Lit::F64(f) => exactly(f, MAX_BITS),
+        Lit::F32(f) => exactly(f as f64, MAX_BITS),
         _ => return 16.0,
     };
     if g.is_nan() || exact.is_nan() {
@@ -366,7 +404,7 @@ impl Shadow {
                     "ceil" => x.ceil(),
                     // Halfway cases go away from zero.
                     "round" => {
-                        let half = BigFloat::from_f64(0.5, self.exact.p);
+                        let half = exactly(0.5, self.exact.p);
                         let r = x.abs().add(&half, self.exact.p, RM).floor();
                         if x.is_negative() { r.neg() } else { r }
                     }
@@ -487,6 +525,10 @@ impl Rng {
             None => self.any(),
         }
     }
+    /// A relative step of either sign, from 1e-15 to 0.1.
+    fn tiny(&mut self) -> f64 {
+        10f64.powf(-1.0 - 14.0 * self.unit()).copysign(self.unit() - 0.5)
+    }
     fn whole(&mut self, (lo, hi): (f64, f64)) -> i128 {
         (lo + ((hi - lo + 1.0) * self.unit()).floor()) as i128
     }
@@ -537,6 +579,107 @@ fn show(x: &X) -> String {
         }
     }
 }
+/// Where the floats are in `args`: the path to each, and the range its values may have.
+type Slot = (Vec<usize>, Option<(f64, f64)>);
+fn slots(calc: &Calc, args: &[X], opts: &Opts) -> Vec<Slot> {
+    fn walk(name: &str, s: &Shape, x: &X, opts: &Opts, at: &mut Vec<usize>, out: &mut Vec<Slot>) {
+        match (s, x) {
+            (Shape::F64 | Shape::F32, _) => {
+                let range = opts.ranges.iter().find(|x| x.0 == name).map(|x| (x.1, x.2));
+                out.push((at.clone(), range))
+            }
+            (Shape::Array(e, _), X::Arr(v)) => {
+                for (i, x) in v.iter().enumerate() {
+                    at.push(i);
+                    walk(name, e, x, opts, at, out);
+                    at.pop();
+                }
+            }
+            (Shape::Struct(f), X::Agg(_, v)) => {
+                for (i, ((n, s), x)) in f.iter().zip(v.iter()).enumerate() {
+                    at.push(i);
+                    walk(&format!("{name}.{n}"), s, x, opts, at, out);
+                    at.pop();
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = vec![];
+    for (i, ((n, s), x)) in calc.params.iter().zip(&calc.shapes).zip(args).enumerate() {
+        walk(n, s, x, opts, &mut vec![i], &mut out)
+    }
+    out
+}
+/// `args` with the float at `path` replaced by what `f` makes of it.
+fn changed(args: &[X], path: &[usize], f: &dyn Fn(Lit) -> Lit) -> Vec<X> {
+    fn walk(x: &mut X, path: &[usize], f: &dyn Fn(Lit) -> Lit) {
+        match x {
+            X::N(l) => *l = f(*l),
+            X::Arr(v) | X::Agg(_, v) => walk(&mut Rc::make_mut(v)[path[0]], &path[1..], f),
+            X::S(..) => {}
+        }
+    }
+    let mut a = args.to_vec();
+    walk(&mut a[path[0]], &path[1..], f);
+    a
+}
+fn at(args: &[X], path: &[usize]) -> f64 {
+    let mut x = &args[path[0]];
+    for i in &path[1..] {
+        let (X::Arr(v) | X::Agg(_, v)) = x else { return 0.0 };
+        x = &v[*i]
+    }
+    match x {
+        X::N(Lit::F64(f)) => *f,
+        X::N(Lit::F32(f)) => *f as f64,
+        _ => 0.0,
+    }
+}
+/// `args` with the float in `slot` set to `x`, or to the nearest value its range allows.
+fn set(args: &[X], (path, range): &Slot, x: f64) -> Vec<X> {
+    // Without a range: the sizes that random inputs have, or zero.
+    let x = match range {
+        Some((lo, hi)) => x.clamp(*lo, *hi),
+        None if x == 0.0 => x,
+        None => x.abs().clamp(1e-8, 1e8).copysign(x),
+    };
+    changed(args, path, &|l| match l {
+        Lit::F32(_) => Lit::F32(x as f32),
+        _ => Lit::F64(x),
+    })
+}
+/// Inputs where formulas often fail: zero, one, the ends of the ranges, and pairs that nearly agree.
+fn special(args: &[X], slots: &[Slot], r: &mut Rng) -> Vec<Vec<X>> {
+    let mut out = vec![];
+    for (i, s) in slots.iter().enumerate().take(8) {
+        let (lo, hi) = s.1.unwrap_or((1e-8, 1e8));
+        for x in [lo, hi, 0.0, 1.0 + r.tiny()] {
+            // Outside the range it would only repeat an end.
+            if s.1.is_none() || (lo..=hi).contains(&x) {
+                out.push(set(args, s, x))
+            }
+        }
+        for t in slots.iter().take(8).skip(i + 1) {
+            out.push(set(args, t, at(args, &s.0) * (1.0 + r.tiny())))
+        }
+    }
+    out
+}
+/// `args` with one float changed: by orders of magnitude, a little, or to nearly another one.
+fn step(args: &[X], slots: &[Slot], r: &mut Rng) -> Vec<X> {
+    let pick = |r: &mut Rng| (r.unit() * slots.len() as f64) as usize;
+    let s = &slots[pick(r)];
+    let x = at(args, &s.0);
+    let y = match r.unit() {
+        u if u < 0.4 => x * 10f64.powf(6.0 * r.unit() - 3.0),
+        u if u < 0.7 => x * (1.0 + r.tiny()),
+        u if u < 0.8 => 1.0 + r.tiny(),
+        u if u < 0.9 => -x,
+        _ => at(args, &slots[pick(r)].0) * (1.0 + r.tiny()),
+    };
+    set(args, s, y)
+}
 /// Every version of `args` with one float moved to its neighbour.
 fn neighbours(args: &[X]) -> Vec<Vec<X>> {
     fn paths(x: &X, at: &mut Vec<usize>, out: &mut Vec<Vec<usize>>) {
@@ -552,24 +695,14 @@ fn neighbours(args: &[X]) -> Vec<Vec<X>> {
             _ => {}
         }
     }
-    fn nudge(x: &mut X, path: &[usize]) {
-        match x {
-            X::N(Lit::F64(f)) => *f = f.next_up(),
-            X::N(Lit::F32(f)) => *f = f.next_up(),
-            X::Arr(v) | X::Agg(_, v) => nudge(&mut Rc::make_mut(v)[path[0]], &path[1..]),
-            _ => {}
-        }
-    }
     let mut all = vec![];
     paths(&X::Arr(Rc::new(args.to_vec())), &mut vec![], &mut all);
-    all.into_iter()
-        .take(64)
-        .map(|p| {
-            let mut a = args.to_vec();
-            nudge(&mut a[p[0]], &p[1..]);
-            a
-        })
-        .collect()
+    let next = |l| match l {
+        Lit::F64(f) => Lit::F64(f.next_up()),
+        Lit::F32(f) => Lit::F32(f.next_up()),
+        l => l,
+    };
+    all.iter().take(64).map(|p| changed(args, p, &next)).collect()
 }
 /// Digits that would remain if every step were exact but the inputs had been rounded once.
 fn conditioning(calc: &Calc, args: &[X], base: &[X]) -> Option<f64> {
@@ -578,7 +711,11 @@ fn conditioning(calc: &Calc, args: &[X], base: &[X]) -> Option<f64> {
         out.iter().for_each(|x| floats(x, &mut |_, x| v.push(x.clone())));
         v
     };
+    let most = cap(first_float(base));
     let base = values(base);
+    if base.iter().any(|b| b.is_zero()) {
+        return None;
+    }
     let mut moved = vec![0f64; base.len()];
     for a in neighbours(args) {
         for (i, x) in values(&run(calc, &a).ok()?.out).iter().enumerate().take(base.len()) {
@@ -590,27 +727,23 @@ fn conditioning(calc: &Calc, args: &[X], base: &[X]) -> Option<f64> {
         }
     }
     let m = moved.into_iter().fold(0.0, f64::max);
-    Some(if m == 0.0 { 16.0 } else { (-m.log10()).clamp(0.0, 16.0) })
+    Some(if m == 0.0 { most } else { (-m.log10()).clamp(0.0, most) })
 }
 
 pub fn measure(calc: &Calc, opts: &Opts, cases: Option<Vec<Vec<X>>>) -> Measured {
     let mut r = Rng(0x9E37_79B9_7F4A_7C15);
     let recorded = cases.is_some();
+    let mut m = Measured { stats: HashMap::new(), summary: vec![], worst: None };
     let made = cases.map_or_else(
         || {
-            (0..opts.samples)
-                .map(|_| {
-                    calc.params
-                        .iter()
-                        .zip(&calc.shapes)
-                        .map(|(n, s)| sample(n, s, opts, &mut r))
-                        .collect()
-                })
-                .collect()
+            let one = |r: &mut Rng| {
+                let params = calc.params.iter().zip(&calc.shapes);
+                params.map(|(n, s)| sample(n, s, opts, r)).collect::<Result<Vec<_>, _>>()
+            };
+            (0..opts.samples).map(|_| one(&mut r)).collect()
         },
         Ok,
     );
-    let mut m = Measured { stats: HashMap::new(), summary: vec![], worst: None };
     let cases: Vec<Vec<X>> = match made {
         Ok(c) => c,
         Err(e) => {
@@ -618,83 +751,199 @@ pub fn measure(calc: &Calc, opts: &Opts, cases: Option<Vec<Vec<X>>>) -> Measured
             return m;
         }
     };
-    let (mut all, mut nan, mut lost, mut failed, mut why) = (vec![], 0, 0, 0, String::new());
-    let mut low: Option<(f64, usize, Vec<X>)> = None;
-    let mut long = 0;
     WORK_LEFT.set(WORK);
-    for (i, c) in cases.iter().enumerate() {
-        match run(calc, c) {
-            Ok(r) if is_nan(&r.out) => {
-                nan += 1;
-                let mut known = false;
-                r.out
-                    .iter()
-                    .for_each(|x| floats(x, &mut |_, x| known |= !x.is_nan() && !x.is_inf()));
-                if known {
-                    lost += 1;
-                    for (k, s) in &r.stats {
-                        m.stats.entry(*k).or_insert(Stat::FINE).range += s.range
-                    }
-                }
-            }
-            Ok(r) => {
-                let d = worst(&r.out);
-                all.push(d);
-                for (k, s) in &r.stats {
-                    let t = m.stats.entry(*k).or_insert(Stat::FINE);
-                    t.worse(s);
-                    t.flips += s.flips;
-                    // Only worth a line where the result suffers from it.
-                    t.range += if d < 1.0 { s.range } else { 0 };
-                }
-                if low.as_ref().is_none_or(|l| d < l.0) {
-                    low = Some((d, i, r.out))
-                }
-            }
-            Err(e) if e == TOO_LONG => long += 1,
-            Err(e) => {
-                failed += 1;
-                why = e
-            }
-        }
+    let mut t = Tried::default();
+    let results: Vec<Option<f64>> = cases.iter().map(|c| t.run(calc, c, &mut m, true)).collect();
+    let mut random: Vec<f64> = results.iter().flatten().copied().collect();
+    let mut searched = 0;
+    if !recorded && !random.is_empty() {
+        WORK_LEFT.set(WORK);
+        searched = search(calc, opts, &cases, &results, &mut t, &mut m, &mut r);
     }
-    let kind = if recorded { "recorded" } else { "sampled" };
-    if let Some((d, i, out)) = low {
-        m.worst = Some((d, cap(first_float(&out))));
-        all.sort_by(f64::total_cmp);
+    WORK_LEFT.set(WORK);
+    if let Some((d, args, out)) = &t.low {
+        let most = cap(first_float(out));
+        m.worst = Some((*d, most));
+        random.sort_by(f64::total_cmp);
+        let kind = if recorded { "recorded" } else { "random" };
+        let more = if searched > 0 { format!(" and {searched} searched") } else { String::new() };
         m.summary.push(format!(
-            "measured on {} {kind} inputs: correct digits at worst {d:.1}, typically {:.1}",
-            all.len(),
-            all[all.len() / 2]
+            "{} {kind}{more} inputs: fewest correct digits found {d:.1}, typically {:.1}",
+            random.len(),
+            random[random.len() / 2]
         ));
-        if d < cap(first_float(&out)) - 1.0 {
-            let at: Vec<String> = calc
-                .params
-                .iter()
-                .zip(&cases[i])
-                .map(|(n, x)| format!("{n} = {}", show(x)))
-                .collect();
-            m.summary.push(format!("  worst at {}", at.join(", ")));
-            if let Some(c) = conditioning(calc, &cases[i], &out) {
+        if *d < most - 1.0 {
+            m.summary.push(format!("  fewest at {}", place(calc, args)));
+            if let Some(c) = conditioning(calc, args, out) {
                 m.summary.push(format!("  there, rounding the inputs alone would leave {c:.1}"));
             }
         }
+        if let Some(f) = t.fault.filter(|f| f.lost >= 2.0 && f.digits > *d + 0.05) {
+            m.summary.push(format!("  the formula itself loses most at {}", place(calc, &f.args)));
+            m.summary.push(format!(
+                "  there {:.1} are correct, and rounding the inputs alone would leave {:.1}",
+                f.digits,
+                f.digits + f.lost
+            ));
+        }
     }
-    if lost > 0 {
-        m.summary.push(format!("  {lost} inputs gave NaN although the exact result is a number"));
+    if t.lost > 0 {
+        let n = t.lost;
+        m.summary.push(format!("  {n} inputs gave NaN although the exact result is a number"));
     }
-    nan -= lost;
-    if nan > 0 {
-        m.summary.push(format!("  {nan} inputs gave NaN and are left out"));
+    if t.nan > 0 {
+        m.summary.push(format!("  {} inputs gave NaN and are left out", t.nan));
     }
-    if long > 0 {
-        m.summary
-            .push(format!("  {long} inputs take too many rounds and are left out; set --range"));
+    if t.long > 0 {
+        let n = t.long;
+        m.summary.push(format!("  {n} inputs take too many rounds and are left out; set --range"));
     }
-    if failed > 0 {
-        m.summary.push(format!("  {failed} inputs could not be evaluated ({why}); set --range"));
+    if t.failed > 0 {
+        let (n, why) = (t.failed, t.why);
+        m.summary.push(format!("  {n} inputs could not be evaluated ({why}); set --range"));
     }
     m
+}
+fn place(calc: &Calc, args: &[X]) -> String {
+    let all: Vec<String> =
+        calc.params.iter().zip(args).map(|(n, x)| format!("{n} = {}", show(x))).collect();
+    all.join(", ")
+}
+/// An input where the result is worse than rounding the inputs explains.
+#[derive(Clone)]
+struct Fault {
+    lost: f64,
+    digits: f64,
+    args: Vec<X>,
+}
+#[derive(Default)]
+struct Tried {
+    /// fewest correct digits, with the input and the result
+    low: Option<(f64, Vec<X>, Vec<X>)>,
+    fault: Option<Fault>,
+    out: Vec<X>,
+    nan: usize,
+    lost: usize,
+    long: usize,
+    failed: usize,
+    why: String,
+}
+impl Tried {
+    /// Correct digits of the result for `args`. What goes wrong is only counted for inputs that
+    /// were not made up by the search, except for a NaN that should be a number.
+    fn run(&mut self, calc: &Calc, args: &[X], m: &mut Measured, count: bool) -> Option<f64> {
+        let r = match run(calc, args) {
+            Ok(r) => r,
+            Err(e) => {
+                if count && e == TOO_LONG {
+                    self.long += 1
+                } else if count {
+                    self.failed += 1;
+                    self.why = e
+                }
+                return None;
+            }
+        };
+        if is_nan(&r.out) {
+            let mut known = false;
+            r.out.iter().for_each(|x| floats(x, &mut |_, x| known |= !x.is_nan() && !x.is_inf()));
+            if known {
+                self.lost += 1;
+                for (k, s) in &r.stats {
+                    m.stats.entry(*k).or_insert(Stat::FINE).range += s.range
+                }
+            } else if count {
+                self.nan += 1
+            }
+            return None;
+        }
+        let d = worst(&r.out);
+        for (k, s) in &r.stats {
+            let t = m.stats.entry(*k).or_insert(Stat::FINE);
+            t.worse(s);
+            t.flips += s.flips;
+            // Only worth a line where the result suffers from it.
+            t.range += if d < 1.0 { s.range } else { 0 };
+        }
+        if self.low.as_ref().is_none_or(|l| d < l.0) {
+            self.low = Some((d, args.to_vec(), r.out.clone()))
+        }
+        self.out = r.out;
+        Some(d)
+    }
+    /// Digits that the formula loses for `args`, where `digits` are correct, beyond what rounding
+    /// the inputs explains. Skipped (`None`) if it cannot be more than `least`.
+    fn blame(&mut self, calc: &Calc, args: &[X], digits: f64, least: f64) -> Option<Fault> {
+        if cap(first_float(&self.out)) - digits <= least {
+            return None;
+        }
+        let lost = conditioning(calc, args, &self.out)? - digits;
+        let f = Fault { lost, digits, args: args.to_vec() };
+        if self.fault.as_ref().is_none_or(|b| lost > b.lost) {
+            self.fault = Some(f.clone())
+        }
+        (lost > least).then_some(f)
+    }
+}
+/// Looks for inputs where the formula is at fault: first the usual suspects, then small and large
+/// steps from the worst inputs known. Every formula loses digits next to a root, so the fewest
+/// correct digits would be the wrong thing to look for.
+fn search(
+    calc: &Calc,
+    opts: &Opts,
+    cases: &[Vec<X>],
+    results: &[Option<f64>],
+    t: &mut Tried,
+    m: &mut Measured,
+    r: &mut Rng,
+) -> usize {
+    let mut known: Vec<(f64, &Vec<X>)> =
+        results.iter().zip(cases).filter_map(|(d, c)| Some(((*d)?, c))).collect();
+    known.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let Some((_, first)) = known.first() else { return 0 };
+    if slots(calc, first, opts).is_empty() {
+        return 0;
+    }
+    let mut tried = 0;
+    let mut best: Vec<Fault> = vec![];
+    let keep = |best: &mut Vec<Fault>, f: Option<Fault>| {
+        best.extend(f);
+        best.sort_by(|a, b| b.lost.total_cmp(&a.lost));
+        best.truncate(STARTS);
+    };
+    // The worst inputs, and two ordinary ones: special values matter most where nothing else is odd.
+    let mut from: Vec<Vec<X>> = known.iter().take(STARTS).map(|k| k.1.clone()).collect();
+    from.extend(known.iter().rev().take(2).map(|k| k.1.clone()));
+    for a in &from {
+        // Again, because only the last result is kept. It was counted the first time.
+        if let Ok(r) = run(calc, a) {
+            let d = worst(&r.out);
+            t.out = r.out;
+            let f = t.blame(calc, a, d, f64::NEG_INFINITY);
+            keep(&mut best, f.or(Some(Fault { lost: 0.0, digits: d, args: a.clone() })))
+        }
+    }
+    let ordinary = known[known.len() - 1].1;
+    for a in special(ordinary, &slots(calc, ordinary, opts), r) {
+        tried += 1;
+        if let Some(d) = t.run(calc, &a, m, false) {
+            let f = t.blame(calc, &a, d, 0.5);
+            keep(&mut best, f)
+        }
+    }
+    for i in 0..opts.samples.max(100) {
+        if best.is_empty() {
+            break;
+        }
+        let k = i % best.len();
+        let a = step(&best[k].args, &slots(calc, &best[k].args, opts), r);
+        tried += 1;
+        let Some(d) = t.run(calc, &a, m, false) else { continue };
+        if let Some(f) = t.blame(calc, &a, d, best[k].lost) {
+            best[k] = f
+        }
+    }
+    tried
 }
 fn first_float(out: &[X]) -> Lit {
     let mut l = None;
