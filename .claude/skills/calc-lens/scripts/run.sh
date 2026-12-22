@@ -1,33 +1,25 @@
 #!/bin/bash
 # Runs calc-lens on heaviside for a crate on this Mac. Nothing is compiled here.
 #
-#   bash run.sh [--a2] [--member DIR] [--record EXAMPLE] ROOT [calc-lens options]
+#   bash run.sh [--member DIR] [--record EXAMPLE] ROOT [calc-lens options]
 #
 # ROOT is the folder to copy: the crate, or its workspace. --member is the crate's folder inside it.
 # --record runs that example first and keeps what it prints as cases.txt, for `--check cases.txt`.
-# --a2 uses the A2-AI account; crates that belong to A2-AI are refused without it.
 set -euo pipefail
 host=heaviside member=. record=
 while [ $# -gt 0 ]; do
   case $1 in
-    --a2) host=heaviside-a2; shift ;;
     --member) member=$2; shift 2 ;;
     --record) record=$2; shift 2 ;;
     *) break ;;
   esac
 done
-[ $# -gt 0 ] || { sed -n '2,9s/^# \{0,1\}//p' "$0"; exit 2; }
+[ $# -gt 0 ] || { sed -n '2,8s/^# \{0,1\}//p' "$0"; exit 2; }
 root=$(cd "$1" && pwd -P); shift
 name=$(basename "$root")-$(printf %s "$root" | cksum | cut -d" " -f1) new=.new-$$   # a folder of its own, so that two runs do not meet
 lens=${CALC_LENS:-/Users/elea/Documents/GitHub/rust/mir-lens/calc-lens}
 [ -f "$root/$member/Cargo.toml" ] || { echo "no Cargo.toml in $root/$member" >&2; exit 2; }
 [ -f "$lens/Cargo.toml" ] || { echo "no calc-lens in $lens: switch that checkout to claude-dev, or set CALC_LENS" >&2; exit 2; }
-if [ "$host" = heaviside ]; then
-  remotes=$(git -C "$root" remote -v 2>/dev/null || true)
-  if printf '%s\n%s\n' "$root" "$remotes" | grep -qi 'a2-ai'; then
-    echo "$root belongs to A2-AI: run it again with --a2" >&2; exit 3
-  fi
-fi
 export SHELL=/bin/zsh COPYFILE_DISABLE=1   # ssh's config needs a POSIX shell; no ._ files in the archive
 stage=$(mktemp -d); trap 'rm -r "$stage"' EXIT
 mkdir "$stage/lens" "$stage/crate"

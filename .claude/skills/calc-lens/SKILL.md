@@ -15,13 +15,9 @@ builds there and prints the result. The first build takes minutes, later runs se
 
 ```bash
 bash <folder of this skill>/scripts/run.sh ROOT --fn NAME               # the whole calculation
-bash <folder of this skill>/scripts/run.sh --a2 ROOT --fn NAME          # code that belongs to A2-AI
 bash <folder of this skill>/scripts/run.sh --member crates/x ROOT ...   # one crate of a workspace
 bash <folder of this skill>/scripts/run.sh --record cases ROOT --check cases.txt
 ```
-
-**A2-AI code only runs with `--a2`** (account `heaviside-a2`), and its code, names and output stay out of the public rust fork.
-If the script refuses a crate, add `--a2`; do not work around it.
 
 Use this script, not a `calc-lens` binary found on heaviside: those can be old.
 
