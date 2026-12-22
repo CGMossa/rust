@@ -29,10 +29,13 @@ impl Walker<'_> {
         if listed(&self.opts.stop) || too_deep || (floats && LEAVES.contains(&name.as_str())) {
             return Some(self.closed(name, args, types, s));
         }
-        // A function that calls itself is shown as that call: opening it doubles the work at every
-        // level. With a constant argument, as in `power(x, 3)`, it can be followed to its end.
-        let endless = self.active.contains(&i) && !args.iter().any(|a| as_int(a).is_some());
-        if self.stack > 200 || endless {
+        // A function that calls itself is opened if it ends: with a constant to count down, as in
+        // `power(x, 3)`, or if it does not get back to itself once more, as in `erf(-x)` for x < 0.
+        // Otherwise it is shown as that call: opening it doubles the work at every level.
+        let counts = args.iter().any(|a| matches!(&**peel(a), E::Num(Lit::Int(_))));
+        let depth = if counts { 0 } else { self.active.iter().filter(|a| **a == i).count() };
+        if self.stack > 200 || depth > 1 {
+            self.again.insert(i);
             self.note(format!("recursion in {name}"));
             return Some(self.closed(name, args, types, s));
         }
@@ -74,8 +77,24 @@ impl Walker<'_> {
         self.user_depth += !std as usize;
         charge(CALL);
         self.active.push(i);
+        let before = (depth == 1)
+            .then(|| (args.clone(), s.clone(), self.loops.len(), self.notes.clone(), self.calls));
+        let met = self.again.remove(&i);
         let r = self.run(&full, source, args, s);
         self.active.pop();
+        let endless = self.again.contains(&i);
+        if met {
+            self.again.insert(i);
+        }
+        if let Some((args, state, loops, notes, calls)) = before {
+            if endless {
+                self.loops.truncate(loops);
+                (*s, self.notes, self.calls) = (state, notes, calls - 1);
+                self.user_depth -= !std as usize;
+                self.note(format!("recursion in {name}"));
+                return Some(self.closed(name, args, types, s));
+            }
+        }
         self.user_depth -= !std as usize;
         r
     }

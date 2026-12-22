@@ -79,6 +79,10 @@ fn main() {
         case!(asinh_2020, [f(t)], f(asinh_2020(t)));
         case!(asinh_2022, [f(t)], f(asinh_2022(t)));
         case!(horner_table, [f(t)], f(horner_table(t)));
+        let u = r.f(-3.0, 3.0);
+        case!(upper_tail, [f(u)], f(upper_tail(u)));
+        let u = if t < 1e-11 { f64::NAN } else { u };
+        case!(side, [f(u)], f(side(u)));
         let t = 10f64.powf(r.f(-12.0, 1.0));
         case!(acosh_old, [f(1.0 + t)], f(acosh_old(1.0 + t)));
         case!(acosh_new, [f(1.0 + t)], f(acosh_new(1.0 + t)));

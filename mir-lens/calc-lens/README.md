@@ -97,7 +97,7 @@ fix (`tests/fixtures/src/history.rs`). Digits are the worst of 200 inputs in an 
 The measurement tells all ten apart. The `!!` patterns catch four and give one false alarm, so use
 `--error` to decide. The tests also cover three versions of std's `asinh`.
 
-On whole crates: statrs takes about a minute (636 functions, 493 measured, 54 given up), interpn also
+On whole crates: statrs takes about a minute (636 functions, 504 measured, 41 given up), interpn also
 (136 functions). In statrs it found the accuracy losses in `Exp::cdf`, `Cauchy::sf` and `Laplace::ln_pdf`,
 which others had already reported (issues 492, 473, 453). "Gave up" means more than ten thousand calls; try `--stop`, `--depth` or fixed sizes.
 

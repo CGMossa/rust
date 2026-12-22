@@ -112,7 +112,9 @@ impl Walker<'_> {
                     let (v, ty) = (self.operand(f, &s, discr), discr.ty(body.locals()).unwrap());
                     let (mut arms, mut rest) = (vec![], boolean(true));
                     for (x, t) in targets.branches() {
+                        // What earlier branches already decided is not asked again.
                         let c = is(&v, &ty, x);
+                        let c = self.path.iter().fold(c, |c, p| assume(&c, p, true));
                         rest = and(rest, not(c.clone()));
                         arms.push((c, t))
                     }

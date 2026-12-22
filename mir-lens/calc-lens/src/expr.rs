@@ -292,6 +292,104 @@ pub fn assume(v: &V, fact: &V, truth: bool) -> V {
         _ => under(v, fact, truth, &mut HashMap::new()),
     }
 }
+/// Where a float must lie, given one comparison with a constant.
+#[derive(Clone, Copy)]
+struct Range {
+    lo: f64,
+    hi: f64,
+    /// The bound itself is excluded.
+    above: bool,
+    below: bool,
+    nan: bool,
+}
+fn float(v: &V) -> Option<f64> {
+    match &**peel(v) {
+        Num(Lit::F64(x)) => Some(*x),
+        Num(Lit::F32(x)) => Some(*x as f64),
+        _ => None,
+    }
+    .filter(|x| !x.is_nan())
+}
+fn flip(op: &str) -> &str {
+    match op {
+        "<" => ">",
+        "<=" => ">=",
+        ">" => "<",
+        ">=" => "<=",
+        o => o,
+    }
+}
+/// `v` as `x op constant`.
+fn against_constant(v: &V) -> Option<(&str, &V, f64)> {
+    let Bin(op @ ("<" | "<=" | ">" | ">=" | "==" | "!="), a, b) = &**v else { return None };
+    match (float(a), float(b)) {
+        (None, Some(c)) => Some((op, a, c)),
+        (Some(c), None) => Some((flip(op), b, c)),
+        _ => None,
+    }
+}
+/// Whether the comparison `v` is decided by knowing that `fact` is `truth`.
+fn decided(v: &V, fact: &V, truth: bool) -> Option<bool> {
+    let ((op, x, c), (known, y, k)) = (against_constant(v)?, against_constant(fact)?);
+    let all =
+        Range { lo: f64::NEG_INFINITY, hi: f64::INFINITY, above: false, below: false, nan: false };
+    // A comparison that is false may be false because of a NaN.
+    let r = match (known, truth) {
+        ("<", true) => Range { hi: k, below: true, ..all },
+        ("<=", true) => Range { hi: k, ..all },
+        (">", true) => Range { lo: k, above: true, ..all },
+        (">=", true) => Range { lo: k, ..all },
+        ("==", true) | ("!=", false) => Range { lo: k, hi: k, ..all },
+        ("<", false) => Range { lo: k, nan: true, ..all },
+        ("<=", false) => Range { lo: k, above: true, nan: true, ..all },
+        (">", false) => Range { hi: k, nan: true, ..all },
+        (">=", false) => Range { hi: k, below: true, nan: true, ..all },
+        _ => return None,
+    };
+    let r = range_of(x, y, r)?;
+    let under = r.hi < c || r.hi == c && r.below;
+    let over = r.lo > c || r.lo == c && r.above;
+    match op {
+        "<" if under && !r.nan => Some(true),
+        "<" if r.lo >= c => Some(false),
+        "<=" if r.hi <= c && !r.nan => Some(true),
+        "<=" if over => Some(false),
+        ">" if over && !r.nan => Some(true),
+        ">" if r.hi <= c => Some(false),
+        ">=" if r.lo >= c && !r.nan => Some(true),
+        ">=" if under => Some(false),
+        "==" if under || over => Some(false),
+        "!=" if under || over => Some(true),
+        _ => None,
+    }
+}
+/// The range of `x`, where `y` lies in `r`: for `x` = `y`, `-y`, `c - y`, `y - c` or `y + c`.
+fn range_of(x: &V, y: &V, r: Range) -> Option<Range> {
+    if same(x, y) {
+        return Some(r);
+    }
+    let negated =
+        |r: Range| Range { lo: -r.hi, hi: -r.lo, above: r.below, below: r.above, nan: r.nan };
+    // Rounding keeps the order of two values, but can make them equal. Only f64 is computed here.
+    let shifted = |r: Range, c: f64| {
+        c.is_finite().then(|| Range {
+            lo: r.lo + c,
+            hi: r.hi + c,
+            above: false,
+            below: false,
+            nan: r.nan,
+        })
+    };
+    let f64s = |v: &V| if let Num(Lit::F64(c)) = &**peel(v) { Some(*c) } else { None };
+    match &**peel(x) {
+        Neg(a) if same(a, y) => Some(negated(r)),
+        Bin("-", a, b) if same(b, y) => shifted(negated(r), f64s(a)?),
+        Bin("-", a, b) if same(a, y) => shifted(r, -f64s(b)?),
+        Bin("+", a, b) if same(a, y) => shifted(r, f64s(b)?),
+        Bin("+", a, b) if same(b, y) => shifted(r, f64s(a)?),
+        _ => None,
+    }
+}
 /// `memo`: a shared part is visited once, or the work doubles with every merged branch.
 fn under(v: &V, fact: &V, truth: bool, memo: &mut HashMap<*const E, V>) -> V {
     if as_bool(v).is_some() || !matches!(**v, Bin(..) | Not(_) | Ite(..)) || !spend() {
@@ -305,6 +403,7 @@ fn under(v: &V, fact: &V, truth: bool, memo: &mut HashMap<*const E, V>) -> V {
             boolean(truth)
         }
         Bin("==" | "!=", ..) if same(&not(v.clone()), fact) => boolean(!truth),
+        Bin(..) if let Some(b) = decided(v, fact, truth) => boolean(b),
         Bin(o @ ("&&" | "||"), a, b) => {
             let (x, y) = (under(a, fact, truth, memo), under(b, fact, truth, memo));
             if Rc::ptr_eq(&x, a) && Rc::ptr_eq(&y, b) {

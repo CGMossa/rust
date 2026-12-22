@@ -328,3 +328,31 @@ pub fn pair_log_full(value: f64) -> (f64, f64) {
 pub fn skew_term(x: f64, mean: f64) -> f64 {
     (x - mean).powi(3) / ((x - mean) * (x - mean)).powf(1.5)
 }
+
+// --- a function that calls itself for negative inputs, and needs to do so only once
+fn tail_prob(z: f64, upper: bool) -> f64 {
+    if z < 0.0 {
+        if !upper {
+            return -tail_prob(-z, false);
+        }
+        if z < -0.5 {
+            return 2.0 - tail_prob(-z, true);
+        }
+        return 1.0 + tail_prob(-z, false);
+    }
+    let p = if z < 0.5 { z * 1.125 } else { 1.0 - (-z * z).exp() };
+    if upper { 1.0 - p } else { p }
+}
+pub fn upper_tail(x: f64) -> f64 {
+    tail_prob(x, true)
+}
+/// 3 for NaN only: `!(x < 1)` does not mean `x >= 1`.
+pub fn side(x: f64) -> f64 {
+    if x < 1.0 {
+        if x < 2.0 { 1.0 } else { 9.0 }
+    } else if x >= 0.5 {
+        if -x > -0.5 { 9.0 } else { 2.0 }
+    } else {
+        3.0
+    }
+}

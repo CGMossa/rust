@@ -34,7 +34,8 @@ exploring Rust for scientific computing; keeping our own rustc is fine.
   (snapshot, rebuilt 2026-08-06 on the new base; re-snapshot after rebuilds).
 - **Update 2026-12-22:** merged upstream/main (834b3b6309a) into the branch. Upstream moved `PanicPayload` to
   `alloc::panicking`; `rt.rs` follows. On x86-64 Linux the UI tests for panics (all 8 hook tests included), the std,
-  `panic_abort` and `panic_unwind` tests and tidy pass. The linked toolchain `rust-unwind-hook` is still the August
+  `panic_abort` and `panic_unwind` tests and tidy pass. On heaviside the link `rust-unwind-hook` is this build
+  (snapshot of 2026-12-22, tried with the catch test). On the Mac the linked toolchain is still the August
   build. macOS was not retested. Fork only.
 - **Status:** rebased onto upstream/main (7608eb7b07e), conflict was only the
   `catch_unwind` intrinsic call site (upstream now returns bool, branches

@@ -90,6 +90,7 @@ fn walk(inst: Instance, opts: &Opts) -> Option<Calc> {
         failed_unrolls: Default::default(),
         params: vec![],
         active: vec![inst],
+        again: HashSet::new(),
         sources: HashMap::new(),
         path: vec![],
     };
@@ -133,6 +134,8 @@ struct Walker<'a> {
     params: Vec<String>,
     /// functions being walked right now
     active: Vec<Instance>,
+    /// functions found to call themselves again and again
+    again: HashSet<Instance>,
     sources: HashMap<Instance, Option<Source>>,
     /* conditions known to hold here */ path: Vec<V>,
 }

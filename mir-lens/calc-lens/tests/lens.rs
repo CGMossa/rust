@@ -75,6 +75,8 @@ fn every_formula_reproduces_the_real_function_bit_for_bit() {
         "asinh_2020",
         "asinh_2022",
         "horner_table",
+        "upper_tail",
+        "side",
         "acosh_old",
         "acosh_new",
         "to_degrees_old",
@@ -345,7 +347,8 @@ fn work_is_bounded() {
 #[test]
 fn recursion_stays_a_call_unless_its_end_is_known() {
     let s = section(all(), "reflected");
-    has(s, "reflected(1.0 - x)");
+    // For x < 0.5, 1 - x is at least 0.5, so that call ends at once. Nothing is known about x + 1.
+    has(s, "ln(1.0 - x)");
     has(s, "reflected(x + 1.0)");
     lacks(section(all(), "cube"), "power(");
 }
@@ -388,4 +391,13 @@ fn error_handles_powers_that_are_exact() {
     let start = std::time::Instant::now();
     assert!(digits("skew_term", &["x=1..2", "mean=3..4"]).0 > 14.0);
     assert!(start.elapsed().as_secs() < 60, "{:?}", start.elapsed());
+}
+#[test]
+fn recursion_that_ends_after_one_step_is_opened() {
+    lacks(section(all(), "upper_tail"), "tail_prob(");
+    lacks(section(all(), "upper_tail"), "--x");
+    // Conditions already decided by an earlier one are gone, but NaN keeps its own branch.
+    let s = section(all(), "side");
+    lacks(s, "9.0");
+    has(s, "3.0");
 }

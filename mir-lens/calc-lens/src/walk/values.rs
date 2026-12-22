@@ -145,7 +145,10 @@ impl Walker<'_> {
                 let a = self.operand(f, s, a);
                 match o {
                     UnOp::Not => not(a),
-                    UnOp::Neg => Rc::new(Neg(a)),
+                    UnOp::Neg => match &**peel(&a) {
+                        Neg(b) => b.clone(),
+                        _ => Rc::new(Neg(a)),
+                    },
                     UnOp::PtrMetadata => len(&deref(s, &a)),
                 }
             }
