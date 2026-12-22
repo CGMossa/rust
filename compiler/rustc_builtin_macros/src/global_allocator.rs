@@ -2,11 +2,10 @@ use rustc_ast::expand::allocator::{
     ALLOCATOR_METHODS, AllocatorMethod, AllocatorMethodInput, AllocatorTy, global_fn_name,
 };
 use rustc_ast::{
-    self as ast, AttrVec, Expr, Fn, FnHeader, FnSig, Generics, ItemKind, Mutability, Param, Safety,
-    Stmt, StmtKind, Ty, TyKind,
+    self as ast, Expr, FnHeader, FnSig, Generics, ItemKind, Mutability, Safety, Stmt, StmtKind, Ty,
 };
 use rustc_expand::base::{Annotatable, ExtCtxt};
-use rustc_span::{Ident, Span, Symbol, kw, sym};
+use rustc_span::{Ident, Span, Symbol, sym};
 use thin_vec::{ThinVec, thin_vec};
 
 use crate::diagnostics;
@@ -45,25 +44,18 @@ pub(crate) fn expand(
         return vec![orig_item];
     }
 
-    // Generate a bunch of new items using the AllocFnFactory
     let span = ecx.with_def_site_ctxt(item.span);
-    let f = AllocFnFactory { span, ty_span, global: ident, cx: ecx };
 
     // Generate item statements for the allocator methods.
-    let stmts = ALLOCATOR_METHODS.iter().map(|method| f.allocator_fn(method)).collect();
+    let stmts = ALLOCATOR_METHODS
+        .iter()
+        .map(|method| allocator_fn(ecx, span, ty_span, ident, method))
+        .collect();
 
     // Generate anonymous constant serving as container for the allocator methods.
-    let const_ty = ecx.ty(ty_span, TyKind::Tup(ThinVec::new()));
-    let const_body = ecx.expr_block(ecx.block(span, stmts));
-    let const_item = ecx.item_const(
-        span,
-        Ident::new(kw::Underscore, span),
-        const_ty,
-        Some(const_body),
-        ast::ConstItemKind::Body,
-    );
+    let const_item = ecx.item_const_underscore(span, ecx.block(span, stmts));
     let const_item = if is_stmt {
-        Annotatable::Stmt(Box::new(ecx.stmt_item(span, const_item)))
+        Annotatable::Stmt(ecx.stmt_item(span, const_item))
     } else {
         Annotatable::Item(const_item)
     };
@@ -72,135 +64,205 @@ pub(crate) fn expand(
     vec![orig_item, const_item]
 }
 
-struct AllocFnFactory<'a, 'b> {
+fn allocator_fn(
+    cx: &ExtCtxt<'_>,
     span: Span,
     ty_span: Span,
     global: Ident,
-    cx: &'a ExtCtxt<'b>,
+    method: &AllocatorMethod,
+) -> Stmt {
+    // The parameters we receive.
+    let mut params: ThinVec<(Symbol, Box<Ty>)> = ThinVec::new();
+    // The arguments we are passing to the underlying allocator method.
+    let mut args: ThinVec<Box<Expr>> =
+        method.inputs.iter().map(|input| arg_ty(cx, span, input, &mut params)).collect();
+    // If `dealloc` is being generated, we replace the `ptr` argument with the result
+    // of `core::intrinsics::abstract_allocator_child_dealloc`.
+    if method.name == sym::dealloc {
+        let intrinsic_arg =
+            call_abstract_allocator_child_dealloc(cx, span, ty_span, &params, method.name);
+        args[0] = intrinsic_arg;
+    }
+    let mut result = call_allocator(cx, ty_span, global, method.name, args);
+    // If either `alloc` or `alloc_zeroed` is generated, we need to wrap the allocator call
+    // in `core::intrinsics::abstract_allocator_child_alloc`.
+    if method.name == sym::alloc || method.name == sym::alloc_zeroed {
+        result =
+            call_abstract_allocator_child_alloc(cx, span, ty_span, &params, method.name, result);
+    }
+    let output_ty = match method.output {
+        AllocatorTy::ResultPtr => ptr_u8(cx, span),
+        AllocatorTy::Unit => cx.ty_unit(span),
+        AllocatorTy::Layout | AllocatorTy::Never | AllocatorTy::Usize | AllocatorTy::Ptr => {
+            panic!("can't convert `AllocatorTy` to an output")
+        }
+    };
+    let params = params.into_iter().map(|(name, ty)| cx.param(span, name, ty)).collect();
+    let decl = cx.fn_decl(params, ast::FnRetTy::Ty(output_ty));
+    let header = FnHeader { safety: Safety::Unsafe(span), ..FnHeader::default() };
+    let sig = FnSig { decl, header, span };
+    let body = Some(cx.block_expr(result));
+    let kind = ItemKind::Fn(cx.item_fn(
+        sig,
+        Ident::from_str_and_span(&global_fn_name(method.name), span),
+        Generics::default(),
+        body,
+    ));
+    let alloc_attr = match method.name {
+        sym::alloc => sym::rustc_allocator,
+        sym::dealloc => sym::rustc_deallocator,
+        sym::realloc => sym::rustc_reallocator,
+        sym::alloc_zeroed => sym::rustc_allocator_zeroed,
+        _ => unreachable!("Unknown allocator method!"),
+    };
+    let attrs = thin_vec![
+        cx.attr_word(sym::rustc_std_internal_symbol, span),
+        cx.attr_word(alloc_attr, span)
+    ];
+    let item = cx.item(span, attrs, kind);
+    cx.stmt_item(ty_span, item)
 }
 
-impl AllocFnFactory<'_, '_> {
-    fn allocator_fn(&self, method: &AllocatorMethod) -> Stmt {
-        let mut abi_args = ThinVec::new();
-        let args = method.inputs.iter().map(|input| self.arg_ty(input, &mut abi_args)).collect();
-        let result = self.call_allocator(method.name, args);
-        let output_ty = self.ret_ty(&method.output);
-        let decl = self.cx.fn_decl(abi_args, ast::FnRetTy::Ty(output_ty));
-        let header = FnHeader { safety: Safety::Unsafe(self.span), ..FnHeader::default() };
-        let sig = FnSig { decl, header, span: self.span };
-        let body = Some(self.cx.block_expr(result));
-        let kind = ItemKind::Fn(Box::new(Fn {
-            defaultness: ast::Defaultness::Implicit,
-            sig,
-            ident: Ident::from_str_and_span(&global_fn_name(method.name), self.span),
-            generics: Generics::default(),
-            contract: None,
-            body,
-            define_opaque: None,
-            eii_impl: None,
-        }));
-        let item = self.cx.item(self.span, self.attrs(method), kind);
-        self.cx.stmt_item(self.ty_span, item)
-    }
+fn call_allocator(
+    cx: &ExtCtxt<'_>,
+    ty_span: Span,
+    global: Ident,
+    method: Symbol,
+    mut args: ThinVec<Box<Expr>>,
+) -> Box<Expr> {
+    let method = cx.std_path(ty_span, &[sym::alloc, sym::GlobalAlloc, method]);
+    let method = cx.expr_path(method);
+    let allocator = cx.path_ident(ty_span, global);
+    let allocator = cx.expr_path(allocator);
+    let allocator = cx.expr_ref(ty_span, allocator);
+    args.insert(0, allocator);
 
-    fn call_allocator(&self, method: Symbol, mut args: ThinVec<Box<Expr>>) -> Box<Expr> {
-        let method = self.cx.std_path(&[sym::alloc, sym::GlobalAlloc, method]);
-        let method = self.cx.expr_path(self.cx.path(self.ty_span, method));
-        let allocator = self.cx.path_ident(self.ty_span, self.global);
-        let allocator = self.cx.expr_path(allocator);
-        let allocator = self.cx.expr_addr_of(self.ty_span, allocator);
-        args.insert(0, allocator);
+    cx.expr_call(ty_span, method, args)
+}
 
-        self.cx.expr_call(self.ty_span, method, args)
-    }
+/// Builds the expression for the call to `core::intrinsics::abstract_allocator_child_alloc`.
+/// Arguments:
+/// - `cx` : the expansion context.
+/// - `span` : span of the whole item being generated.
+/// - `ty_span` : span pointing at the type of the const being generated.
+/// - `params` : list holding the symbols and types of the parameters to the allocation function being generated.
+/// - `method` : symbol of the allocation function being generated.
+/// - `alloc_expr` : call expression to the actual allocation method
+fn call_abstract_allocator_child_alloc(
+    cx: &ExtCtxt<'_>,
+    span: Span,
+    ty_span: Span,
+    params: &ThinVec<(Symbol, Box<Ty>)>,
+    method: Symbol,
+    alloc_expr: Box<Expr>,
+) -> Box<Expr> {
+    let (size, align) = intrinsic_size_align(cx, span, params, method);
+    let intrinsic = cx.std_path(ty_span, &[sym::intrinsics, sym::abstract_allocator_child_alloc]);
+    let intrinsic = cx.expr_path(intrinsic);
+    let zeroed = cx.expr_bool(span, method == sym::alloc_zeroed);
 
-    fn attrs(&self, method: &AllocatorMethod) -> AttrVec {
-        let alloc_attr = match method.name {
-            sym::alloc => sym::rustc_allocator,
-            sym::dealloc => sym::rustc_deallocator,
-            sym::realloc => sym::rustc_reallocator,
-            sym::alloc_zeroed => sym::rustc_allocator_zeroed,
-            _ => unreachable!("Unknown allocator method!"),
-        };
-        thin_vec![
-            self.cx.attr_word(sym::rustc_std_internal_symbol, self.span),
-            self.cx.attr_word(alloc_attr, self.span)
-        ]
-    }
+    cx.expr_call(ty_span, intrinsic, thin_vec![alloc_expr, size, align, zeroed])
+}
 
-    fn arg_ty(&self, input: &AllocatorMethodInput, args: &mut ThinVec<Param>) -> Box<Expr> {
-        match input.ty {
-            AllocatorTy::Layout => {
-                // If an allocator method is ever introduced having multiple
-                // Layout arguments, these argument names need to be
-                // disambiguated somehow. Currently the generated code would
-                // fail to compile with "identifier is bound more than once in
-                // this parameter list".
-                let size = Ident::from_str_and_span("size", self.span);
-                let align = Ident::from_str_and_span("align", self.span);
+/// Builds the expression for the call to `core::intrinsics::abstract_allocator_child_dealloc`.
+/// Arguments:
+/// - `cx` : the expansion context.
+/// - `span` : the span of the whole item being generated.
+/// - `ty_span` : span pointing at the type of the const being generated.
+/// - `params` : list holding the symbols and types of the parameters of the allocation function being generated.
+/// - `method` : symbol of the allocation function being generated.
+fn call_abstract_allocator_child_dealloc(
+    cx: &ExtCtxt<'_>,
+    span: Span,
+    ty_span: Span,
+    params: &ThinVec<(Symbol, Box<Ty>)>,
+    method: Symbol,
+) -> Box<Expr> {
+    // For `dealloc`, the first parameter is the `ptr` argument to `core::intrinsics::abstract_allocator_child_dealloc`.
+    let (ptr, _) = params[0];
+    let ptr = cx.expr_name(span, ptr);
+    let (size, align) = intrinsic_size_align(cx, span, params, method);
+    let intrinsic = cx.std_path(ty_span, &[sym::intrinsics, sym::abstract_allocator_child_dealloc]);
+    let intrinsic = cx.expr_path(intrinsic);
 
-                let usize = self.cx.path_ident(self.span, Ident::new(sym::usize, self.span));
-                let ty_usize = self.cx.ty_path(usize);
-                args.push(self.cx.param(self.span, size, ty_usize));
-                let ty_align = self.ptr_alignment();
-                args.push(self.cx.param(self.span, align, ty_align));
+    cx.expr_call(ty_span, intrinsic, thin_vec![ptr, size, align])
+}
 
-                let layout_new = self.cx.std_path(&[
-                    sym::alloc,
-                    sym::Layout,
-                    sym::from_size_alignment_unchecked,
-                ]);
-                let layout_new = self.cx.expr_path(self.cx.path(self.span, layout_new));
-                let size = self.cx.expr_ident(self.span, size);
-                let align = self.cx.expr_ident(self.span, align);
-                let layout = self.cx.expr_call(self.span, layout_new, thin_vec![size, align]);
-                layout
-            }
+/// Returns the size and align arguments for the intrinsics.
+/// Arguments:
+/// - `cx` Expansion Context
+/// - `span` span of the whole item
+/// - `params` List holding the symbol and type of each parameter to the allocation function.
+/// Returns tuple containing the size and align arguments to either intrinsic call.
+fn intrinsic_size_align(
+    cx: &ExtCtxt<'_>,
+    span: Span,
+    params: &ThinVec<(Symbol, Box<Ty>)>,
+    method: Symbol,
+) -> (Box<Expr>, Box<Expr>) {
+    // Determine start index of `size` param
+    // `dealloc`'s first parameter is `ptr` and not size
+    // `alloc` and `alloc_zeroed`'s first parameter is size
+    let (size_index, align_index) = if method == sym::dealloc { (1, 2) } else { (0, 1) };
+    // The symbol used to generate the param is the first element of the tuple.
+    let (size, _) = params[size_index];
+    let size = cx.expr_name(span, size);
+    let (align, _) = params[align_index];
+    // `align` has type `mem::Alignment`; convert that to `usize`.
+    let align = cx.expr_method_call(
+        span,
+        cx.expr_name(span, align),
+        Ident::new(sym::as_usize, span),
+        thin_vec![],
+    );
 
-            AllocatorTy::Ptr => {
-                let ident = Ident::from_str_and_span(input.name, self.span);
-                args.push(self.cx.param(self.span, ident, self.ptr_u8()));
-                self.cx.expr_ident(self.span, ident)
-            }
+    (size, align)
+}
 
-            AllocatorTy::Usize => {
-                let ident = Ident::from_str_and_span(input.name, self.span);
-                args.push(self.cx.param(self.span, ident, self.usize()));
-                self.cx.expr_ident(self.span, ident)
-            }
+fn arg_ty(
+    cx: &ExtCtxt<'_>,
+    span: Span,
+    input: &AllocatorMethodInput,
+    args: &mut ThinVec<(Symbol, Box<Ty>)>,
+) -> Box<Expr> {
+    match input.ty {
+        AllocatorTy::Layout => {
+            // If an allocator method is ever introduced having multiple
+            // Layout arguments, these argument names need to be
+            // disambiguated somehow. Currently the generated code would
+            // fail to compile with "identifier is bound more than once in
+            // this parameter list".
 
-            AllocatorTy::Never | AllocatorTy::ResultPtr | AllocatorTy::Unit => {
-                panic!("can't convert AllocatorTy to an argument")
-            }
+            let ty_usize = cx.ty_name(span, sym::usize);
+            args.push((sym::size, ty_usize));
+            let ty_align = cx.ty_path(cx.std_path(span, &[sym::mem, sym::Alignment]));
+            args.push((sym::align, ty_align));
+
+            let layout_new =
+                cx.std_path(span, &[sym::alloc, sym::Layout, sym::from_size_alignment_unchecked]);
+            let layout_new = cx.expr_path(layout_new);
+            let size = cx.expr_name(span, sym::size);
+            let align = cx.expr_name(span, sym::align);
+
+            cx.expr_call(span, layout_new, thin_vec![size, align])
+        }
+        AllocatorTy::Ptr => {
+            let name = Symbol::intern(input.name);
+            args.push((name, ptr_u8(cx, span)));
+            cx.expr_name(span, name)
+        }
+        AllocatorTy::Usize => {
+            let name = Symbol::intern(input.name);
+            args.push((name, cx.ty_name(span, sym::usize)));
+            cx.expr_name(span, name)
+        }
+        AllocatorTy::Never | AllocatorTy::ResultPtr | AllocatorTy::Unit => {
+            panic!("can't convert AllocatorTy to an argument")
         }
     }
+}
 
-    fn ret_ty(&self, ty: &AllocatorTy) -> Box<Ty> {
-        match *ty {
-            AllocatorTy::ResultPtr => self.ptr_u8(),
-
-            AllocatorTy::Unit => self.cx.ty(self.span, TyKind::Tup(ThinVec::new())),
-
-            AllocatorTy::Layout | AllocatorTy::Never | AllocatorTy::Usize | AllocatorTy::Ptr => {
-                panic!("can't convert `AllocatorTy` to an output")
-            }
-        }
-    }
-
-    fn usize(&self) -> Box<Ty> {
-        let usize = self.cx.path_ident(self.span, Ident::new(sym::usize, self.span));
-        self.cx.ty_path(usize)
-    }
-
-    fn ptr_alignment(&self) -> Box<Ty> {
-        let path = self.cx.std_path(&[sym::mem, sym::Alignment]);
-        let path = self.cx.path(self.span, path);
-        self.cx.ty_path(path)
-    }
-
-    fn ptr_u8(&self) -> Box<Ty> {
-        let u8 = self.cx.path_ident(self.span, Ident::new(sym::u8, self.span));
-        let ty_u8 = self.cx.ty_path(u8);
-        self.cx.ty_ptr(self.span, ty_u8, Mutability::Mut)
-    }
+fn ptr_u8(cx: &ExtCtxt<'_>, span: Span) -> Box<Ty> {
+    let ty_u8 = cx.ty_name(span, sym::u8);
+    cx.ty_ptr(span, ty_u8, Mutability::Mut)
 }

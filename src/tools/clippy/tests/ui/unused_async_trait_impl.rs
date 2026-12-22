@@ -115,7 +115,6 @@ mod issue17179 {
         async fn do_something() -> u32 {
             //~^ unused_async_trait_impl
 
-            // Test that local functions are not touched by the suggestion.
             fn local_func() -> u32 {
                 if 5 == 2 {
                     return 1;
@@ -123,7 +122,6 @@ mod issue17179 {
                 2
             }
 
-            // Test that we do not change the tail expr or return in a (unrelated) closure.
             let f = || {
                 if 5 == 2 {
                     return 1;
@@ -131,12 +129,69 @@ mod issue17179 {
                 2
             };
 
-            // However the following return statement and tail expression should be changed.
             if f() == 5 {
                 return 3;
             }
 
             5
+        }
+    }
+}
+
+mod issue17162 {
+    trait AsyncTraitWithSelf {
+        async fn do_something(&self) -> u32;
+    }
+
+    impl AsyncTraitWithSelf for ! {
+        async fn do_something(&self) -> u32 {
+            unreachable!()
+        }
+    }
+
+    // so this should lint, cause no self parameter, can be called via <! as
+    // HasAsyncMethod>::do_something()
+    impl crate::HasAsyncMethod for ! {
+        async fn do_something() -> u32 {
+            //~^ unused_async_trait_impl
+            1
+        }
+    }
+}
+
+mod issue18080 {
+
+    struct ImplicitUnitReturnSig;
+    struct ExplicitUnitReturnSig;
+
+    trait HasAsyncDefaultMethod {
+        async fn do_something();
+    }
+
+    impl HasAsyncDefaultMethod for ImplicitUnitReturnSig {
+        #[allow(clippy::unused_unit)]
+        async fn do_something() {
+            //~^ unused_async_trait_impl
+            ()
+        }
+    }
+
+    impl HasAsyncDefaultMethod for ExplicitUnitReturnSig {
+        #[allow(clippy::unused_unit)]
+        async fn do_something() -> () {
+            //~^ unused_async_trait_impl
+            ()
+        }
+    }
+}
+
+mod issue17772 {
+    struct Inherent;
+
+    impl Inherent {
+        // Inherent methods are `unused_async`'s job, not `unused_async_trait_impl`'s.
+        async fn get(&self) -> u32 {
+            1
         }
     }
 }

@@ -229,7 +229,7 @@
 //!
 //! #### Statements
 //!  - Assign statements work via normal Rust assignment.
-//!  - [`StorageLive`], [`StorageDead`] statements have an associated function.
+//!  - [`StorageLive`], [`StorageDead`], [`StorageAlloc`] statements have an associated function.
 //!
 //! #### Rvalues
 //!
@@ -401,6 +401,12 @@ define!("mir_unwind_resume",
 
 define!("mir_storage_live", fn StorageLive<T>(local: T));
 define!("mir_storage_dead", fn StorageDead<T>(local: T));
+define!(
+    "mir_storage_alloc",
+    /// If the local is live but unallocated, allocates backing storage containing uninitialized
+    /// bytes for it. This has no effect if the local already has an allocation.
+    fn StorageAlloc<T>(local: T)
+);
 define!("mir_assume", fn Assume(operand: bool));
 define!("mir_checked", fn Checked<T>(binop: T) -> (T, bool));
 define!(
@@ -506,6 +512,41 @@ define!(
     "mir_debuginfo",
     #[doc(hidden)]
     fn __debuginfo<T>(name: &'static str, s: T)
+);
+
+#[rustc_diagnostic_item = "mir_cast_fn_ptr_safety"]
+pub enum Safety {
+    Safe,
+    Unsafe,
+}
+#[rustc_diagnostic_item = "mir_cast_ptr_coercion"]
+pub enum PointerCoercion {
+    ReifyFnPointer(Safety),
+    UnsafeFnPointer,
+    ClosureFnPointer(Safety),
+    MutToConstPointer,
+    ArrayToPointer,
+    UnsizePointee,
+}
+#[rustc_diagnostic_item = "mir_cast_kind"]
+pub enum CastKind {
+    PointerExposeProvenance,
+    PointerWithExposedProvenance,
+    IntToInt,
+    FloatToInt,
+    FloatToFloat,
+    IntToFloat,
+    PtrToPtr,
+    FnPtrToPtr,
+    Transmute,
+    BoxDerefTransmute,
+    Subtype,
+    PointerCoercion(PointerCoercion),
+}
+define!(
+    "mir_cast",
+    /// Emits a cast of the specified kind.
+    fn Cast<T, U>(operand: T, kind: CastKind) -> U
 );
 
 /// Macro for generating custom MIR.

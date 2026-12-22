@@ -1,14 +1,13 @@
 use clippy_utils::diagnostics::span_lint_and_then;
-use clippy_utils::res::MaybeDef;
-use clippy_utils::source::{IntoSpan, SpanExt};
+use clippy_utils::res::MaybeDef as _;
+use clippy_utils::source::{IntoSpan as _, SpanExt as _};
 use clippy_utils::sugg::Sugg;
 use clippy_utils::ty::ty_from_hir_ty;
 use rustc_errors::{Applicability, Diag};
 use rustc_hir::{self as hir, Expr, ExprKind, Item, ItemKind, LetStmt, QPath};
-use rustc_lint::{LateContext, LateLintPass, LintContext};
+use rustc_lint::{LateContext, LateLintPass, LintContext as _, declare_lint_pass};
 use rustc_middle::mir::Mutability;
 use rustc_middle::ty::{self, IntTy, Ty, UintTy};
-use rustc_session::declare_lint_pass;
 use rustc_span::sym;
 
 declare_clippy_lint! {
@@ -136,7 +135,7 @@ fn check_expr<'tcx>(cx: &LateContext<'tcx>, expr: &Expr<'tcx>, ty_ascription: &T
         && let Some(atomic_name) = get_atomic_name(mutex_param)
     {
         let msg = "using a `Mutex` where an atomic would do";
-        let diag = |diag: &mut Diag<'_, _>| {
+        let diag = |diag: &mut Diag<'_>| {
             // if `expr = Mutex::new(arg)`, we can try emitting a suggestion
             if let ExprKind::Call(qpath, [arg]) = expr.kind
                 && let ExprKind::Path(QPath::TypeRelative(_mutex, new)) = qpath.kind
@@ -166,7 +165,7 @@ fn check_expr<'tcx>(cx: &LateContext<'tcx>, expr: &Expr<'tcx>, ty_ascription: &T
             }
             diag.help("if you just want the locking behavior and not the internal type, consider using `Mutex<()>`");
         };
-        match *mutex_param.kind() {
+        match mutex_param.kind() {
             ty::Uint(t) if t != UintTy::Usize => span_lint_and_then(cx, MUTEX_INTEGER, expr.span, msg, diag),
             ty::Int(t) if t != IntTy::Isize => span_lint_and_then(cx, MUTEX_INTEGER, expr.span, msg, diag),
             _ => span_lint_and_then(cx, MUTEX_ATOMIC, expr.span, msg, diag),

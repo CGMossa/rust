@@ -1,8 +1,3 @@
-// tidy-alphabetical-start
-#![allow(internal_features)]
-#![feature(rustc_attrs)]
-// tidy-alphabetical-end
-
 use std::borrow::Cow;
 
 pub use fluent_bundle::types::FluentType;
@@ -29,7 +24,6 @@ pub fn register_functions<R, M>(bundle: &mut fluent_bundle::bundle::FluentBundle
 ///
 /// Intended to be removed once diagnostics are entirely translatable.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Encodable, Decodable, StableHash)]
-#[rustc_diagnostic_item = "DiagMessage"]
 pub enum DiagMessage {
     /// Non-translatable diagnostic message or a message that has been translated eagerly.
     ///
@@ -93,21 +87,22 @@ pub struct SpanLabel {
 pub struct MultiSpan {
     primary_spans: Vec<Span>,
     span_labels: Vec<(Span, DiagMessage)>,
+    span_context: Vec<Span>,
 }
 
 impl MultiSpan {
     #[inline]
     pub fn new() -> MultiSpan {
-        MultiSpan { primary_spans: vec![], span_labels: vec![] }
+        MultiSpan { primary_spans: vec![], span_labels: vec![], span_context: vec![] }
     }
 
     pub fn from_span(primary_span: Span) -> MultiSpan {
-        MultiSpan { primary_spans: vec![primary_span], span_labels: vec![] }
+        MultiSpan { primary_spans: vec![primary_span], span_labels: vec![], span_context: vec![] }
     }
 
     pub fn from_spans(mut vec: Vec<Span>) -> MultiSpan {
-        vec.sort();
-        MultiSpan { primary_spans: vec, span_labels: vec![] }
+        vec.sort_by_key(|span| span.lo_hi());
+        MultiSpan { primary_spans: vec, span_labels: vec![], span_context: vec![] }
     }
 
     pub fn push_primary_span(&mut self, primary_span: Span) {
@@ -116,6 +111,10 @@ impl MultiSpan {
 
     pub fn push_span_label(&mut self, span: Span, label: impl Into<DiagMessage>) {
         self.span_labels.push((span, label.into()));
+    }
+
+    pub fn push_span_context(&mut self, span: Span) {
+        self.span_context.push(span);
     }
 
     pub fn push_span_diag(&mut self, span: Span, diag: DiagMessage) {
@@ -188,6 +187,10 @@ impl MultiSpan {
         span_labels
     }
 
+    pub fn span_context(&self) -> &[Span] {
+        &self.span_context
+    }
+
     /// Returns the span labels as contained by `MultiSpan`.
     pub fn span_labels_raw(&self) -> &[(Span, DiagMessage)] {
         &self.span_labels
@@ -213,79 +216,34 @@ impl From<Span> for MultiSpan {
     }
 }
 
+impl From<Option<Span>> for MultiSpan {
+    fn from(span: Option<Span>) -> MultiSpan {
+        MultiSpan::from_spans(span.into_iter().collect())
+    }
+}
+
 impl From<Vec<Span>> for MultiSpan {
     fn from(spans: Vec<Span>) -> MultiSpan {
         MultiSpan::from_spans(spans)
     }
 }
 
-fn icu_locale_from_unic_langid(lang: LanguageIdentifier) -> Option<icu_locale::Locale> {
-    icu_locale::Locale::try_from_str(&lang.to_string()).ok()
-}
-
 pub fn fluent_value_from_str_list_sep_by_and(l: Vec<Cow<'_, str>>) -> FluentValue<'_> {
-    // Fluent requires 'static value here for its AnyEq usages.
-    #[derive(Clone, PartialEq, Debug)]
-    struct FluentStrListSepByAnd(Vec<String>);
-
-    impl FluentType for FluentStrListSepByAnd {
-        fn duplicate(&self) -> Box<dyn FluentType + Send> {
-            Box::new(self.clone())
+    FluentValue::String(match l.as_slice() {
+        [] => String::new().into(),
+        [single] => single.clone(),
+        [first, second] => format!("{first} and {second}").into(),
+        [multiple @ .., last] => {
+            let mut s = String::new();
+            for i in multiple {
+                s.push_str(i);
+                s.push_str(", ");
+            }
+            s.push_str("and ");
+            s.push_str(last);
+            s.into()
         }
-
-        fn as_string(&self, intls: &intl_memoizer::IntlLangMemoizer) -> Cow<'static, str> {
-            let result = intls
-                .with_try_get::<MemoizableListFormatter, _, _>((), |list_formatter| {
-                    list_formatter.format_to_string(self.0.iter())
-                })
-                .unwrap();
-            Cow::Owned(result)
-        }
-
-        fn as_string_threadsafe(
-            &self,
-            intls: &intl_memoizer::concurrent::IntlLangMemoizer,
-        ) -> Cow<'static, str> {
-            let result = intls
-                .with_try_get::<MemoizableListFormatter, _, _>((), |list_formatter| {
-                    list_formatter.format_to_string(self.0.iter())
-                })
-                .unwrap();
-            Cow::Owned(result)
-        }
-    }
-
-    struct MemoizableListFormatter(icu_list::ListFormatter);
-
-    impl std::ops::Deref for MemoizableListFormatter {
-        type Target = icu_list::ListFormatter;
-        fn deref(&self) -> &Self::Target {
-            &self.0
-        }
-    }
-
-    impl intl_memoizer::Memoizable for MemoizableListFormatter {
-        type Args = ();
-        type Error = ();
-
-        fn construct(lang: LanguageIdentifier, _args: Self::Args) -> Result<Self, Self::Error> {
-            let locale = icu_locale_from_unic_langid(lang)
-                .unwrap_or_else(|| rustc_baked_icu_data::supported_locales::EN);
-            let list_formatter = icu_list::ListFormatter::try_new_and_unstable(
-                &rustc_baked_icu_data::BakedDataProvider,
-                locale.into(),
-                icu_list::options::ListFormatterOptions::default()
-                    .with_length(icu_list::options::ListLength::Wide),
-            )
-            .expect("Failed to create list formatter");
-
-            Ok(MemoizableListFormatter(list_formatter))
-        }
-    }
-
-    let l = l.into_iter().map(|x| x.into_owned()).collect();
-
-    FluentValue::Custom(Box::new(FluentStrListSepByAnd(l)))
+    })
 }
 
 /// Simplified version of `FluentArg` that can implement `Encodable` and `Decodable`. Collection of
@@ -323,11 +281,26 @@ pub trait IntoDiagArg {
     /// for displaying on the terminal. This path comes from the `Diag` itself. When rendering
     /// values that come from `TyCtxt`, like `Ty<'_>`, they can use `TyCtxt::short_string`. If a
     /// value has no shortening logic that could be used, the argument can be safely ignored.
-    fn into_diag_arg(self, path: &mut Option<std::path::PathBuf>) -> DiagArgValue;
+    fn into_diag_arg(self, _path: &mut Option<std::path::PathBuf>) -> DiagArgValue
+    where
+        Self: Sized,
+    {
+        self.full_string()
+    }
+
+    /// Convert `Self` into a `DiagArgValue` suitable for rendering in a diagnostic without
+    /// trimming it ever.
+    ///
+    /// This should effectively be equivalent to `.to_string()` and should only be used as a
+    /// fallback for types that are assured to never be long.
+    ///
+    /// This is mainly used to still construct `expect`ed and `allow`ed lints, but without creating
+    /// a file for trimmed types as they don't get presented to the user.
+    fn full_string(self) -> DiagArgValue;
 }
 
 impl IntoDiagArg for DiagArgValue {
-    fn into_diag_arg(self, _: &mut Option<std::path::PathBuf>) -> DiagArgValue {
+    fn full_string(self) -> DiagArgValue {
         self
     }
 }

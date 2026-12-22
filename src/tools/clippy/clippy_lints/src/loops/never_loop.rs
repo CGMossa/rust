@@ -130,8 +130,7 @@ fn contains_label(asm: &InlineAsm<'_>) -> bool {
 ///
 /// * Has any (reachable) code path hit a `continue` of the main loop?
 /// * Is the current code path diverging (that is, the next expression is not reachable)
-/// * For each block label `'a` inside the main loop, has any (reachable) code path encountered a
-///   `break 'a`?
+/// * For each block label `'a` inside the main loop, has any (reachable) code path encountered a `break 'a`?
 ///
 /// The first two bits of information are in this enum, and the last part is in the
 /// `local_labels` variable, which contains a list of `(block_id, reachable)` pairs ordered by
@@ -305,7 +304,8 @@ fn never_loop_expr<'tcx>(
         | ExprKind::AddrOf(_, _, e)
         | ExprKind::Repeat(e, _)
         | ExprKind::DropTemps(e)
-        | ExprKind::UnsafeBinderCast(_, e, _) => never_loop_expr(cx, e, local_labels, main_loop_id),
+        | ExprKind::UnsafeBinderCast(_, e, _)
+        | ExprKind::ViewProjection(e, _) => never_loop_expr(cx, e, local_labels, main_loop_id),
         ExprKind::Let(let_expr) => never_loop_expr(cx, let_expr.init, local_labels, main_loop_id),
         ExprKind::Array(es) | ExprKind::Tup(es) => never_loop_expr_all(cx, es.iter(), local_labels, main_loop_id),
         ExprKind::Use(expr, _) => never_loop_expr(cx, expr, local_labels, main_loop_id),
@@ -447,6 +447,7 @@ fn never_loop_expr<'tcx>(
             },
         })),
         ExprKind::OffsetOf(_, _)
+        | ExprKind::RawHandle(_)
         | ExprKind::Yield(_, _)
         | ExprKind::Closure { .. }
         | ExprKind::Path(_)
@@ -547,8 +548,10 @@ fn find_non_obvious_spans<'tcx>(cx: &LateContext<'tcx>, e: &'tcx Expr<'tcx>) -> 
                 | ExprKind::Struct(..)
                 | ExprKind::Repeat(..)
                 | ExprKind::Yield(..)
+                | ExprKind::RawHandle(..)
                 | ExprKind::UnsafeBinderCast(..)
-                | ExprKind::Err(..) => {
+                | ExprKind::Err(..)
+                | ExprKind::ViewProjection(..) => {
                     spans.push(expr.span);
                     return ControlFlow::Continue(Descend::No);
                 },

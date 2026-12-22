@@ -9,6 +9,9 @@ use std::path::PathBuf;
 
 use hir::Expr;
 use rustc_ast::ast::Mutability;
+use rustc_attr_ir::diagnostic::CustomDiagnostic;
+use rustc_attr_ir::find_attr;
+use rustc_attr_ir::lang_items::LangItem;
 use rustc_data_structures::fx::{FxIndexMap, FxIndexSet};
 use rustc_data_structures::sorted_map::SortedMap;
 use rustc_data_structures::unord::UnordSet;
@@ -16,34 +19,29 @@ use rustc_errors::codes::*;
 use rustc_errors::{
     Applicability, Diag, MultiSpan, StashKey, StringPart, listify, pluralize, struct_span_code_err,
 };
-use rustc_hir::attrs::diagnostic::CustomDiagnostic;
 use rustc_hir::def::{CtorKind, DefKind, Res};
 use rustc_hir::def_id::DefId;
 use rustc_hir::intravisit::{self, Visitor};
-use rustc_hir::lang_items::LangItem;
-use rustc_hir::{
-    self as hir, ExprKind, HirId, Node, PathSegment, QPath, find_attr, is_range_literal,
-};
+use rustc_hir::{self as hir, ExprKind, HirId, Node, PathSegment, QPath, is_range_literal};
 use rustc_infer::infer::{BoundRegionConversionTime, RegionVariableOrigin};
-use rustc_middle::bug;
+use rustc_infer::traits::ImplSource;
 use rustc_middle::ty::fast_reject::{DeepRejectCtxt, TreatParams, simplify_type};
 use rustc_middle::ty::print::{
     PrintTraitRefExt as _, with_crate_prefix, with_forced_trimmed_paths,
     with_no_visible_paths_if_doc_hidden,
 };
-use rustc_middle::ty::{
-    self, GenericArgKind, IsSuggestable, RegionExt, Ty, TyCtxt, TypeVisitableExt,
-};
+use rustc_middle::ty::{self, GenericArgKind, IsSuggestable, Ty, TyCtxt, TypeVisitableExt};
 use rustc_span::def_id::DefIdSet;
 use rustc_span::{
-    DUMMY_SP, ErrorGuaranteed, ExpnKind, FileName, Ident, MacroKind, Span, Symbol, edit_distance,
-    kw, sym,
+    DUMMY_SP, ErrorGuaranteed, ExpnKind, FileName, Ident, MacroKind, OrdSpan, ParentlessSpan, Span,
+    Symbol, bug, edit_distance, kw, sym,
 };
 use rustc_trait_selection::error_reporting::traits::DefIdOrName;
 use rustc_trait_selection::infer::InferCtxtExt;
 use rustc_trait_selection::traits::query::evaluate_obligation::InferCtxtExt as _;
 use rustc_trait_selection::traits::{
-    FulfillmentError, Obligation, ObligationCauseCode, supertraits,
+    FulfillmentError, Obligation, ObligationCause, ObligationCauseCode, SelectionContext,
+    supertraits,
 };
 use tracing::{debug, info, instrument};
 
@@ -121,14 +119,14 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
             if let ty::PredicateKind::Clause(ty::ClauseKind::Trait(trait_pred)) =
                 predicate.kind().as_ref().skip_binder()
             {
-                let ty::TraitPredicate { trait_ref: ty::TraitRef { args, .. }, .. } = trait_pred;
+                let ty::TraitClause { trait_ref: ty::TraitRef { args, .. }, .. } = trait_pred;
                 if args.is_empty() {
                     return false;
                 }
                 let Some(arg_ty) = args[0].as_type() else {
                     return false;
                 };
-                let ty::Param(param) = *arg_ty.kind() else {
+                let ty::Param(param) = arg_ty.kind() else {
                     return false;
                 };
                 // Is `generic_param` the same as the arg for this trait predicate?
@@ -160,7 +158,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
             return false;
         }
 
-        match *ty.peel_refs().kind() {
+        match ty.peel_refs().kind() {
             ty::Param(param) => {
                 let generics = self.tcx.generics_of(self.body_def_id);
                 let generic_param = generics.type_param(param, self.tcx);
@@ -203,8 +201,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
             return Some(sym::into_iter);
         };
 
-        let rcvr_expr = rcvr_expr.peel_drop_temps().peel_blocks();
-        let Ok(place_with_id) = expr_place(self, rcvr_expr) else {
+        let Ok(place_with_id) = expr_place(self, rcvr_expr.peel_drop_temps().peel_blocks()) else {
             return None;
         };
 
@@ -281,11 +278,22 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
             }) => {
                 (segment.ident.span, span, SelfSource::MethodCall(rcvr), segment.ident, Some(args))
             }
-            hir::Node::Expr(&hir::Expr {
-                kind: hir::ExprKind::Path(QPath::TypeRelative(rcvr, segment)),
-                span,
-                ..
-            })
+            hir::Node::Expr(
+                &hir::Expr {
+                    kind: hir::ExprKind::Path(QPath::TypeRelative(rcvr, segment)),
+                    span,
+                    ..
+                }
+                | &hir::Expr {
+                    kind:
+                        hir::ExprKind::RawHandle(&hir::PlaceExpr {
+                            path: QPath::TypeRelative(rcvr, segment),
+                            path_span: span,
+                            ..
+                        }),
+                    ..
+                },
+            )
             | hir::Node::PatExpr(&hir::PatExpr {
                 kind: hir::PatExprKind::Path(QPath::TypeRelative(rcvr, segment)),
                 span,
@@ -355,7 +363,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                     &mut sources,
                     Some(expr_span),
                 );
-                err.emit()
+                err.emit_err()
             }
 
             MethodError::PrivateMatch(kind, def_id, out_of_scope_traits) => {
@@ -377,7 +385,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                 }
                 self.suggest_valid_traits(&mut err, item_name, out_of_scope_traits, true);
                 self.suggest_unwrapping_inner_self(&mut err, source, rcvr_ty, item_name);
-                err.emit()
+                err.emit_err()
             }
 
             MethodError::IllegalSizedBound { candidates, needs_mut, bound_span, self_expr } => {
@@ -404,7 +412,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                     );
                     self.suggest_use_candidates(
                         candidates,
-                        |accessible_sugg, inaccessible_sugg, span| {
+                        |accessible_sugg, inaccessible_sugg, _, inaccessible, span| {
                             let suggest_for_access =
                                 |err: &mut Diag<'_>, mut msg: String, sugg: Vec<_>| {
                                     msg += &format!(
@@ -420,38 +428,37 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                                     );
                                 };
                             let suggest_for_privacy =
-                                |err: &mut Diag<'_>, mut msg: String, suggs: Vec<String>| {
-                                    if let [sugg] = suggs.as_slice() {
+                                |err: &mut Diag<'_>, mut msg: String, suggs: Vec<String>, inaccessible: Vec<DefId>| {
+                                    if let [def_id] = inaccessible.as_slice() && let [sugg] = suggs.as_slice() {
+                                        err.span_help(self.tcx.def_span(*def_id), format!("\
+                                            trait `{}` provides `{item_name}` is implemented but not reachable",
+                                            sugg.trim(),
+                                        ));
+                                    } else if let [sugg] = suggs.as_slice() {
                                         err.help(format!("\
                                             trait `{}` provides `{item_name}` is implemented but not reachable",
                                             sugg.trim(),
                                         ));
                                     } else {
                                         msg += &format!(" but {} not reachable", pluralize!("is", suggs.len()));
-                                        err.span_suggestions(
-                                            span,
-                                            msg,
-                                            suggs,
-                                            Applicability::MaybeIncorrect,
-                                        );
+                                        err.help(format!("{msg}:\n{}", suggs.join("").trim_end()));
                                     }
                                 };
                             if accessible_sugg.is_empty() {
                                 // `inaccessible_sugg` must not be empty
-                                suggest_for_privacy(&mut err, help, inaccessible_sugg);
+                                suggest_for_privacy(&mut err, help, inaccessible_sugg, inaccessible);
                             } else if inaccessible_sugg.is_empty() {
                                 suggest_for_access(&mut err, help, accessible_sugg);
                             } else {
                                 suggest_for_access(&mut err, help.clone(), accessible_sugg);
-                                suggest_for_privacy(&mut err, help, inaccessible_sugg);
+                                suggest_for_privacy(&mut err, help, inaccessible_sugg, inaccessible);
                             }
                         },
                     );
                 }
                 if let ty::Ref(region, t_type, mutability) = rcvr_ty.kind() {
                     if needs_mut {
-                        let trait_type =
-                            Ty::new_ref(self.tcx, *region, *t_type, mutability.invert());
+                        let trait_type = Ty::new_ref(self.tcx, region, t_type, mutability.invert());
                         let msg = format!("you need `{trait_type}` instead of `{rcvr_ty}`");
                         let mut kind = &self_expr.kind;
                         while let hir::ExprKind::AddrOf(_, _, expr)
@@ -465,11 +472,10 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                             && let hir::Node::Param(p) = self.tcx.parent_hir_node(b.hir_id)
                             && let Some(decl) = self.tcx.parent_hir_node(p.hir_id).fn_decl()
                             && let Some(ty) = decl.inputs.iter().find(|ty| ty.span == p.ty_span)
-                            && let hir::TyKind::Ref(_, mut_ty) = &ty.kind
-                            && let hir::Mutability::Not = mut_ty.mutbl
+                            && let hir::TyKind::Ref(_, inner_ty, hir::Mutability::Not) = &ty.kind
                         {
                             err.span_suggestion_verbose(
-                                mut_ty.ty.span.shrink_to_lo(),
+                                inner_ty.span.shrink_to_lo(),
                                 msg,
                                 "mut ",
                                 Applicability::MachineApplicable,
@@ -479,7 +485,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                         }
                     }
                 }
-                err.emit()
+                err.emit_err()
             }
 
             MethodError::ErrorReported(guar) => guar,
@@ -586,15 +592,32 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
             && adt_def.non_enum_variant().ctor_kind() == Some(CtorKind::Fn)
         {
             let def_path = tcx.def_path_str(adt_def.did());
-            err.span_suggestion(
+            err.span_suggestion_verbose(
                 sugg_span,
                 format!("to construct a value of type `{}`, use the explicit path", def_path),
                 def_path,
                 Applicability::MachineApplicable,
             );
         }
-
+        self.detect_shadowed_method_on_incorrect_method_access(
+            &mut err, source, item_ident, rcvr_ty,
+        );
         err
+    }
+
+    fn detect_shadowed_method_on_incorrect_method_access(
+        &self,
+        err: &mut Diag<'_>,
+        source: SelfSource<'tcx>,
+        method_ident: Ident,
+        base_ty: Ty<'tcx>,
+    ) {
+        let SelfSource::MethodCall(expr) = source else { return };
+        self.find_shadowed_method_and_provide_diagnostic_context(err, base_ty, expr, |ty| {
+            self.autoderef(method_ident.span, ty)
+                .silence_errors()
+                .any(|(ty, _)| self.all_methods(method_ident, ty).next().is_some())
+        });
     }
 
     fn suggest_use_shadowed_binding_with_method(
@@ -898,18 +921,18 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
         source: SelfSource<'tcx>,
         unsatisfied_predicates: &UnsatisfiedPredicates<'tcx>,
         static_candidates: &[CandidateSource],
-    ) -> Result<(bool, bool, bool, bool, SortedMap<Span, Vec<String>>), ()> {
+    ) -> Result<(bool, bool, bool, bool, SortedMap<OrdSpan, Vec<String>>), ()> {
         let mut restrict_type_params = false;
         let mut suggested_derive = false;
         let mut unsatisfied_bounds = false;
         let mut custom_span_label = !static_candidates.is_empty();
-        let mut bound_spans: SortedMap<Span, Vec<String>> = Default::default();
+        let mut bound_spans: SortedMap<OrdSpan, Vec<String>> = Default::default();
         let tcx = self.tcx;
 
         if item_ident.name == sym::count && self.is_slice_ty(rcvr_ty, span) {
             let msg = "consider using `len` instead";
             if let SelfSource::MethodCall(_expr) = source {
-                err.span_suggestion_short(span, msg, "len", Applicability::MachineApplicable);
+                err.span_suggestion_label(span, msg, "len", Applicability::MachineApplicable);
             } else {
                 err.span_label(span, msg);
             }
@@ -935,7 +958,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                 && !span.in_external_macro(tcx.sess.source_map())
             {
                 let call_expr = self.tcx.hir_expect_expr(self.tcx.parent_hir_id(rcvr_expr.hir_id));
-                err.span_suggestion(
+                err.span_suggestion_verbose(
                     rcvr_expr.span.shrink_to_hi().to(call_expr.span.shrink_to_hi()),
                     format!("consider removing the `.{}()` call", item_ident.name),
                     "",
@@ -1003,7 +1026,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                             )),
                             _ => arg,
                         }));
-                    let rcvr_ty = Ty::new_adt(tcx, *def, new_args);
+                    let rcvr_ty = Ty::new_adt(tcx, def, new_args);
                     if let Ok(method) = self.lookup_method_for_diagnostic(
                         rcvr_ty,
                         &item_segment,
@@ -1145,7 +1168,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
         rcvr_ty: Ty<'tcx>,
         item_ident: Ident,
         item_kind: &str,
-        bound_spans: SortedMap<Span, Vec<String>>,
+        bound_spans: SortedMap<OrdSpan, Vec<String>>,
         unsatisfied_predicates: &UnsatisfiedPredicates<'tcx>,
     ) {
         let mut ty_span = match rcvr_ty.kind() {
@@ -1187,6 +1210,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
             None
         };
         for (span, mut bounds) in bound_spans {
+            let span = span.0;
             if !self.tcx.sess.source_map().is_span_accessible(span) {
                 continue;
             }
@@ -1254,7 +1278,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
         within_macro_span: Option<Span>,
     ) -> ErrorGuaranteed {
         let tcx = self.tcx;
-        let rcvr_ty = self.resolve_vars_if_possible(rcvr_ty);
+        let rcvr_ty = self.deeply_resolve_ignoring_regions(rcvr_ty);
 
         if let Err(guar) = rcvr_ty.error_reported() {
             return guar;
@@ -1368,7 +1392,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
             &static_candidates,
         )
         else {
-            return err.emit();
+            return err.emit_err();
         };
 
         let similar_candidate = no_match_data.similar_candidate;
@@ -1446,7 +1470,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
 
         self.note_derefed_ty_has_method(&mut err, source, rcvr_ty, item_ident, expected);
         self.suggest_bounds_for_range_to_method(&mut err, source, item_ident);
-        err.emit()
+        err.emit_err()
     }
 
     fn set_not_found_span_label(
@@ -1723,7 +1747,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
         suggested_derive: &mut bool,
         unsatisfied_bounds: &mut bool,
         custom_span_label: &mut bool,
-        bound_spans: &mut SortedMap<Span, Vec<String>>,
+        bound_spans: &mut SortedMap<OrdSpan, Vec<String>>,
     ) {
         let tcx = self.tcx;
         let rcvr_ty_str = self.tcx.short_string(rcvr_ty, err.long_ty_path());
@@ -1808,16 +1832,16 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
             let msg = format!("`{}`", if obligation.len() > 50 { quiet } else { obligation });
             match self_ty.kind() {
                 // Point at the type that couldn't satisfy the bound.
-                ty::Adt(def, _) => {
-                    bound_spans.get_mut_or_insert_default(tcx.def_span(def.did())).push(msg)
-                }
+                ty::Adt(def, _) => bound_spans
+                    .get_mut_or_insert_default(OrdSpan(tcx.def_span(def.did())))
+                    .push(msg),
                 // Point at the trait object that couldn't satisfy the bound.
                 ty::Dynamic(preds, _) => {
                     for pred in preds.iter() {
                         match pred.skip_binder() {
                             ty::ExistentialPredicate::Trait(tr) => {
                                 bound_spans
-                                    .get_mut_or_insert_default(tcx.def_span(tr.def_id))
+                                    .get_mut_or_insert_default(OrdSpan(tcx.def_span(tr.def_id)))
                                     .push(msg.clone());
                             }
                             ty::ExistentialPredicate::Projection(_)
@@ -1828,7 +1852,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                 // Point at the closure that couldn't satisfy the bound.
                 ty::Closure(def_id, _) => {
                     bound_spans
-                        .get_mut_or_insert_default(tcx.def_span(*def_id))
+                        .get_mut_or_insert_default(OrdSpan(tcx.def_span(def_id)))
                         .push(format!("`{quiet}`"));
                 }
                 _ => {}
@@ -1949,7 +1973,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                         match pred.kind().skip_binder() {
                             ty::PredicateKind::Clause(ty::ClauseKind::Trait(pred)) => {
                                 self.tcx.is_lang_item(pred.def_id(), LangItem::Sized)
-                                    && pred.polarity == ty::PredicatePolarity::Positive
+                                    && pred.polarity == ty::ClausePolarity::Positive
                             }
                             _ => false,
                         }
@@ -2038,7 +2062,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
             }
         }
         let mut spanned_predicates: Vec<_> = spanned_predicates.into_iter().collect();
-        spanned_predicates.sort_by_key(|(span, _)| *span);
+        spanned_predicates.sort_by_key(|(span, _)| span.lo_hi());
         for (_, (primary_spans, span_labels, predicates)) in spanned_predicates {
             let mut tracker = TraitBoundDuplicateTracker::new();
             let mut all_trait_bounds_for_rcvr = true;
@@ -2215,9 +2239,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                     if let ty::PredicateKind::Clause(ty::ClauseKind::Trait(pred)) =
                         pred.kind().skip_binder()
                     {
-                        self.suggest_hashmap_on_unsatisfied_hashset_buildhasher(
-                            err, &pred, *adt_def,
-                        )
+                        self.suggest_hashmap_on_unsatisfied_hashset_buildhasher(err, &pred, adt_def)
                     } else {
                         false
                     }
@@ -2256,7 +2278,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                         format!("{item_kind} `{item_name}` is available on `{prev_match}`"),
                     );
                 }
-                let rcvr_ty = self.resolve_vars_if_possible(
+                let rcvr_ty = self.deeply_resolve_ignoring_regions(
                     self.typeck_results
                         .borrow()
                         .expr_ty_adjusted_opt(rcvr_expr)
@@ -2339,8 +2361,12 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                 } else {
                     // We found a method but either the expression is not a method call or
                     // the argument count didn't match.
+                    let mut span: MultiSpan = tcx.def_span(similar_candidate.def_id).into();
+                    span.push_span_context(
+                        tcx.def_span(similar_candidate.container_id(tcx)).shrink_to_lo(),
+                    );
                     err.span_help(
-                        tcx.def_span(similar_candidate.def_id),
+                        span,
                         format!(
                             "{msg}{}",
                             if let None = args { "" } else { ", but with different arguments" },
@@ -2374,7 +2400,11 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
         } else {
             // The expression is a function or method call, but the item we found is an
             // associated const or type.
-            err.span_help(tcx.def_span(similar_candidate.def_id), msg);
+            let mut span: MultiSpan = tcx.def_span(similar_candidate.def_id).into();
+            span.push_span_context(
+                tcx.def_span(similar_candidate.container_id(tcx)).shrink_to_lo(),
+            );
+            err.span_help(span, msg);
         }
     }
 
@@ -2473,9 +2503,27 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                     };
 
                     let note_span = if item.def_id.is_local() {
-                        Some(self.tcx.def_span(item.def_id))
+                        let assoc_span = self.tcx.def_span(item.def_id);
+                        let mut span: MultiSpan = assoc_span.into();
+                        let parent_span = self.tcx.def_span(self.tcx.parent(item.def_id));
+                        let impl_span = self.tcx.def_span(impl_did);
+                        if impl_span != parent_span {
+                            span.push_span_context(parent_span);
+                            span.push_span_label(
+                                impl_span,
+                                "the trait is implemented for the type here",
+                            );
+                            span.push_span_label(
+                                assoc_span,
+                                "the associated item is provided by the trait here",
+                            );
+                        } else {
+                            span.push_span_context(parent_span);
+                            span.push_span_context(impl_span);
+                        }
+                        Some(span)
                     } else if impl_did.is_local() {
-                        Some(self.tcx.def_span(impl_did))
+                        Some(self.tcx.def_span(impl_did).into())
                     } else {
                         None
                     };
@@ -2541,7 +2589,9 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                 }
                 CandidateSource::Trait(trait_did) => {
                     let Some(item) = self.associated_value(trait_did, item_name) else { continue };
-                    let item_span = self.tcx.def_span(item.def_id);
+                    let mut item_span: MultiSpan = self.tcx.def_span(item.def_id).into();
+                    item_span.push_span_context(self.tcx.def_span(trait_did));
+
                     let idx = if sources.len() > 1 {
                         let msg = format!(
                             "candidate #{} is defined in the trait `{}`",
@@ -2844,8 +2894,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                 _ => None,
             });
         if let Some((field, field_ty)) = field_receiver {
-            let scope = tcx.parent_module_from_def_id(self.body_def_id);
-            let is_accessible = field.vis.is_accessible_from(scope, tcx);
+            let is_accessible = field.vis.is_accessible_from(self.mod_id, tcx);
 
             if is_accessible {
                 if let Some((what, _, _)) = self.extract_callable_info(field_ty) {
@@ -2857,7 +2906,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                     err.multipart_suggestion(
                         format!(
                             "to call the {what} stored in `{item_name}`, \
-                            surround the field access with parentheses",
+                             surround the field access with parentheses",
                         ),
                         vec![
                             (expr_span.shrink_to_lo(), '('.to_string()),
@@ -2869,7 +2918,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                     let call_expr = tcx.hir_expect_expr(tcx.parent_hir_id(expr.hir_id));
 
                     if let Some(span) = call_expr.span.trim_start(item_name.span) {
-                        err.span_suggestion(
+                        err.span_suggestion_verbose(
                             span,
                             "remove the arguments",
                             "",
@@ -3042,11 +3091,11 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                     // If this is a floating point literal that ends with '.',
                     // get rid of it to stop this from becoming a member access.
                     let snippet = snippet.trim_suffix('.');
-                    err.span_suggestion(
+                    err.span_suggestion_verbose(
                         lit.span,
                         format!(
-                            "you must specify a concrete type for this numeric value, \
-                                         like `{concrete_type}`"
+                            "you must specify a concrete type for this numeric value, like \
+                             `{concrete_type}`"
                         ),
                         format!("{snippet}_{concrete_type}"),
                         Applicability::MaybeIncorrect,
@@ -3077,7 +3126,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                                 let type_span = ty
                                     .map(|ty| ty.span.with_lo(span.hi()))
                                     .unwrap_or(span.shrink_to_hi());
-                                err.span_suggestion(
+                                err.span_suggestion_verbose(
                                     // account for `let x: _ = 42;`
                                     //                   ^^^
                                     type_span,
@@ -3132,7 +3181,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                 }
                 _ => {}
             }
-            return Err(err.emit());
+            return Err(err.emit_err());
         }
         Ok(())
     }
@@ -3207,13 +3256,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
         return_type: Option<Ty<'tcx>>,
     ) {
         if let SelfSource::MethodCall(expr) = source {
-            let mod_id = self.tcx.parent_module(expr.hir_id).to_def_id();
-            for fields in self.get_field_candidates_considering_privacy_for_diag(
-                span,
-                actual,
-                mod_id,
-                expr.hir_id,
-            ) {
+            for fields in self.get_field_candidates_considering_privacy_for_diag(span, actual) {
                 let call_expr = self.tcx.hir_expect_expr(self.tcx.parent_hir_id(expr.hir_id));
 
                 let lang_items = self.tcx.lang_items();
@@ -3248,8 +3291,6 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                             },
                             candidate_field,
                             vec![],
-                            mod_id,
-                            expr.hir_id,
                         )
                     })
                     .map(|field_path| {
@@ -3307,7 +3348,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                         let field_ty = field.ty(tcx, args).skip_norm_wip();
 
                         // Skip `_`, since that'll just lead to ambiguity.
-                        if self.resolve_vars_if_possible(field_ty).is_ty_var() {
+                        if self.deeply_resolve_ignoring_regions(field_ty).is_ty_var() {
                             return None;
                         }
 
@@ -3327,7 +3368,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                     if let Some(ret_ty) = self
                         .ret_coercion
                         .as_ref()
-                        .map(|c| self.resolve_vars_if_possible(c.borrow().expected_ty()))
+                        .map(|c| self.deeply_resolve_ignoring_regions(c.borrow().expected_ty()))
                         && let ty::Adt(kind, _) = ret_ty.kind()
                         && tcx.get_diagnostic_item(diagnostic_item) == Some(kind.did())
                     {
@@ -3383,7 +3424,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
             // Target wrapper types - types that wrap or pretend to wrap another type,
             // perhaps this inner type is meant to be called?
             ty::AdtKind::Struct | ty::AdtKind::Union => {
-                let [first] = ***args else {
+                let [first] = *args.as_slice() else {
                     return;
                 };
                 let ty::GenericArgKind::Type(ty) = first.kind() else {
@@ -3543,7 +3584,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
         }
 
         foreign_preds
-            .sort_by_key(|(_, pred): &(_, ty::TraitPredicate<'_>)| pred.trait_ref.to_string());
+            .sort_by_key(|(_, pred): &(_, ty::TraitClause<'_>)| pred.trait_ref.to_string());
 
         for (_, pred) in &foreign_preds {
             let ty = pred.self_ty();
@@ -3587,9 +3628,9 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
     /// Returns Some(list_of_derives) if possible, or None if not.
     fn consider_suggesting_derives_for_ty(
         &self,
-        trait_pred: ty::TraitPredicate<'tcx>,
+        trait_pred: ty::TraitClause<'tcx>,
         adt: ty::AdtDef<'tcx>,
-    ) -> Option<Vec<(String, Span, Symbol)>> {
+    ) -> Option<Vec<(String, OrdSpan, Symbol)>> {
         let diagnostic_name = self.tcx.get_diagnostic_name(trait_pred.def_id())?;
 
         let can_derive = match diagnostic_name {
@@ -3627,7 +3668,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
 
         let mut derives = Vec::new();
         let self_name = self_ty.to_string();
-        let self_span = self.tcx.def_span(adt.did());
+        let self_span = OrdSpan(self.tcx.def_span(adt.did()));
 
         for super_trait in supertraits(self.tcx, ty::Binder::dummy(trait_pred.trait_ref)) {
             if let Some(parent_diagnostic_name) = self.tcx.get_diagnostic_name(super_trait.def_id())
@@ -3645,7 +3686,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
         &self,
         err: &mut Diag<'_>,
         unsatisfied_predicates: &UnsatisfiedPredicates<'tcx>,
-    ) -> Vec<(String, Span, Symbol)> {
+    ) -> Vec<(String, OrdSpan, Symbol)> {
         let mut derives = Vec::new();
         let mut traits = Vec::new();
         for (pred, _, _) in unsatisfied_predicates {
@@ -3709,7 +3750,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                     continue;
                 }
             }
-            derives_grouped.push((self_name, self_span, trait_name.to_string()));
+            derives_grouped.push((self_name, self_span.0, trait_name.to_string()));
         }
 
         for (self_name, self_span, traits) in &derives_grouped {
@@ -3812,8 +3853,8 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
             return;
         };
         let is_inclusive = match lang_item {
-            hir::LangItem::RangeTo => false,
-            hir::LangItem::RangeToInclusive | hir::LangItem::RangeInclusiveCopy => true,
+            LangItem::RangeTo => false,
+            LangItem::RangeToInclusive | LangItem::RangeInclusiveCopy => true,
             _ => return,
         };
 
@@ -3883,7 +3924,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
         return_type: Option<Ty<'tcx>>,
     ) {
         let Some(output_ty) = self.tcx.get_impl_future_output_ty(ty) else { return };
-        let output_ty = self.resolve_vars_if_possible(output_ty);
+        let output_ty = self.deeply_resolve_ignoring_regions(output_ty);
         let method_exists =
             self.method_exists_for_diagnostic(item_name, output_ty, call.hir_id, return_type);
         debug!("suggest_await_before_method: is_method_exist={}", method_exists);
@@ -3911,7 +3952,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
     ) {
         let tcx = self.tcx;
         if tcx.sess.source_map().is_multiline(sugg_span) {
-            err.span_label(sugg_span.with_hi(span.lo()), "");
+            err.span_context(sugg_span.with_hi(span.lo()));
         }
         if let Some(within_macro_span) = within_macro_span {
             err.span_label(within_macro_span, "due to this macro variable");
@@ -3934,9 +3975,9 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
         }
 
         if let Some(span) =
-            tcx.resolutions(()).confused_type_with_std_module.get(&span.with_parent(None))
+            tcx.resolutions(()).confused_type_with_std_module.get(&ParentlessSpan::new(span))
         {
-            err.span_suggestion(
+            err.span_suggestion_verbose(
                 span.shrink_to_lo(),
                 "you are looking for the module in `std`, not the primitive type",
                 "std::",
@@ -3955,7 +3996,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
         let tcx = self.tcx;
         // on pointers, check if the method would exist on a reference
         if let SelfSource::MethodCall(rcvr_expr) = source
-            && let ty::RawPtr(ty, ptr_mutbl) = *rcvr_ty.kind()
+            && let ty::RawPtr(ty, ptr_mutbl) = rcvr_ty.kind()
             && let Ok(pick) = self.lookup_probe_for_diagnostic(
                 item_ident,
                 Ty::new_ref(tcx, ty::Region::new_error_misc(tcx), ty, ptr_mutbl),
@@ -3963,7 +4004,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                 ProbeScope::TraitsInScope,
                 None,
             )
-            && let ty::Ref(_, _, sugg_mutbl) = *pick.self_ty.kind()
+            && let ty::Ref(_, _, sugg_mutbl) = pick.self_ty.kind()
             && (sugg_mutbl.is_not() || ptr_mutbl.is_mut())
         {
             let (method, method_anchor) = match sugg_mutbl {
@@ -3995,30 +4036,33 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
 
     fn suggest_use_candidates<F>(&self, candidates: Vec<DefId>, handle_candidates: F)
     where
-        F: FnOnce(Vec<String>, Vec<String>, Span),
+        F: FnOnce(Vec<String>, Vec<String>, Vec<DefId>, Vec<DefId>, Span),
     {
         let parent_map = self.tcx.visible_parent_map(());
 
-        let scope = self.tcx.parent_module_from_def_id(self.body_def_id);
         let (accessible_candidates, inaccessible_candidates): (Vec<_>, Vec<_>) =
             candidates.into_iter().partition(|id| {
                 let vis = self.tcx.visibility(*id);
-                vis.is_accessible_from(scope, self.tcx)
+                vis.is_accessible_from(self.mod_id, self.tcx)
+                    // Visibility alone does not make `fn_name::Trait` an importable path.
+                    // We need to make sure all parent are modules, otherwise the path is not importable.
+                    && std::iter::successors(self.tcx.opt_parent(*id), |&id| self.tcx.opt_parent(id))
+                        .all(|id| self.tcx.def_kind(id) == DefKind::Mod)
             });
 
-        let sugg = |candidates: Vec<_>, visible| {
+        let sugg = |candidates: &[DefId], visible| {
             // Separate out candidates that must be imported with a glob, because they are named `_`
             // and cannot be referred with their identifier.
             let (candidates, globs): (Vec<_>, Vec<_>) =
                 candidates.into_iter().partition(|trait_did| {
                     if let Some(parent_did) = parent_map.get(trait_did) {
                         // If the item is re-exported as `_`, we should suggest a glob-import instead.
-                        if *parent_did != self.tcx.parent(*trait_did)
+                        if *parent_did != self.tcx.parent(**trait_did)
                             && self
                                 .tcx
                                 .module_children(*parent_did)
                                 .iter()
-                                .filter(|child| child.res.opt_def_id() == Some(*trait_did))
+                                .filter(|child| child.res.opt_def_id() == Some(**trait_did))
                                 .all(|child| child.ident.name == kw::Underscore)
                         {
                             return false;
@@ -4054,12 +4098,18 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
             sugg
         };
 
-        let accessible_sugg = sugg(accessible_candidates, true);
-        let inaccessible_sugg = sugg(inaccessible_candidates, false);
+        let accessible_sugg = sugg(&accessible_candidates, true);
+        let inaccessible_sugg = sugg(&inaccessible_candidates, false);
 
-        let (module, _, _) = self.tcx.hir_get_module(scope);
+        let (module, _) = self.tcx.hir_get_module(self.mod_id);
         let span = module.spans.inject_use_span;
-        handle_candidates(accessible_sugg, inaccessible_sugg, span);
+        handle_candidates(
+            accessible_sugg,
+            inaccessible_sugg,
+            accessible_candidates,
+            inaccessible_candidates,
+            span,
+        );
     }
 
     fn suggest_valid_traits(
@@ -4097,39 +4147,49 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                 }
             );
 
-            self.suggest_use_candidates(candidates, |accessible_sugg, inaccessible_sugg, span| {
-                let suggest_for_access = |err: &mut Diag<'_>, mut msg: String, suggs: Vec<_>| {
-                    msg += &format!(
-                        "; perhaps you want to import {one_of}",
-                        one_of = if suggs.len() == 1 { "it" } else { "one of them" },
-                    );
-                    err.span_suggestions(span, msg, suggs, Applicability::MaybeIncorrect);
-                };
-                let suggest_for_privacy = |err: &mut Diag<'_>, suggs: Vec<String>| {
-                    let msg = format!(
-                        "{this_trait_is} implemented but not reachable",
-                        this_trait_is = if let [sugg] = suggs.as_slice() {
-                            format!("trait `{}` which provides `{item_name}` is", sugg.trim())
-                        } else {
-                            format!("the following traits which provide `{item_name}` are")
-                        }
-                    );
-                    if suggs.len() == 1 {
-                        err.help(msg);
+            self.suggest_use_candidates(
+                candidates,
+                |accessible_sugg, inaccessible_sugg, _, inaccessible, span| {
+                    let suggest_for_access =
+                        |err: &mut Diag<'_>, mut msg: String, suggs: Vec<_>| {
+                            msg += &format!(
+                                "; perhaps you want to import {one_of}",
+                                one_of = if suggs.len() == 1 { "it" } else { "one of them" },
+                            );
+                            err.span_suggestions(span, msg, suggs, Applicability::MaybeIncorrect);
+                        };
+                    let suggest_for_privacy =
+                        |err: &mut Diag<'_>, suggs: Vec<String>, inaccessible: Vec<DefId>| {
+                            let msg = format!(
+                                "{this_trait_is} implemented but not reachable",
+                                this_trait_is = if let [sugg] = suggs.as_slice() {
+                                    format!(
+                                        "trait `{}` which provides `{item_name}` is",
+                                        sugg.trim()
+                                    )
+                                } else {
+                                    format!("the following traits which provide `{item_name}` are")
+                                }
+                            );
+                            if let [def_id] = inaccessible {
+                                err.span_help(self.tcx.def_span(def_id), msg);
+                            } else if suggs.len() == 1 {
+                                err.help(msg);
+                            } else {
+                                err.help(format!("{msg}:\n{}", suggs.join("").trim_end()));
+                            }
+                        };
+                    if accessible_sugg.is_empty() {
+                        // `inaccessible_sugg` must not be empty
+                        suggest_for_privacy(err, inaccessible_sugg, inaccessible);
+                    } else if inaccessible_sugg.is_empty() {
+                        suggest_for_access(err, msg, accessible_sugg);
                     } else {
-                        err.span_suggestions(span, msg, suggs, Applicability::MaybeIncorrect);
+                        suggest_for_access(err, msg, accessible_sugg);
+                        suggest_for_privacy(err, inaccessible_sugg, inaccessible);
                     }
-                };
-                if accessible_sugg.is_empty() {
-                    // `inaccessible_sugg` must not be empty
-                    suggest_for_privacy(err, inaccessible_sugg);
-                } else if inaccessible_sugg.is_empty() {
-                    suggest_for_access(err, msg, accessible_sugg);
-                } else {
-                    suggest_for_access(err, msg, accessible_sugg);
-                    suggest_for_privacy(err, inaccessible_sugg);
-                }
-            });
+                },
+            );
 
             if let Some(did) = edition_fix {
                 err.note(format!(
@@ -4200,8 +4260,8 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                         // We point at the method, but we just skip the rest of the check for arbitrary
                         // self types and rely on the suggestion to `use` the trait from
                         // `suggest_valid_traits`.
-                        let did = Some(pick.item.container_id(self.tcx));
-                        if skippable.contains(&did) {
+                        let did = pick.item.container_id(self.tcx);
+                        if skippable.contains(&Some(did)) {
                             continue;
                         }
                         trait_in_other_version_found = self
@@ -4211,10 +4271,80 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                                 rcvr.hir_id,
                                 Some(*rcvr_ty),
                             );
-                        if pick.autoderefs == 0 && !trait_in_other_version_found {
-                            err.span_label(
-                                pick.item.ident(self.tcx).span,
-                                format!("the method is available for `{rcvr_ty}` here"),
+                        if !trait_in_other_version_found {
+                            let sp = pick.item.ident(self.tcx).span;
+                            let mut span: MultiSpan = sp.into();
+                            let mut pointing_at_method = false;
+                            let mut on_trait = String::new();
+
+                            if self.tcx.def_kind(did) == DefKind::Trait {
+                                let name = self.tcx.item_name(did);
+                                on_trait = format!("on trait `{name}` ");
+                                let result = self.probe(|_| {
+                                    let trait_ref = ty::TraitRef::new(
+                                        self.tcx,
+                                        did,
+                                        ty::GenericArgs::for_item(self.tcx, did, |param, _| {
+                                            if param.index == 0 {
+                                                (*rcvr_ty).into()
+                                            } else {
+                                                self.var_for_def(rcvr.span, param)
+                                            }
+                                        }),
+                                    );
+                                    let obligation = Obligation::new(
+                                        self.tcx,
+                                        ObligationCause::dummy(),
+                                        self.param_env,
+                                        trait_ref,
+                                    );
+                                    SelectionContext::new(self).select(&obligation)
+                                });
+                                if let Ok(Some(ImplSource::UserDefined(source))) = result {
+                                    let impl_sp = self.tcx.def_span(source.impl_def_id);
+
+                                    if let Some(assoc) = self
+                                        .tcx
+                                        .associated_items(source.impl_def_id)
+                                        .filter_by_name_unhygienic(item_name.name)
+                                        .next()
+                                    {
+                                        pointing_at_method = true;
+                                        let assoc_sp = self.tcx.def_span(assoc.def_id);
+                                        span = assoc_sp.into();
+                                        span.push_span_label(
+                                            assoc_sp,
+                                            "the method is available here",
+                                        );
+                                        span.push_span_context(impl_sp);
+                                    } else {
+                                        span = impl_sp.into();
+                                        span.push_span_label(
+                                            impl_sp,
+                                            "the trait is implemented here",
+                                        );
+                                    }
+                                }
+                            }
+
+                            if !pointing_at_method {
+                                span.push_span_context(
+                                    self.tcx
+                                        .def_span(pick.item.container_id(self.tcx))
+                                        .shrink_to_lo(),
+                                );
+                                span.push_span_label(sp, "the method is available here");
+                            }
+
+                            // If the method is available through an auto-deref, then we will be
+                            // pointing only at the trait and the method therein, not the `impl`, as
+                            // it will not be found in the logic above.
+
+                            let rcvr_ty =
+                                self.tcx.short_string(pick.self_ty.peel_refs(), err.long_ty_path());
+                            err.span_note(
+                                span,
+                                format!("the method is available {on_trait}for `{rcvr_ty}`"),
                             );
                         }
                         break;
@@ -4477,23 +4607,18 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                                     ..
                                 })) = id
                                 {
-                                    let self_first_arg = match method {
-                                        hir::TraitFn::Required([ident, ..]) => {
-                                            matches!(ident, Some(Ident { name: kw::SelfLower, .. }))
-                                        }
+                                    let params = match method {
+                                        hir::TraitFn::Required(params) => params,
                                         hir::TraitFn::Provided(body_id) => {
-                                            self.tcx.hir_body(*body_id).params.first().is_some_and(
-                                                |param| {
-                                                    matches!(
-                                                        param.pat.kind,
-                                                        hir::PatKind::Binding(_, _, ident, _)
-                                                            if ident.name == kw::SelfLower
-                                                    )
-                                                },
-                                            )
+                                            self.tcx.hir_body(*body_id).params
                                         }
-                                        _ => false,
                                     };
+                                    let self_first_arg = params.first().is_some_and(|param| {
+                                        matches!(
+                                            param.pat.kind,
+                                            hir::PatKind::Binding(_, _, ident, _) if ident.name == kw::SelfLower
+                                        )
+                                    });
 
                                     if !fn_sig.decl.implicit_self().has_implicit_self()
                                         && self_first_arg
@@ -4527,9 +4652,9 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                 .sort_by_key(|&info| (!info.def_id.is_local(), self.tcx.def_path_str(info.def_id)));
             candidates.dedup();
 
-            let param_type = match *rcvr_ty.kind() {
+            let param_type = match rcvr_ty.kind() {
                 ty::Param(param) => Some(param),
-                ty::Ref(_, ty, _) => match *ty.kind() {
+                ty::Ref(_, ty, _) => match ty.kind() {
                     ty::Param(param) => Some(param),
                     _ => None,
                 },
@@ -4555,6 +4680,17 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                     name = item_name,
                 )
             };
+            if candidates_len > 1 {
+                let rcvr_ty_kind = match rcvr_ty.peel_refs().kind() {
+                    ty::Param(_) => "type parameter",
+                    ty::Adt(def, _) => self.tcx.def_descr(def.did()),
+                    _ => "type",
+                };
+                err.primary_message(format!(
+                    "no method named `{item_name}` found for {rcvr_ty_kind} `{rcvr_ty}` in the \
+                     current scope",
+                ));
+            }
             // Obtain the span for `param` and use it for a structured suggestion.
             if let Some(param) = param_type {
                 let generics = self.tcx.generics_of(self.body_def_id.to_def_id());
@@ -4750,8 +4886,16 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                     if impls_trait(trait_info.def_id) {
                         self.suggest_valid_traits(err, item_name, vec![trait_info.def_id], false);
                     } else {
+                        let mut span: MultiSpan = self.tcx.def_span(trait_info.def_id).into();
+                        for assoc in self
+                            .tcx
+                            .associated_items(trait_info.def_id)
+                            .filter_by_name_unhygienic(item_name.name)
+                        {
+                            span.push_span_context(self.tcx.def_span(assoc.def_id).shrink_to_lo());
+                        }
                         err.subdiagnostic(CandidateTraitNote {
-                            span: self.tcx.def_span(trait_info.def_id),
+                            span,
                             trait_name: self.tcx.def_path_str(trait_info.def_id),
                             item_name,
                             action_or_ty: if trait_missing_method {
@@ -4848,9 +4992,9 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                 }
             }),
         );
-        let trait_pred = ty::Binder::dummy(ty::TraitPredicate {
+        let trait_pred = ty::Binder::dummy(ty::TraitClause {
             trait_ref,
-            polarity: ty::PredicatePolarity::Positive,
+            polarity: ty::ClausePolarity::Positive,
         });
         let obligation = Obligation::new(self.tcx, self.misc(rcvr.span), self.param_env, trait_ref);
         self.err_ctxt().note_different_trait_with_same_name(err, &obligation, trait_pred)
@@ -4947,7 +5091,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
     fn suggest_hashmap_on_unsatisfied_hashset_buildhasher(
         &self,
         err: &mut Diag<'_>,
-        pred: &ty::TraitPredicate<'_>,
+        pred: &ty::TraitClause<'_>,
         adt: ty::AdtDef<'_>,
     ) -> bool {
         if self.tcx.is_diagnostic_item(sym::HashSet, adt.did())

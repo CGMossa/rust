@@ -1,6 +1,7 @@
-#![unstable(feature = "windows_unix_domain_sockets", issue = "150487")]
-use crate::bstr::ByteStr;
+#![stable(feature = "windows_unix_domain_sockets", since = "CURRENT_RUSTC_VERSION")]
+use crate::byte_str::ByteStr;
 use crate::ffi::OsStr;
+use crate::macros::rustdoc_skip_body;
 use crate::path::Path;
 #[cfg(not(doc))]
 use crate::sys::c::{AF_UNIX, SOCKADDR, SOCKADDR_UN};
@@ -8,7 +9,7 @@ use crate::sys::cvt_nz;
 use crate::{fmt, io, mem, ptr};
 
 #[cfg(not(doc))]
-pub fn sockaddr_un(path: &Path) -> io::Result<(SOCKADDR_UN, usize)> {
+pub(super) fn sockaddr_un(path: &Path) -> io::Result<(SOCKADDR_UN, usize)> {
     // SAFETY: All zeros is a valid representation for `sockaddr_un`.
     let mut addr: SOCKADDR_UN = unsafe { mem::zeroed() };
     addr.sun_family = AF_UNIX;
@@ -20,6 +21,11 @@ pub fn sockaddr_un(path: &Path) -> io::Result<(SOCKADDR_UN, usize)> {
         .as_bytes();
     if bytes.len() >= addr.sun_path.len() {
         return Err(io::const_error!(io::ErrorKind::InvalidInput, "path too long"));
+    } else if bytes.contains(&0) {
+        return Err(io::const_error!(
+            io::ErrorKind::InvalidInput,
+            "paths must not contain interior null bytes"
+        ));
     }
     // SAFETY: `bytes` and `addr.sun_path` are not overlapping and
     // both point to valid memory.
@@ -34,11 +40,13 @@ pub fn sockaddr_un(path: &Path) -> io::Result<(SOCKADDR_UN, usize)> {
 }
 #[cfg(not(doc))]
 const SUN_PATH_OFFSET: usize = mem::offset_of!(SOCKADDR_UN, sun_path);
+#[stable(feature = "windows_unix_domain_sockets", since = "CURRENT_RUSTC_VERSION")]
 pub struct SocketAddr {
     #[cfg(not(doc))]
     pub(super) addr: SOCKADDR_UN,
     pub(super) len: u32, // Use u32 here as same as libc::socklen_t
 }
+#[stable(feature = "windows_unix_domain_sockets", since = "CURRENT_RUSTC_VERSION")]
 impl fmt::Debug for SocketAddr {
     fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.address() {
@@ -79,8 +87,8 @@ impl SocketAddr {
     ///
     /// With a pathname:
     ///
-    /// ```no_run
-    /// #![feature(windows_unix_domain_sockets)]
+    #[cfg_attr(windows, doc = "```no_run")]
+    #[cfg_attr(not(windows), doc = "```ignore (needs windows)")]
     /// use std::os::windows::net::UnixListener;
     /// use std::path::Path;
     ///
@@ -91,6 +99,7 @@ impl SocketAddr {
     ///     Ok(())
     /// }
     /// ```
+    #[stable(feature = "windows_unix_domain_sockets", since = "CURRENT_RUSTC_VERSION")]
     pub fn as_pathname(&self) -> Option<&Path> {
         if let AddressKind::Pathname(path) = self.address() { Some(path) } else { None }
     }
@@ -104,8 +113,8 @@ impl SocketAddr {
     ///
     /// # Examples
     ///
-    /// ```no_run
-    /// #![feature(windows_unix_domain_sockets)]
+    #[cfg_attr(not(windows), doc = "```ignore (needs windows)")]
+    #[cfg_attr(windows, doc = "```")]
     /// use std::os::windows::net::SocketAddr;
     /// use std::path::Path;
     ///
@@ -118,18 +127,22 @@ impl SocketAddr {
     ///
     /// Creating a `SocketAddr` with a NULL byte results in an error.
     ///
-    /// ```no_run
-    /// #![feature(windows_unix_domain_sockets)]
+    #[cfg_attr(not(windows), doc = "```ignore (needs windows)")]
+    #[cfg_attr(windows, doc = "```")]
     /// use std::os::windows::net::SocketAddr;
     ///
     /// assert!(SocketAddr::from_pathname("/path/with/\0/bytes").is_err());
     /// ```
+    #[stable(feature = "windows_unix_domain_sockets", since = "CURRENT_RUSTC_VERSION")]
+    #[rustdoc_skip_body]
     pub fn from_pathname<P>(path: P) -> io::Result<SocketAddr>
     where
         P: AsRef<Path>,
     {
         sockaddr_un(path.as_ref()).map(|(addr, len)| SocketAddr { addr, len: len as _ })
     }
+
+    #[rustdoc_skip_body]
     fn address(&self) -> AddressKind<'_> {
         let len = self.len as usize - SUN_PATH_OFFSET;
         let path = unsafe { mem::transmute::<&[i8], &[u8]>(&self.addr.sun_path) };
@@ -151,8 +164,8 @@ impl SocketAddr {
     ///
     /// A named address:
     ///
-    /// ```no_run
-    /// #![feature(windows_unix_domain_sockets)]
+    #[cfg_attr(windows, doc = "```no_run")]
+    #[cfg_attr(not(windows), doc = "```ignore (needs windows)")]
     /// use std::os::windows::net::UnixListener;
     ///
     /// fn main() -> std::io::Result<()> {
@@ -162,6 +175,7 @@ impl SocketAddr {
     ///     Ok(())
     /// }
     /// ```
+    #[stable(feature = "windows_unix_domain_sockets", since = "CURRENT_RUSTC_VERSION")]
     pub fn is_unnamed(&self) -> bool {
         matches!(self.address(), AddressKind::Unnamed)
     }

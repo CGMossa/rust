@@ -1,33 +1,39 @@
-use rustc_ast::ast::{AttrStyle, LitKind, MetaItemLit};
-use rustc_data_structures::fx::{FxHashSet, FxIndexMap, IndexEntry};
-use rustc_errors::{Applicability, msg};
-use rustc_feature::AttributeStability;
-use rustc_hir::Target;
-use rustc_hir::attrs::{
-    AttributeKind, CfgEntry, CfgHideShow, DocAttribute, DocCfgHideShow, DocCfgHideShowValue,
-    DocInline, HideOrShow,
+use rustc_ast::ast::{
+    AngleBracketedArg, AttrStyle, GenericArg, GenericArgs, LitKind, MetaItemLit, Path, Ty, TyKind,
 };
-use rustc_session::diagnostics::feature_err;
-use rustc_span::{Span, Symbol, edition, sym};
+use rustc_attr_ir::target::{AssocCtxt, AstTarget, ConstTypeAstTarget, MethodKind, Target};
+use rustc_attr_ir::{
+    AttributeKind, CfgEntry, CfgHideShow, DocAttribute, DocCfgHideShow, DocCfgHideShowValue,
+    DocInline, HideOrShow, NotableTraitColor,
+};
+use rustc_data_structures::fx::{FxHashSet, FxIndexMap, IndexEntry};
+use rustc_errors::{Applicability, MultiSpan, msg};
+use rustc_feature::AttributeStability;
+use rustc_lint_defs::builtin::{INVALID_DOC_ATTRIBUTES, UNUSED_ATTRIBUTES};
+use rustc_span::{Span, Symbol, edition, kw, sym};
 
-use super::prelude::{ALL_TARGETS, AllowedTargets};
+use super::prelude::AllowedTargets;
 use super::{AcceptMapping, AttributeParser, template};
+use crate::DuplicateAttribute;
+use crate::attributes::doc_comment::DOC_TARGETS;
 use crate::context::{AcceptContext, FinalizeContext};
 use crate::diagnostics::{
-    AttrCrateLevelOnly, DocAliasDuplicated, DocAutoCfgExpectsHideOrShow,
-    DocAutoCfgHideShowExpectsList, DocAutoCfgHideShowNoIdentBeforeValues,
-    DocAutoCfgHideShowUnexpectedItem, DocAutoCfgHideShowUnexpectedItemAfterValues,
-    DocAutoCfgHideShowValuesMix, DocAutoCfgWrongLiteral, DocTestLiteral, DocTestTakesList,
+    DocAliasBadChar, DocAliasDuplicated, DocAliasEmpty, DocAliasMalformed, DocAliasStartEnd,
+    DocAttrNotCrateLevel, DocAttrNotTraitLevel, DocAttributeNotAttribute,
+    DocAutoCfgExpectsHideOrShow, DocAutoCfgHideShowExpectsList,
+    DocAutoCfgHideShowNoIdentBeforeValues, DocAutoCfgHideShowUnexpectedItem,
+    DocAutoCfgHideShowUnexpectedItemAfterValues, DocAutoCfgHideShowValuesMix,
+    DocAutoCfgWrongLiteral, DocFakeVariadicNotValid, DocFakeVariadicOnlyImpl, DocInlineConflict,
+    DocInlineOnlyUse, DocKeywordAttributeNotAnonConst, DocKeywordNotKeyword,
+    DocMaskedNotExternCrateSelf, DocMaskedOnlyExternCrate, DocTestLiteral, DocTestTakesList,
     DocTestUnknown, DocUnknownAny, DocUnknownInclude, DocUnknownPasses, DocUnknownPlugins,
-    DocUnknownSpotlight, ExpectedNameValue, ExpectedNoArgs, IllFormedAttributeInput, MalformedDoc,
+    DocUnknownSpotlight, DuplicateNotableTraitColor, ExpectedNameValue, ExpectedNoArgs,
+    IllFormedAttributeInput, InvalidNotableTraitAttr, InvalidNotableTraitColor, MalformedDoc,
 };
 use crate::parser::{
     ArgParser, MetaItemListParser, MetaItemOrLitParser, MetaItemParser, OwnedPathParser,
 };
-use crate::session_diagnostics::{
-    DocAliasBadChar, DocAliasEmpty, DocAliasMalformed, DocAliasStartEnd, DocAttrNotCrateLevel,
-    DocAttributeNotAttribute, DocKeywordNotKeyword, UnusedDuplicate,
-};
+use crate::target_checking::Policy::{Allow, Warn};
 
 fn check_keyword(cx: &mut AcceptContext<'_, '_>, keyword: Symbol, span: Span) -> bool {
     // FIXME: Once rustdoc can handle URL conflicts on case insensitive file systems, we
@@ -45,7 +51,7 @@ fn check_keyword(cx: &mut AcceptContext<'_, '_>, keyword: Symbol, span: Span) ->
 
 fn check_attribute(cx: &mut AcceptContext<'_, '_>, attribute: Symbol, span: Span) -> bool {
     // FIXME: This should support attributes with namespace like `diagnostic::do_not_recommend`.
-    if rustc_feature::BUILTIN_ATTRIBUTE_MAP.contains(&attribute) {
+    if rustc_feature::BUILTIN_ATTRIBUTE_SET.contains(&attribute) {
         return true;
     }
     cx.emit_err(DocAttributeNotAttribute { span, attribute });
@@ -65,27 +71,73 @@ fn check_attr_not_crate_level(
     true
 }
 
-/// Checks that an attribute is used at the crate level. Returns `true` if valid.
-fn check_attr_crate_level(cx: &mut AcceptContext<'_, '_>, span: Span) -> bool {
-    if cx.shared.target != Target::Crate {
+fn check_doc_masked(cx: &mut AcceptContext<'_, '_>, span: Span) {
+    let i_span = cx.target_span;
+    if cx.shared.target != Target::ExternCrate {
         cx.emit_lint(
-            rustc_session::lint::builtin::INVALID_DOC_ATTRIBUTES,
-            AttrCrateLevelOnly,
+            INVALID_DOC_ATTRIBUTES,
+            DocMaskedOnlyExternCrate { attr_span: span, item_span: i_span },
             span,
         );
-        return false;
+        return;
     }
-    true
+
+    if matches!(cx.ast_target, AstTarget::ExternCrate(Some(kw::SelfLower), _)) {
+        cx.emit_lint(
+            INVALID_DOC_ATTRIBUTES,
+            DocMaskedNotExternCrateSelf { attr_span: span, item_span: i_span },
+            span,
+        );
+    }
+}
+
+fn check_fake_variadic(cx: &mut AcceptContext<'_, '_>, span: Span) {
+    let AstTarget::Impl(impl_) = cx.ast_target else {
+        cx.emit_err(DocFakeVariadicOnlyImpl { span });
+        return;
+    };
+    let is_valid = doc_fake_variadic_is_allowed_self_ty(&impl_.self_ty)
+        || impl_
+            .of_trait
+            .as_ref()
+            .and_then(|of_trait| single_type_arg(&of_trait.trait_ref.path))
+            .is_some_and(|ty| matches!(&ty.kind, TyKind::Tup(tys) if tys.len() == 1));
+    if !is_valid {
+        cx.emit_err(DocFakeVariadicNotValid { span });
+    }
+}
+
+fn doc_fake_variadic_is_allowed_self_ty(self_ty: &Ty) -> bool {
+    match &self_ty.kind {
+        TyKind::Tup(tys) => tys.len() == 1,
+        TyKind::FnPtr(fn_ptr_ty) => fn_ptr_ty.decl.inputs.len() == 1,
+        TyKind::Path(_, path) => {
+            single_type_arg(path).is_some_and(doc_fake_variadic_is_allowed_self_ty)
+        }
+        _ => false,
+    }
+}
+
+/// Returns the only generic argument of the last segment of `path` if it is a type, e.g. `T` in
+/// `Wrapper<T>`.
+fn single_type_arg(path: &Path) -> Option<&Ty> {
+    let Some(GenericArgs::AngleBracketed(args)) = path.segments.last()?.args.as_deref() else {
+        return None;
+    };
+    match &args.args[..] {
+        [AngleBracketedArg::Arg(GenericArg::Type(ty))] => Some(ty),
+        _ => None,
+    }
 }
 
 // FIXME: To be removed once merged and replace with `cx.expected_name_value(span, _name)`.
 fn expected_name_value(cx: &mut AcceptContext<'_, '_>, span: Span, _name: Option<Symbol>) {
-    cx.emit_lint(rustc_session::lint::builtin::INVALID_DOC_ATTRIBUTES, ExpectedNameValue, span);
+    cx.emit_lint(INVALID_DOC_ATTRIBUTES, ExpectedNameValue, span);
 }
 
 // FIXME: remove this method once merged and use `cx.expected_no_args(span)` instead.
 fn expected_no_args(cx: &mut AcceptContext<'_, '_>, span: Span) {
-    cx.emit_lint(rustc_session::lint::builtin::INVALID_DOC_ATTRIBUTES, ExpectedNoArgs, span);
+    cx.emit_lint(INVALID_DOC_ATTRIBUTES, ExpectedNoArgs, span);
 }
 
 // FIXME: remove this method once merged and use `cx.expected_no_args(span)` instead.
@@ -95,7 +147,125 @@ fn expected_string_literal(
     span: Span,
     _actual_literal: Option<&MetaItemLit>,
 ) {
-    cx.emit_lint(rustc_session::lint::builtin::INVALID_DOC_ATTRIBUTES, MalformedDoc, span);
+    cx.emit_lint(INVALID_DOC_ATTRIBUTES, MalformedDoc, span);
+}
+
+fn parse_notable_trait(
+    cx: &mut AcceptContext<'_, '_>,
+    path: &OwnedPathParser,
+    args: &ArgParser,
+    attr_value: &mut Option<(Option<(NotableTraitColor, Span)>, Span)>,
+    attr_name: Symbol,
+) {
+    let span = path.span();
+
+    let notable_trait_color_attr = match args {
+        ArgParser::NoArgs => None,
+        ArgParser::List(meta_item_list_parser) => {
+            if meta_item_list_parser.is_empty() {
+                None
+            } else if let Some(meta_item) = meta_item_list_parser.as_single() {
+                Some(meta_item)
+            } else {
+                let color_spans: Option<Vec<_>> = meta_item_list_parser
+                    .mixed()
+                    .map(|item| {
+                        let meta = item.meta_item()?;
+                        meta.path().word_is(sym::color).then(|| meta.path().span())
+                    })
+                    .collect();
+
+                if let Some(color_spans) = color_spans {
+                    let first_span = color_spans[0];
+                    let duplicate_spans = &color_spans[1..];
+
+                    let mut spans = MultiSpan::from_spans(duplicate_spans.to_vec());
+                    spans.push_span_label(first_span, "");
+
+                    for &duplicate_span in duplicate_spans {
+                        spans.push_span_label(duplicate_span, msg!("multiple colors specified"));
+                    }
+
+                    cx.emit_lint(INVALID_DOC_ATTRIBUTES, DuplicateNotableTraitColor, spans);
+                } else {
+                    let spans = meta_item_list_parser
+                        .mixed()
+                        .map(|item| match item.meta_item() {
+                            Some(meta) => meta.path().span(),
+                            None => item.span(),
+                        })
+                        .collect();
+
+                    cx.emit_lint(
+                        INVALID_DOC_ATTRIBUTES,
+                        InvalidNotableTraitAttr,
+                        MultiSpan::from_spans(spans),
+                    );
+                }
+
+                return;
+            }
+        }
+        ArgParser::NameValue(_) => {
+            // FIXME(164728): every invalid notable trait attribute lint produces exactly
+            // the same warning and we should switch to more specific diagnostics
+            cx.emit_lint(INVALID_DOC_ATTRIBUTES, InvalidNotableTraitAttr, span);
+            return;
+        }
+    };
+
+    let notable_trait_color_and_span = if let Some(notable_trait_color_attr) =
+        notable_trait_color_attr
+    {
+        let Some(notable_trait_color_attr) = notable_trait_color_attr.meta_item() else {
+            cx.emit_lint(INVALID_DOC_ATTRIBUTES, InvalidNotableTraitAttr, span);
+            return;
+        };
+        if !notable_trait_color_attr.path().word_is(sym::color) {
+            cx.emit_lint(INVALID_DOC_ATTRIBUTES, InvalidNotableTraitAttr, span);
+            return;
+        }
+        let Some(notable_trait_color) = notable_trait_color_attr.args().as_name_value() else {
+            cx.emit_lint(
+                INVALID_DOC_ATTRIBUTES,
+                InvalidNotableTraitAttr,
+                notable_trait_color_attr.path().span(),
+            );
+            return;
+        };
+
+        let color_value_span = notable_trait_color.value_span;
+
+        let Some(notable_trait_color) = notable_trait_color.value_as_str() else {
+            cx.emit_lint(INVALID_DOC_ATTRIBUTES, InvalidNotableTraitAttr, span);
+            return;
+        };
+
+        let notable_trait_color = match notable_trait_color.as_str() {
+            "grey" | "gray" => NotableTraitColor::Grey,
+            "red" => NotableTraitColor::Red,
+            "green" => NotableTraitColor::Green,
+            "yellow" => NotableTraitColor::Yellow,
+            "blue" => NotableTraitColor::Blue,
+            "magenta" => NotableTraitColor::Magenta,
+            "cyan" => NotableTraitColor::Cyan,
+            "transparent" => NotableTraitColor::Transparent,
+            _ => {
+                cx.emit_lint(INVALID_DOC_ATTRIBUTES, InvalidNotableTraitColor, color_value_span);
+                return;
+            }
+        };
+        Some((notable_trait_color, notable_trait_color_attr.span()))
+    } else {
+        None
+    };
+
+    if cx.shared.target != Target::Trait {
+        cx.emit_lint(INVALID_DOC_ATTRIBUTES, DocAttrNotTraitLevel { span, attr_name }, span);
+        return;
+    }
+
+    *attr_value = Some((notable_trait_color_and_span, span));
 }
 
 fn parse_keyword_and_attribute(
@@ -134,6 +304,15 @@ fn parse_keyword_and_attribute(
         return;
     }
 
+    if !matches!(
+        cx.ast_target,
+        AstTarget::Const(ConstTypeAstTarget::ConstItem(item))
+        if item.ident.name == kw::Underscore)
+    {
+        cx.emit_err(DocKeywordAttributeNotAnonConst { span, attr_name });
+        return;
+    }
+
     *attr_value = Some((value, span));
 }
 
@@ -162,33 +341,32 @@ impl DocParser {
                 if let Some(used_span) = self.attribute.no_crate_inject {
                     let unused_span = path.span();
                     cx.emit_lint(
-                        rustc_session::lint::builtin::INVALID_DOC_ATTRIBUTES,
-                        UnusedDuplicate { this: unused_span, other: used_span, warning: true },
+                        INVALID_DOC_ATTRIBUTES,
+                        DuplicateAttribute {
+                            this: unused_span,
+                            other: used_span,
+                            name: sym::no_crate_inject,
+                            warning: true,
+                        },
                         unused_span,
                     );
                     return;
                 }
 
-                if !check_attr_crate_level(cx, path.span()) {
-                    return;
-                }
+                cx.check_target(sym::no_crate_inject.as_str(), &CRATE_DOC_TARGETS);
 
                 self.attribute.no_crate_inject = Some(path.span())
             }
             Some(sym::attr) => {
                 let Some(list) = args.as_list() else {
-                    // FIXME: remove this method once merged and uncomment the line below instead.
-                    // cx.expected_list(cx.attr_span, args);
+                    // FIXME(164728): remove this method once merged and uncomment the line
+                    // below instead. cx.expected_list(cx.attr_span, args);
                     let span = cx.attr_span;
-                    cx.emit_lint(
-                        rustc_session::lint::builtin::INVALID_DOC_ATTRIBUTES,
-                        MalformedDoc,
-                        span,
-                    );
+                    cx.emit_lint(INVALID_DOC_ATTRIBUTES, MalformedDoc, span);
                     return;
                 };
-
-                // FIXME: convert list into a Vec of `AttributeKind` because current code is awful.
+                // FIXME(164728): remove this method once merged and uncomment the line
+                // below instead. cx.expected_list(cx.attr_span, args);
                 for attr in list.mixed() {
                     // Arguments of `attr` are checked via the span, so can be safely ignored
                     attr.ignore_args();
@@ -196,18 +374,10 @@ impl DocParser {
                 }
             }
             Some(name) => {
-                cx.emit_lint(
-                    rustc_session::lint::builtin::INVALID_DOC_ATTRIBUTES,
-                    DocTestUnknown { name },
-                    path.span(),
-                );
+                cx.emit_lint(INVALID_DOC_ATTRIBUTES, DocTestUnknown { name }, path.span());
             }
             None => {
-                cx.emit_lint(
-                    rustc_session::lint::builtin::INVALID_DOC_ATTRIBUTES,
-                    DocTestLiteral,
-                    path.span(),
-                );
+                cx.emit_lint(INVALID_DOC_ATTRIBUTES, DocTestLiteral, path.span());
             }
         }
     }
@@ -235,11 +405,7 @@ impl DocParser {
         }
 
         if let Some(first_definition) = self.attribute.aliases.get(&alias).copied() {
-            cx.emit_lint(
-                rustc_session::lint::builtin::UNUSED_ATTRIBUTES,
-                DocAliasDuplicated { first_definition },
-                span,
-            );
+            cx.emit_lint(UNUSED_ATTRIBUTES, DocAliasDuplicated { first_definition }, span);
         }
 
         self.attribute.aliases.insert(alias, span);
@@ -285,7 +451,29 @@ impl DocParser {
             return;
         }
 
-        self.attribute.inline.push((inline, path.span()));
+        let span = path.span();
+        if let Some((previous_inline, previous_span)) = self.attribute.inline {
+            if previous_inline != inline {
+                let mut spans = MultiSpan::from_spans(vec![previous_span, span]);
+                spans.push_span_label(previous_span, msg!("this attribute..."));
+                spans.push_span_label(span, msg!("{\".\"}..conflicts with this attribute"));
+                cx.emit_err(DocInlineConflict { spans });
+            }
+        } else {
+            self.attribute.inline = Some((inline, span));
+        }
+
+        match cx.target {
+            Target::Use | Target::ExternCrate | Target::Param => {} // Param has a custom error
+            _ => {
+                let item_span = cx.target_span;
+                cx.emit_lint(
+                    INVALID_DOC_ATTRIBUTES,
+                    DocInlineOnlyUse { attr_span: span, item_span },
+                    span,
+                );
+            }
+        }
     }
 
     fn parse_cfg(&mut self, cx: &mut AcceptContext<'_, '_>, args: &ArgParser) {
@@ -328,7 +516,7 @@ impl DocParser {
                 }) => match &mut cfg_values {
                     DocCfgHideShow::Any(any_span) => {
                         cx.emit_lint(
-                            rustc_session::lint::builtin::INVALID_DOC_ATTRIBUTES,
+                            INVALID_DOC_ATTRIBUTES,
                             DocAutoCfgHideShowValuesMix { value_span: *span },
                             *any_span,
                         );
@@ -341,7 +529,7 @@ impl DocParser {
                 },
                 // If it's any other kind of literal, then it's wrong and we emit a lint.
                 MetaItemOrLitParser::Lit(lit) => cx.emit_lint(
-                    rustc_session::lint::builtin::INVALID_DOC_ATTRIBUTES,
+                    INVALID_DOC_ATTRIBUTES,
                     DocAutoCfgHideShowUnexpectedItem { attr_name: lit.symbol },
                     lit.span,
                 ),
@@ -361,7 +549,7 @@ impl DocParser {
                                 && let Some(value) = values.first()
                             {
                                 cx.emit_lint(
-                                    rustc_session::lint::builtin::INVALID_DOC_ATTRIBUTES,
+                                    INVALID_DOC_ATTRIBUTES,
                                     DocAutoCfgHideShowValuesMix { value_span: value.span },
                                     sub_item.span(),
                                 );
@@ -373,7 +561,7 @@ impl DocParser {
                         }
                     } else {
                         cx.emit_lint(
-                            rustc_session::lint::builtin::INVALID_DOC_ATTRIBUTES,
+                            INVALID_DOC_ATTRIBUTES,
                             DocAutoCfgHideShowUnexpectedItem { attr_name: ident.name },
                             sub_item.span(),
                         );
@@ -398,7 +586,7 @@ impl DocParser {
                 'main: for meta in list.mixed() {
                     let MetaItemOrLitParser::MetaItemParser(item) = meta else {
                         cx.emit_lint(
-                            rustc_session::lint::builtin::INVALID_DOC_ATTRIBUTES,
+                            INVALID_DOC_ATTRIBUTES,
                             DocAutoCfgExpectsHideOrShow,
                             meta.span(),
                         );
@@ -411,7 +599,7 @@ impl DocParser {
                         Some(sym::show) => (HideOrShow::Show, sym::show),
                         _ => {
                             cx.emit_lint(
-                                rustc_session::lint::builtin::INVALID_DOC_ATTRIBUTES,
+                                INVALID_DOC_ATTRIBUTES,
                                 DocAutoCfgExpectsHideOrShow,
                                 item.span(),
                             );
@@ -420,7 +608,7 @@ impl DocParser {
                     };
                     let ArgParser::List(list) = item.args() else {
                         cx.emit_lint(
-                            rustc_session::lint::builtin::INVALID_DOC_ATTRIBUTES,
+                            INVALID_DOC_ATTRIBUTES,
                             DocAutoCfgHideShowExpectsList { attr_name },
                             item.span(),
                         );
@@ -434,7 +622,7 @@ impl DocParser {
                     for item in list.mixed() {
                         let MetaItemOrLitParser::MetaItemParser(sub_item) = item else {
                             cx.emit_lint(
-                                rustc_session::lint::builtin::INVALID_DOC_ATTRIBUTES,
+                                INVALID_DOC_ATTRIBUTES,
                                 DocAutoCfgHideShowUnexpectedItem { attr_name },
                                 item.span(),
                             );
@@ -456,7 +644,7 @@ impl DocParser {
                                 };
                                 if cfg_names.is_empty() {
                                     cx.emit_lint(
-                                        rustc_session::lint::builtin::INVALID_DOC_ATTRIBUTES,
+                                        INVALID_DOC_ATTRIBUTES,
                                         DocAutoCfgHideShowNoIdentBeforeValues,
                                         sub_item.span(),
                                     );
@@ -467,7 +655,7 @@ impl DocParser {
                             // No `name = value` is allowed.
                             ArgParser::NameValue(_) => {
                                 cx.emit_lint(
-                                    rustc_session::lint::builtin::INVALID_DOC_ATTRIBUTES,
+                                    INVALID_DOC_ATTRIBUTES,
                                     DocAutoCfgHideShowUnexpectedItem { attr_name },
                                     sub_item.span(),
                                 );
@@ -475,7 +663,7 @@ impl DocParser {
                             // If `values()` was already used, no item should come after it.
                             _ => {
                                 cx.emit_lint(
-                                    rustc_session::lint::builtin::INVALID_DOC_ATTRIBUTES,
+                                    INVALID_DOC_ATTRIBUTES,
                                     DocAutoCfgHideShowUnexpectedItemAfterValues,
                                     sub_item.span(),
                                 );
@@ -501,11 +689,7 @@ impl DocParser {
             ArgParser::NameValue(nv) => {
                 let MetaItemLit { kind: LitKind::Bool(bool_value), span, .. } = nv.value_as_lit()
                 else {
-                    cx.emit_lint(
-                        rustc_session::lint::builtin::INVALID_DOC_ATTRIBUTES,
-                        DocAutoCfgWrongLiteral,
-                        nv.value_span,
-                    );
+                    cx.emit_lint(INVALID_DOC_ATTRIBUTES, DocAutoCfgWrongLiteral, nv.value_span);
                     return;
                 };
                 self.attribute.auto_cfg_change.push((*bool_value, *span));
@@ -551,19 +735,13 @@ impl DocParser {
         }
         macro_rules! no_args_and_crate_level {
             ($ident: ident) => {{
-                no_args_and_crate_level!($ident, |span| {});
-            }};
-            ($ident: ident, |$span:ident| $extra_validation:block) => {{
                 if let Err(span) = args.as_no_args() {
                     expected_no_args(cx, span);
                     return;
                 }
-                let $span = path.span();
-                if !check_attr_crate_level(cx, $span) {
-                    return;
-                }
-                $extra_validation
-                self.attribute.$ident = Some($span);
+                let span = path.span();
+                cx.check_target(concat!("(", stringify!($ident), ")"), &CRATE_DOC_TARGETS);
+                self.attribute.$ident = Some(span);
             }};
         }
         macro_rules! string_arg_and_crate_level {
@@ -578,9 +756,7 @@ impl DocParser {
                     return;
                 };
 
-                if !check_attr_crate_level(cx, path.span()) {
-                    return;
-                }
+                cx.check_target(s.as_str(), &CRATE_DOC_TARGETS);
 
                 // FIXME: It's errorring when the attribute is passed multiple times on the command
                 // line.
@@ -593,6 +769,12 @@ impl DocParser {
 
                 self.attribute.$ident = Some((s, path.span()));
             }};
+        }
+        macro_rules! gated {
+            ($feature:ident $(,$notes:expr)*) => {
+                let stability = $crate::unstable!($feature $(, $notes)*);
+                cx.shared.cx.check_attribute_stability(&cx.attr_path, path.span(), stability);
+            };
         }
 
         match path.word_sym() {
@@ -608,41 +790,71 @@ impl DocParser {
             }
             Some(sym::inline) => self.parse_inline(cx, path, args, DocInline::Inline),
             Some(sym::no_inline) => self.parse_inline(cx, path, args, DocInline::NoInline),
-            Some(sym::masked) => no_args!(masked),
-            Some(sym::cfg) => self.parse_cfg(cx, args),
-            Some(sym::notable_trait) => no_args!(notable_trait),
-            Some(sym::keyword) => parse_keyword_and_attribute(
-                cx,
-                path,
-                args,
-                &mut self.attribute.keyword,
-                sym::keyword,
-            ),
-            Some(sym::attribute) => parse_keyword_and_attribute(
-                cx,
-                path,
-                args,
-                &mut self.attribute.attribute,
-                sym::attribute,
-            ),
-            Some(sym::fake_variadic) => no_args_and_not_crate_level!(fake_variadic),
-            Some(sym::search_unbox) => no_args_and_not_crate_level!(search_unbox),
-            Some(sym::rust_logo) => no_args_and_crate_level!(rust_logo, |span| {
-                if !cx.features().rustdoc_internals() {
-                    feature_err(
-                        cx.sess(),
-                        sym::rustdoc_internals,
-                        span,
-                        msg!("the `#[doc(rust_logo)]` attribute is used for Rust branding"),
-                    )
-                    .emit();
-                }
-            }),
-            Some(sym::auto_cfg) => self.parse_auto_cfg(cx, path, args),
+            Some(sym::masked) => {
+                gated!(doc_masked);
+                no_args!(masked);
+                check_doc_masked(cx, path.span());
+            }
+            Some(sym::cfg) => {
+                gated!(doc_cfg);
+                self.parse_cfg(cx, args)
+            }
+            Some(sym::notable_trait) => {
+                gated!(doc_notable_trait);
+                parse_notable_trait(
+                    cx,
+                    path,
+                    args,
+                    &mut self.attribute.notable_trait,
+                    sym::notable_trait,
+                )
+            }
+            Some(sym::keyword) => {
+                gated!(rustdoc_internals);
+                parse_keyword_and_attribute(
+                    cx,
+                    path,
+                    args,
+                    &mut self.attribute.keyword,
+                    sym::keyword,
+                )
+            }
+            Some(sym::attribute) => {
+                gated!(rustdoc_internals);
+                parse_keyword_and_attribute(
+                    cx,
+                    path,
+                    args,
+                    &mut self.attribute.attribute,
+                    sym::attribute,
+                )
+            }
+            Some(sym::fake_variadic) => {
+                gated!(rustdoc_internals);
+                no_args_and_not_crate_level!(fake_variadic);
+                check_fake_variadic(cx, path.span());
+            }
+            Some(sym::search_unbox) => {
+                gated!(rustdoc_internals);
+                no_args_and_not_crate_level!(search_unbox)
+            }
+            Some(sym::rust_logo) => {
+                gated!(
+                    rustdoc_internals,
+                    "the `#[doc(rust_logo)]` attribute is used for Rust branding"
+                );
+
+                no_args!(rust_logo);
+                cx.check_target("", &AllowedTargets::AllowList(&[Allow(Target::Crate)]));
+            }
+            Some(sym::auto_cfg) => {
+                gated!(doc_cfg);
+                self.parse_auto_cfg(cx, path, args)
+            }
             Some(sym::test) => {
                 let Some(list) = args.as_list() else {
                     cx.emit_lint(
-                        rustc_session::lint::builtin::INVALID_DOC_ATTRIBUTES,
+                        INVALID_DOC_ATTRIBUTES,
                         DocTestTakesList,
                         args.span().unwrap_or(path.span()),
                     );
@@ -658,22 +870,14 @@ impl DocParser {
                             // FIXME: remove this method once merged and uncomment the line
                             // below instead.
                             // cx.unexpected_literal(lit.span);
-                            cx.emit_lint(
-                                rustc_session::lint::builtin::INVALID_DOC_ATTRIBUTES,
-                                MalformedDoc,
-                                lit.span,
-                            );
+                            cx.emit_lint(INVALID_DOC_ATTRIBUTES, MalformedDoc, lit.span);
                         }
                     }
                 }
             }
             Some(sym::spotlight) => {
                 let span = path.span();
-                cx.emit_lint(
-                    rustc_session::lint::builtin::INVALID_DOC_ATTRIBUTES,
-                    DocUnknownSpotlight { sugg_span: span },
-                    span,
-                );
+                cx.emit_lint(INVALID_DOC_ATTRIBUTES, DocUnknownSpotlight { sugg_span: span }, span);
             }
             Some(sym::include) if let Some(nv) = args.as_name_value() => {
                 let inner = match cx.attr_style {
@@ -683,7 +887,7 @@ impl DocParser {
                 let value = nv.value_as_lit().symbol;
                 let span = path.span();
                 cx.emit_lint(
-                    rustc_session::lint::builtin::INVALID_DOC_ATTRIBUTES,
+                    INVALID_DOC_ATTRIBUTES,
                     DocUnknownInclude { inner, value, sugg: (span, Applicability::MaybeIncorrect) },
                     span,
                 );
@@ -691,51 +895,30 @@ impl DocParser {
             Some(name @ (sym::passes | sym::no_default_passes)) => {
                 let span = path.span();
                 cx.emit_lint(
-                    rustc_session::lint::builtin::INVALID_DOC_ATTRIBUTES,
+                    INVALID_DOC_ATTRIBUTES,
                     DocUnknownPasses { name, note_span: span },
                     span,
                 );
             }
             Some(sym::plugins) => {
                 let span = path.span();
-                cx.emit_lint(
-                    rustc_session::lint::builtin::INVALID_DOC_ATTRIBUTES,
-                    DocUnknownPlugins { label_span: span },
-                    span,
-                );
+                cx.emit_lint(INVALID_DOC_ATTRIBUTES, DocUnknownPlugins { label_span: span }, span);
             }
             Some(name) => {
-                cx.emit_lint(
-                    rustc_session::lint::builtin::INVALID_DOC_ATTRIBUTES,
-                    DocUnknownAny { name },
-                    path.span(),
-                );
+                cx.emit_lint(INVALID_DOC_ATTRIBUTES, DocUnknownAny { name }, path.span());
             }
             None => {
                 let full_name =
                     path.segments().map(|s| s.as_str()).intersperse("::").collect::<String>();
                 let name = Symbol::intern(&full_name);
-                cx.emit_lint(
-                    rustc_session::lint::builtin::INVALID_DOC_ATTRIBUTES,
-                    DocUnknownAny { name },
-                    path.span(),
-                );
+                cx.emit_lint(INVALID_DOC_ATTRIBUTES, DocUnknownAny { name }, path.span());
             }
         }
     }
 
     fn accept_single_doc_attr(&mut self, cx: &mut AcceptContext<'_, '_>, args: &ArgParser) {
         match args {
-            ArgParser::NoArgs => {
-                let suggestions = cx.adcx().suggestions();
-                let span = cx.inner_span;
-                cx.emit_lint(
-                    rustc_session::lint::builtin::INVALID_DOC_ATTRIBUTES,
-                    IllFormedAttributeInput::new(&suggestions, None, None),
-                    span,
-                );
-            }
-            ArgParser::List(items) => {
+            ArgParser::List(items) if !items.is_empty() => {
                 for i in items.mixed() {
                     match i {
                         MetaItemOrLitParser::MetaItemParser(mip) => {
@@ -760,6 +943,15 @@ impl DocParser {
                     );
                 }
             }
+            _ => {
+                let suggestions = cx.adcx().suggestions();
+                let span = cx.inner_span;
+                cx.emit_lint(
+                    INVALID_DOC_ATTRIBUTES,
+                    IllFormedAttributeInput::new(&suggestions, None, None),
+                    span,
+                );
+            }
         }
     }
 }
@@ -770,7 +962,6 @@ impl AttributeParser for DocParser {
         template!(
             List: &[
                 "alias",
-                "attribute",
                 "hidden",
                 "html_favicon_url",
                 "html_logo_url",
@@ -783,60 +974,19 @@ impl AttributeParser for DocParser {
                 "masked",
                 "cfg",
                 "notable_trait",
-                "keyword",
-                "fake_variadic",
-                "search_unbox",
-                "rust_logo",
                 "auto_cfg",
                 "test",
-                "spotlight",
-                "include",
-                "no_default_passes",
-                "passes",
-                "plugins",
             ],
-            NameValueStr: "string"
+            NameValueStr: "doc comment"
         ),
         AttributeStability::Stable, // Some parts of the attribute are unstable, manually checked in parser
         |this, cx, args| {
             this.accept_single_doc_attr(cx, args);
         },
     )];
-    // FIXME: Currently emitted from 2 different places, generating duplicated warnings.
-    const ALLOWED_TARGETS: AllowedTargets<'_> = AllowedTargets::AllowList(ALL_TARGETS);
-    // const ALLOWED_TARGETS: AllowedTargets<'_> = AllowedTargets::AllowListWarnRest(&[
-    //     Allow(Target::ExternCrate),
-    //     Allow(Target::Use),
-    //     Allow(Target::Static),
-    //     Allow(Target::Const),
-    //     Allow(Target::Fn),
-    //     Allow(Target::Mod),
-    //     Allow(Target::ForeignMod),
-    //     Allow(Target::TyAlias),
-    //     Allow(Target::Enum),
-    //     Allow(Target::Variant),
-    //     Allow(Target::Struct),
-    //     Allow(Target::Field),
-    //     Allow(Target::Union),
-    //     Allow(Target::Trait),
-    //     Allow(Target::TraitAlias),
-    //     Allow(Target::Impl { of_trait: true }),
-    //     Allow(Target::Impl { of_trait: false }),
-    //     Allow(Target::AssocConst),
-    //     Allow(Target::Method(MethodKind::Inherent)),
-    //     Allow(Target::Method(MethodKind::Trait { body: true })),
-    //     Allow(Target::Method(MethodKind::Trait { body: false })),
-    //     Allow(Target::Method(MethodKind::TraitImpl)),
-    //     Allow(Target::AssocTy),
-    //     Allow(Target::ForeignFn),
-    //     Allow(Target::ForeignStatic),
-    //     Allow(Target::ForeignTy),
-    //     Allow(Target::MacroDef),
-    //     Allow(Target::Crate),
-    //     Error(Target::WherePredicate),
-    // ]);
+    const ALLOWED_TARGETS: AllowedTargets<'_> = DOC_TARGETS;
 
-    fn finalize(self, _cx: &FinalizeContext<'_, '_>) -> Option<AttributeKind> {
+    fn finalize(self, _cx: &mut FinalizeContext<'_, '_>) -> Option<AttributeKind> {
         if self.nb_doc_attrs != 0 {
             Some(AttributeKind::Doc(Box::new(self.attribute)))
         } else {
@@ -844,3 +994,57 @@ impl AttributeParser for DocParser {
         }
     }
 }
+
+const CRATE_DOC_TARGETS: AllowedTargets<'static> = {
+    AllowedTargets::AllowList(&[
+        // tidy-alphabetical-start
+        Allow(Target::Crate),
+        Warn(Target::Arm),
+        Warn(Target::AssocConst(AssocCtxt::Impl { of_trait: false })),
+        Warn(Target::AssocConst(AssocCtxt::Impl { of_trait: true })),
+        Warn(Target::AssocConst(AssocCtxt::Trait)),
+        Warn(Target::AssocTy(AssocCtxt::Impl { of_trait: false })),
+        Warn(Target::AssocTy(AssocCtxt::Impl { of_trait: true })),
+        Warn(Target::AssocTy(AssocCtxt::Trait)),
+        Warn(Target::Break),
+        Warn(Target::Closure),
+        Warn(Target::Const),
+        Warn(Target::ConstParam),
+        Warn(Target::Enum),
+        Warn(Target::ExprField),
+        Warn(Target::Expression),
+        Warn(Target::ExternCrate),
+        Warn(Target::Field),
+        Warn(Target::Fn),
+        Warn(Target::ForLoop),
+        Warn(Target::ForeignFn),
+        Warn(Target::ForeignMod),
+        Warn(Target::ForeignStatic),
+        Warn(Target::ForeignTy),
+        Warn(Target::GlobalAsm),
+        Warn(Target::Impl { of_trait: false }),
+        Warn(Target::Impl { of_trait: true }),
+        Warn(Target::LifetimeParam),
+        Warn(Target::Loop),
+        Warn(Target::MacroCall),
+        Warn(Target::MacroDef),
+        Warn(Target::Method(MethodKind::Inherent)),
+        Warn(Target::Method(MethodKind::Trait { body: false })),
+        Warn(Target::Method(MethodKind::Trait { body: true })),
+        Warn(Target::Method(MethodKind::TraitImpl)),
+        Warn(Target::Mod),
+        Warn(Target::PatField),
+        Warn(Target::Statement),
+        Warn(Target::Static),
+        Warn(Target::Struct),
+        Warn(Target::Trait),
+        Warn(Target::TraitAlias),
+        Warn(Target::TyAlias),
+        Warn(Target::TypeParam),
+        Warn(Target::Union),
+        Warn(Target::Use),
+        Warn(Target::Variant),
+        Warn(Target::While),
+        // tidy-alphabetical-end
+    ])
+};

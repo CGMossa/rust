@@ -68,7 +68,7 @@ use crate::sys::sync as sys;
 ///     }
 ///
 ///     pub fn replace_with(&self, f: impl FnOnce(T) -> T) {
-///         let ptr = self.data.lock().expect("poisoned");
+///         let ptr = self.data.lock().expect("`Mutex` should not be poisoned");
 ///         // While `f` is running, the data is moved out of `*ptr`. If `f`
 ///         // panics, `*ptr` keeps pointing at a dropped value. The intention
 ///         // is that this will poison the mutex, so the following calls to
@@ -216,7 +216,7 @@ use crate::sys::sync as sys;
 /// threads.into_iter().for_each(|thread| {
 ///     thread
 ///         .join()
-///         .expect("The thread creating or execution failed !")
+///         .expect("Thread creation or execution should not fail")
 /// });
 ///
 /// assert_eq!(*res_mutex.lock().unwrap(), 800);
@@ -224,7 +224,7 @@ use crate::sys::sync as sys;
 ///
 #[stable(feature = "rust1", since = "1.0.0")]
 #[cfg_attr(not(test), rustc_diagnostic_item = "Mutex")]
-pub struct Mutex<T: ?Sized> {
+pub struct Mutex<#[rustc_assert_variance(invariant)] T: ?Sized> {
     inner: sys::Mutex,
     poison: poison::Flag,
     data: UnsafeCell<T>,
@@ -274,7 +274,10 @@ unsafe impl<T: ?Sized + Send> Sync for Mutex<T> {}
 #[stable(feature = "rust1", since = "1.0.0")]
 #[clippy::has_significant_drop]
 #[cfg_attr(not(test), rustc_diagnostic_item = "MutexGuard")]
-pub struct MutexGuard<'a, T: ?Sized + 'a> {
+pub struct MutexGuard<
+    #[rustc_assert_variance(covariant)] 'a,
+    #[rustc_assert_variance(invariant)] T: ?Sized + 'a,
+> {
     lock: &'a Mutex<T>,
     poison: poison::Guard,
 }
@@ -293,7 +296,7 @@ impl<T: ?Sized> !Send for MutexGuard<'_, T> {}
 #[stable(feature = "mutexguard", since = "1.19.0")]
 unsafe impl<T: ?Sized + Sync> Sync for MutexGuard<'_, T> {}
 
-/// An RAII mutex guard returned by `MutexGuard::map`, which can point to a
+/// An RAII mutex guard returned by the [`map`] and [`filter_map`] methods of [`MutexGuard`], which can point to a
 /// subfield of the protected data. When this structure is dropped (falls out
 /// of scope), the lock will be unlocked.
 ///
@@ -305,9 +308,6 @@ unsafe impl<T: ?Sized + Sync> Sync for MutexGuard<'_, T> {}
 /// The data protected by the mutex can be accessed through this guard via its
 /// [`Deref`] and [`DerefMut`] implementations.
 ///
-/// This structure is created by the [`map`] and [`filter_map`] methods on
-/// [`MutexGuard`].
-///
 /// [`map`]: MutexGuard::map
 /// [`filter_map`]: MutexGuard::filter_map
 /// [`Condvar`]: crate::sync::Condvar
@@ -317,7 +317,10 @@ unsafe impl<T: ?Sized + Sync> Sync for MutexGuard<'_, T> {}
                       and cause Futures to not implement `Send`"]
 #[unstable(feature = "mapped_lock_guards", issue = "117108")]
 #[clippy::has_significant_drop]
-pub struct MappedMutexGuard<'a, T: ?Sized + 'a> {
+pub struct MappedMutexGuard<
+    #[rustc_assert_variance(covariant)] 'a,
+    #[rustc_assert_variance(invariant)] T: ?Sized + 'a,
+> {
     // NB: we use a pointer instead of `&'a mut T` to avoid `noalias` violations, because a
     // `MappedMutexGuard` argument doesn't hold uniqueness for its whole scope, only until it drops.
     // `NonNull` is covariant over `T`, so we add a `PhantomData<&'a mut T>` field
@@ -349,6 +352,28 @@ impl<T> Mutex<T> {
     #[inline]
     pub const fn new(t: T) -> Mutex<T> {
         Mutex { inner: sys::Mutex::new(), poison: poison::Flag::new(), data: UnsafeCell::new(t) }
+    }
+
+    /// Consumes this mutex, returning the underlying data.
+    ///
+    /// # Errors
+    ///
+    /// If another user of this mutex panicked while holding the mutex, then
+    /// this call will return an error containing the underlying data
+    /// instead.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::sync::Mutex;
+    ///
+    /// let mutex = Mutex::new(0);
+    /// assert_eq!(mutex.into_inner().unwrap(), 0);
+    /// ```
+    #[stable(feature = "mutex_into_inner", since = "1.6.0")]
+    pub fn into_inner(self) -> LockResult<T> {
+        let data = self.data.into_inner();
+        poison::map_result(self.poison.borrow(), |()| data)
     }
 
     /// Returns the contained value by cloning it.
@@ -401,7 +426,7 @@ impl<T> Mutex<T> {
     /// assert_eq!(mutex.get_cloned().unwrap(), 11);
     /// ```
     #[unstable(feature = "lock_value_accessors", issue = "133407")]
-    #[rustc_should_not_be_called_on_const_items]
+    #[lint::should_not_be_called_on_const_items]
     pub fn set(&self, value: T) -> Result<(), PoisonError<T>> {
         if mem::needs_drop::<T>() {
             // If the contained value has non-trivial destructor, we
@@ -439,7 +464,7 @@ impl<T> Mutex<T> {
     /// assert_eq!(mutex.get_cloned().unwrap(), 11);
     /// ```
     #[unstable(feature = "lock_value_accessors", issue = "133407")]
-    #[rustc_should_not_be_called_on_const_items]
+    #[lint::should_not_be_called_on_const_items]
     pub fn replace(&self, value: T) -> LockResult<T> {
         match self.lock() {
             Ok(mut guard) => Ok(mem::replace(&mut *guard, value)),
@@ -482,11 +507,11 @@ impl<T: ?Sized> Mutex<T> {
     ///
     /// thread::spawn(move || {
     ///     *c_mutex.lock().unwrap() = 10;
-    /// }).join().expect("thread::spawn failed");
+    /// }).join().expect("`thread::spawn` should not fail");
     /// assert_eq!(*mutex.lock().unwrap(), 10);
     /// ```
     #[stable(feature = "rust1", since = "1.0.0")]
-    #[rustc_should_not_be_called_on_const_items]
+    #[lint::should_not_be_called_on_const_items]
     pub fn lock(&self) -> LockResult<MutexGuard<'_, T>> {
         unsafe {
             self.inner.lock();
@@ -531,11 +556,11 @@ impl<T: ?Sized> Mutex<T> {
     ///     } else {
     ///         println!("try_lock failed");
     ///     }
-    /// }).join().expect("thread::spawn failed");
+    /// }).join().expect("`thread::spawn` should not fail");
     /// assert_eq!(*mutex.lock().unwrap(), 10);
     /// ```
     #[stable(feature = "rust1", since = "1.0.0")]
-    #[rustc_should_not_be_called_on_const_items]
+    #[lint::should_not_be_called_on_const_items]
     pub fn try_lock(&self) -> TryLockResult<MutexGuard<'_, T>> {
         unsafe {
             if self.inner.try_lock() {
@@ -606,34 +631,9 @@ impl<T: ?Sized> Mutex<T> {
     /// ```
     #[inline]
     #[stable(feature = "mutex_unpoison", since = "1.77.0")]
-    #[rustc_should_not_be_called_on_const_items]
+    #[lint::should_not_be_called_on_const_items]
     pub fn clear_poison(&self) {
         self.poison.clear();
-    }
-
-    /// Consumes this mutex, returning the underlying data.
-    ///
-    /// # Errors
-    ///
-    /// If another user of this mutex panicked while holding the mutex, then
-    /// this call will return an error containing the underlying data
-    /// instead.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::sync::Mutex;
-    ///
-    /// let mutex = Mutex::new(0);
-    /// assert_eq!(mutex.into_inner().unwrap(), 0);
-    /// ```
-    #[stable(feature = "mutex_into_inner", since = "1.6.0")]
-    pub fn into_inner(self) -> LockResult<T>
-    where
-        T: Sized,
-    {
-        let data = self.data.into_inner();
-        poison::map_result(self.poison.borrow(), |()| data)
     }
 
     /// Returns a mutable reference to the underlying data.

@@ -20,16 +20,16 @@
 //! `let this = self;` or similar, allowing subsequent code to uniformly refer
 //! to the builder as `this` (and never `self`), even when not nested.
 
-use itertools::Itertools;
+use itertools::{Either, Itertools};
 use rustc_abi::{ExternAbi, FieldIdx};
-use rustc_apfloat::Float;
-use rustc_apfloat::ieee::{Double, Half, Quad, Single};
+use rustc_attr_ir::find_attr;
 use rustc_data_structures::fx::FxHashMap;
 use rustc_data_structures::sorted_map::SortedIndexMultiMap;
+use rustc_data_structures::thin_vec::{ThinVec, thin_vec};
 use rustc_errors::ErrorGuaranteed;
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::LocalDefId;
-use rustc_hir::{self as hir, BindingMode, ByRef, HirId, ItemLocalId, Node, find_attr};
+use rustc_hir::{self as hir, BindingMode, ByRef, HirId, ItemLocalId, Node};
 use rustc_index::bit_set::GrowableBitSet;
 use rustc_index::{Idx, IndexSlice, IndexVec};
 use rustc_infer::infer::{InferCtxt, TyCtxtInferExt};
@@ -37,9 +37,8 @@ use rustc_middle::hir::place::PlaceBase as HirPlaceBase;
 use rustc_middle::middle::region;
 use rustc_middle::mir::*;
 use rustc_middle::thir::{self, ExprId, LocalVarId, Param, ParamId, PatKind, Thir};
-use rustc_middle::ty::{self, ScalarInt, Ty, TyCtxt, TypeVisitableExt, TypingMode};
-use rustc_middle::{bug, span_bug};
-use rustc_span::{Span, Symbol};
+use rustc_middle::ty::{self, Ty, TyCtxt, TypeVisitableExt, TypingMode};
+use rustc_span::{Span, Symbol, bug, span_bug};
 
 use crate::builder::expr::as_place::PlaceBuilder;
 use crate::builder::scope::LintLevel;
@@ -65,6 +64,12 @@ pub(crate) fn closure_saved_names_of_captured_variables<'tcx>(
 /// This is the implementation of hook `build_mir_inner_impl`, which should only
 /// be called by the query `mir_built`.
 pub(crate) fn build_mir_inner_impl<'tcx>(tcx: TyCtxt<'tcx>, def: LocalDefId) -> Body<'tcx> {
+    if matches!(tcx.def_kind(def), DefKind::Const | DefKind::AssocConst)
+        && tcx.const_of_item(def).is_some()
+    {
+        return mir_for_direct_const(tcx, def);
+    }
+
     tcx.ensure_done().thir_abstract_const(def);
     if let Err(e) = tcx.ensure_result().check_match(def) {
         return construct_error(tcx, def, e);
@@ -226,10 +231,6 @@ struct Builder<'a, 'tcx> {
     // the root (most of them do) and saves us from retracing many sub-paths
     // many times, and rechecking many nodes.
     lint_level_roots_cache: GrowableBitSet<hir::ItemLocalId>,
-
-    /// Collects additional coverage information during MIR building.
-    /// Only present if coverage is enabled and this function is eligible.
-    coverage_info: Option<coverageinfo::CoverageInfoBuilder>,
 }
 
 type CaptureMap<'tcx> = SortedIndexMultiMap<usize, ItemLocalId, Capture<'tcx>>;
@@ -386,12 +387,35 @@ impl LocalsForNode {
     }
 }
 
-struct CFG<'tcx> {
-    basic_blocks: IndexVec<BasicBlock, BasicBlockData<'tcx>>,
+#[derive(Debug, Clone)]
+pub(crate) struct UnterminatedBlockData<'tcx> {
+    statements: ThinVec<Statement<'tcx>>,
+    is_cleanup: bool,
+}
+impl<'tcx> UnterminatedBlockData<'tcx> {
+    fn new(statements: ThinVec<Statement<'tcx>>, is_cleanup: bool) -> Self {
+        UnterminatedBlockData { statements, is_cleanup }
+    }
 }
 
-rustc_index::newtype_index! {
-    struct ScopeId {}
+pub(crate) type CFGBlock<'tcx> = Either<BasicBlockData<'tcx>, UnterminatedBlockData<'tcx>>;
+
+#[cfg(target_pointer_width = "64")]
+mod size_asserts {
+    use rustc_data_structures::static_assert_size;
+
+    use super::*;
+    // Note: It's important that `CFGBlock` has the same layout as `BasicBlockData`.
+    // because it makes the final transition to `IndexVec<BasicBlock, BasicBlockData<'tcx>>`
+    // cheaper. If those type layouts differ, we get a perf regression.
+    // See benchmarks in https://github.com/rust-lang/rust/pull/165611 for more info.
+    static_assert_size!(BasicBlockData<'_>, 120);
+    static_assert_size!(CFGBlock<'_>, 120);
+}
+
+#[derive(Debug, Clone)]
+struct CFG<'tcx> {
+    basic_blocks: IndexVec<BasicBlock, CFGBlock<'tcx>>,
 }
 
 #[derive(Debug)]
@@ -477,15 +501,6 @@ fn construct_fn<'tcx>(
     let arguments = &thir.params;
 
     let return_ty = fn_sig.output();
-    let coroutine = match tcx.type_of(fn_def).instantiate_identity().skip_norm_wip().kind() {
-        ty::Coroutine(_, args) => Some(Box::new(CoroutineInfo::initial(
-            tcx.coroutine_kind(fn_def).unwrap(),
-            args.as_coroutine().yield_ty(),
-            args.as_coroutine().resume_ty(),
-        ))),
-        ty::Closure(..) | ty::CoroutineClosure(..) | ty::FnDef(..) => None,
-        ty => span_bug!(span_with_body, "unexpected type of body: {ty:?}"),
-    };
 
     if let Some((dialect, phase)) =
         find_attr!(tcx, fn_id, CustomMir(dialect, phase) => (dialect, phase))
@@ -505,7 +520,7 @@ fn construct_fn<'tcx>(
         );
     }
 
-    let typing_mode = if tcx.use_typing_mode_post_typeck_until_borrowck() {
+    let typing_mode = if tcx.use_typing_mode_post_typeck_through_borrowck() {
         TypingMode::borrowck(tcx, fn_def)
     } else {
         // FIXME(#132279): This should be able to reveal opaque
@@ -514,6 +529,27 @@ fn construct_fn<'tcx>(
     };
 
     let infcx = tcx.infer_ctxt().build(typing_mode);
+
+    let defining_ty = tcx.type_of(fn_def).instantiate_identity().skip_normalization();
+    let defining_ty = if infcx.next_trait_solver() {
+        // Closure types come from HIR typeck results, where they were already
+        // normalized during writeback. Wrapping them in an `EarlyBinder`
+        // conservatively makes aliases non-rigid, so restore their rigidness
+        // instead of normalizing them again during MIR build.
+        ty::set_aliases_to_rigid(tcx, defining_ty)
+    } else {
+        defining_ty
+    };
+    let coroutine = match defining_ty.kind() {
+        ty::Coroutine(_, args) => Some(Box::new(CoroutineInfo::initial(
+            tcx.coroutine_kind(fn_def).unwrap(),
+            args.as_coroutine().yield_ty(),
+            args.as_coroutine().resume_ty(),
+        ))),
+        ty::Closure(..) | ty::CoroutineClosure(..) | ty::FnDef(..) => None,
+        ty => span_bug!(span_with_body, "unexpected type of body: {ty:?}"),
+    };
+
     let mut builder = Builder::new(
         thir,
         infcx,
@@ -544,6 +580,7 @@ fn construct_fn<'tcx>(
             })
             .into_block();
         let source_info = builder.source_info(fn_end);
+        builder.push_coverage_point_for_fn_end(return_block, source_info, fn_id);
         builder.cfg.terminate(return_block, source_info, TerminatorKind::Return);
         builder.build_drop_trees();
         return_block.unit()
@@ -593,7 +630,7 @@ fn construct_const<'a, 'tcx>(
         _ => span_bug!(tcx.def_span(def), "can't build MIR for {:?}", def),
     };
 
-    let typing_mode = if tcx.use_typing_mode_post_typeck_until_borrowck() {
+    let typing_mode = if tcx.use_typing_mode_post_typeck_through_borrowck() {
         TypingMode::borrowck(tcx, def)
     } else {
         // FIXME(#132279): This should be able to reveal opaque
@@ -624,8 +661,8 @@ fn construct_error(tcx: TyCtxt<'_>, def_id: LocalDefId, guar: ErrorGuaranteed) -
     let hir_id = tcx.local_def_id_to_hir_id(def_id);
 
     let (inputs, output, coroutine) = match tcx.def_kind(def_id) {
-        DefKind::Const { .. }
-        | DefKind::AssocConst { .. }
+        DefKind::Const
+        | DefKind::AssocConst
         | DefKind::AnonConst
         | DefKind::Static { .. }
         | DefKind::GlobalAsm => {
@@ -639,7 +676,15 @@ fn construct_error(tcx: TyCtxt<'_>, def_id: LocalDefId, guar: ErrorGuaranteed) -
             (sig.inputs().to_vec(), sig.output(), None)
         }
         DefKind::Closure => {
-            let closure_ty = tcx.type_of(def_id).instantiate_identity().skip_norm_wip();
+            let closure_ty = tcx.type_of(def_id).instantiate_identity().skip_normalization();
+            let closure_ty = if tcx.next_trait_solver_globally() {
+                // Like `construct_fn`, closure tys were already normalized during writeback and
+                // wrapping them in an `EarlyBinder` makes them non-rigid, so we just need to
+                // restore their rigidness again.
+                ty::set_aliases_to_rigid(tcx, closure_ty)
+            } else {
+                closure_ty
+            };
             match closure_ty.kind() {
                 ty::Closure(_, args) => {
                     let args = args.as_closure();
@@ -695,7 +740,7 @@ fn construct_error(tcx: TyCtxt<'_>, def_id: LocalDefId, guar: ErrorGuaranteed) -
                             tcx,
                             args.parent_args(),
                             args.kind_ty(),
-                            tcx.coroutine_for_closure(*did),
+                            tcx.coroutine_for_closure(did),
                             Ty::new_error(tcx, guar),
                         ),
                         None,
@@ -733,7 +778,7 @@ fn construct_error(tcx: TyCtxt<'_>, def_id: LocalDefId, guar: ErrorGuaranteed) -
 
     Body::new(
         MirSource::item(def_id.to_def_id()),
-        cfg.basic_blocks,
+        cfg.into_basic_blocks(),
         source_scopes,
         local_decls,
         IndexVec::new(),
@@ -742,6 +787,96 @@ fn construct_error(tcx: TyCtxt<'_>, def_id: LocalDefId, guar: ErrorGuaranteed) -
         span,
         coroutine,
         Some(guar),
+    )
+}
+
+/// A Const::Unevaluated/mir::UnevaluatedConst to a `gca!` const refers to synthesized MIR that
+/// simply returns a Const::Ty of itself. Evaluation of the Const::Ty then calls typesystem
+/// normalization, which eventually calls const_of_item (among other checks) which is the "actual"
+/// value of the const. It then performs a valtree to const val conversion.
+///
+/// This function produces that synthesized MIR.
+fn mir_for_direct_const<'tcx>(tcx: TyCtxt<'tcx>, def_id: LocalDefId) -> Body<'tcx> {
+    let span = tcx.def_span(def_id);
+    let hir_id = tcx.local_def_id_to_hir_id(def_id);
+    let source_scope = SourceScopeData {
+        span,
+        parent_scope: None,
+        inlined: None,
+        inlined_parent_scope: None,
+        local_data: ClearCrossCrate::Set(SourceScopeLocalData { lint_root: hir_id }),
+    };
+    let source_scopes = IndexVec::from_elem_n(source_scope, 1);
+    let output = tcx.type_of(def_id).instantiate_identity().skip_norm_wip();
+    let source_info = SourceInfo { span, scope: OUTERMOST_SOURCE_SCOPE };
+    let local_decls = IndexVec::from_elem_n(LocalDecl::with_source_info(output, source_info), 1);
+    let user_type_annotations = IndexVec::new();
+    let arg_count = 0;
+    let var_debug_info = vec![];
+    let coroutine = None;
+    let tainted_by_errors = None;
+
+    // It's possible to fetch const_of_item(def_id) here, and put that in the mir::Const::Ty.
+    // However, doing so would skip things like the ConstArgHasType check on the result of
+    // const_of_item that the trait solver does. So, instead, put an AliasConst to ourselves in the
+    // mir::Const::Ty, so that we don't need to duplicate those checks here, and we have a more
+    // maintainable consistent entry point to typesystem norm const eval.
+    let alias_const = match tcx.def_kind(def_id) {
+        DefKind::Const => {
+            let args = ty::GenericArgs::identity_for_item(tcx, def_id);
+            let kind = ty::AliasConstKind::Free { def_id: def_id.into() };
+            ty::AliasConst::new(tcx, kind, args)
+        }
+        DefKind::AssocConst => match tcx.associated_item(def_id).container {
+            ty::AssocContainer::Trait => {
+                let args = ty::GenericArgs::identity_for_item(tcx, def_id);
+                let kind = ty::AliasConstKind::Projection { def_id: def_id.into() };
+                ty::AliasConst::new(tcx, kind, args)
+            }
+            ty::AssocContainer::TraitImpl(Ok(trait_item_def_id)) => {
+                // HACK(khyperia): The trait solver does not support Projection aliases to impl item
+                // def_ids. So, instead, unresolve the impl back to the trait item's def_id, and
+                // construct a Self arg that will resolve us back to the same impl.
+                //
+                // (Adding support to the trait solver for this would not be overly difficult, it's
+                // merely that this is the lesser hack and is more maintainable)
+                let impl_args = ty::GenericArgs::identity_for_item(tcx, def_id);
+                let parent = tcx.parent(def_id.into());
+                let trait_ref = tcx.impl_trait_ref(parent).instantiate_identity().skip_norm_wip();
+                let args = impl_args.rebase_onto(tcx, parent, trait_ref.args);
+                let kind = ty::AliasConstKind::Projection { def_id: trait_item_def_id };
+                ty::AliasConst::new(tcx, kind, args)
+            }
+            ty::AssocContainer::TraitImpl(Err(guar)) => return construct_error(tcx, def_id, guar),
+            ty::AssocContainer::InherentImpl => {
+                let args = ty::GenericArgs::identity_for_item(tcx, def_id);
+                let kind = ty::AliasConstKind::InherentImpl { def_id: def_id.into() };
+                ty::AliasConst::new(tcx, kind, args)
+            }
+        },
+        def_kind => span_bug!(tcx.def_span(def_id), "unexpected def_kind {def_kind:?}"),
+    };
+    let ty_const = ty::Const::new_alias(tcx, ty::IsRigid::No, alias_const);
+    let const_ = Const::Ty(output, ty_const);
+    let value = ConstOperand { span, user_ty: None, const_ };
+    let rvalue = Rvalue::Use(Operand::Constant(Box::new(value)), WithRetag::Yes);
+    let statement_kind = StatementKind::Assign(Box::new((Place::return_place(), rvalue)));
+    let statement = Statement::new(source_info, statement_kind);
+    let terminator = Terminator { source_info, kind: TerminatorKind::Return };
+    let block = BasicBlockData::new_stmts(thin_vec![statement], terminator, false);
+    let basic_blocks = IndexVec::from_elem_n(block, 1);
+
+    Body::new(
+        MirSource::item(def_id.to_def_id()),
+        basic_blocks,
+        source_scopes,
+        local_decls,
+        user_type_annotations,
+        arg_count,
+        var_debug_info,
+        span,
+        coroutine,
+        tainted_by_errors,
     )
 }
 
@@ -799,7 +934,6 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
             unit_temp: None,
             var_debug_info: vec![],
             lint_level_roots_cache: GrowableBitSet::new_empty(),
-            coverage_info: coverageinfo::CoverageInfoBuilder::new_if_enabled(tcx, def),
         };
 
         assert_eq!(builder.cfg.start_new_block(), START_BLOCK);
@@ -811,9 +945,9 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
 
     #[allow(dead_code)]
     fn dump_for_debugging(&self) {
-        let mut body = Body::new(
+        let body = Body::new(
             MirSource::item(self.def_id.to_def_id()),
-            self.cfg.basic_blocks.clone(),
+            self.cfg.clone().into_basic_blocks(),
             self.source_scopes.clone(),
             self.local_decls.clone(),
             self.canonical_user_type_annotations.clone(),
@@ -823,16 +957,15 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
             self.coroutine.clone(),
             None,
         );
-        body.coverage_info_hi = self.coverage_info.as_ref().map(|b| b.as_done());
 
         let writer = pretty::MirWriter::new(self.tcx);
         writer.write_mir_fn(&body, &mut std::io::stdout()).unwrap();
     }
 
     fn finish(self) -> Body<'tcx> {
-        let mut body = Body::new(
+        let body = Body::new(
             MirSource::item(self.def_id.to_def_id()),
-            self.cfg.basic_blocks,
+            self.cfg.into_basic_blocks(),
             self.source_scopes,
             self.local_decls,
             self.canonical_user_type_annotations,
@@ -842,34 +975,33 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
             self.coroutine,
             None,
         );
-        body.coverage_info_hi = self.coverage_info.map(|b| b.into_done());
-
-        let writer = pretty::MirWriter::new(self.tcx);
-        for (index, block) in body.basic_blocks.iter().enumerate() {
-            if block.terminator.is_none() {
-                writer.write_mir_fn(&body, &mut std::io::stdout()).unwrap();
-                span_bug!(self.fn_span, "no terminator on block {:?}", index);
-            }
-        }
 
         body
     }
 
     fn insert_upvar_arg(&mut self) {
-        let Some(closure_arg) = self.local_decls.get(ty::CAPTURE_STRUCT_LOCAL) else { return };
+        // The first argument of a non-closure body may also have a closure type, e.g. a TAIT
+        // whose hidden type is a closure, so we can't rely on its type alone.
+        if !self.tcx.is_closure_like(self.def_id.to_def_id()) {
+            return;
+        }
+
+        let Some(closure_arg) = self.local_decls.get(ty::CAPTURE_STRUCT_LOCAL) else {
+            bug!("missing closure environment argument for {:?}", self.def_id);
+        };
 
         let mut closure_ty = closure_arg.ty;
         let mut closure_env_projs = vec![];
         if let ty::Ref(_, ty, _) = closure_ty.kind() {
             closure_env_projs.push(ProjectionElem::Deref);
-            closure_ty = *ty;
+            closure_ty = ty;
         }
 
         let upvar_args = match closure_ty.kind() {
             ty::Closure(_, args) => ty::UpvarArgs::Closure(args),
             ty::Coroutine(_, args) => ty::UpvarArgs::Coroutine(args),
             ty::CoroutineClosure(_, args) => ty::UpvarArgs::CoroutineClosure(args),
-            _ => return,
+            _ => bug!("unexpected closure type: {closure_ty}"),
         };
 
         // In analyze_closure() in upvar.rs we gathered a list of upvars used by an
@@ -1028,9 +1160,7 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
             self.source_scope = source_scope;
         }
 
-        if self.tcx.intrinsic(self.def_id).is_some_and(|i| i.must_be_overridden)
-            || self.tcx.is_sdylib_interface_build()
-        {
+        if self.tcx.is_sdylib_interface_build() {
             let source_info = self.source_info(rustc_span::DUMMY_SP);
             self.cfg.terminate(block, source_info, TerminatorKind::Unreachable);
             self.cfg.start_new_block().unit()
@@ -1076,82 +1206,6 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
                 self.unit_temp = Some(tmp);
                 tmp
             }
-        }
-    }
-}
-
-fn parse_float_into_constval(num: Symbol, float_ty: ty::FloatTy, neg: bool) -> Option<ConstValue> {
-    parse_float_into_scalar(num, float_ty, neg).map(|s| ConstValue::Scalar(s.into()))
-}
-
-pub(crate) fn parse_float_into_scalar(
-    num: Symbol,
-    float_ty: ty::FloatTy,
-    neg: bool,
-) -> Option<ScalarInt> {
-    let num = num.as_str();
-    match float_ty {
-        // FIXME(f16_f128): When available, compare to the library parser as with `f32` and `f64`
-        ty::FloatTy::F16 => {
-            let mut f = num.parse::<Half>().ok()?;
-            if neg {
-                f = -f;
-            }
-            Some(ScalarInt::from(f))
-        }
-        ty::FloatTy::F32 => {
-            let Ok(rust_f) = num.parse::<f32>() else { return None };
-            let mut f = num
-                .parse::<Single>()
-                .unwrap_or_else(|e| panic!("apfloat::ieee::Single failed to parse `{num}`: {e:?}"));
-
-            assert!(
-                u128::from(rust_f.to_bits()) == f.to_bits(),
-                "apfloat::ieee::Single gave different result for `{}`: \
-                 {}({:#x}) vs Rust's {}({:#x})",
-                rust_f,
-                f,
-                f.to_bits(),
-                Single::from_bits(rust_f.to_bits().into()),
-                rust_f.to_bits()
-            );
-
-            if neg {
-                f = -f;
-            }
-
-            Some(ScalarInt::from(f))
-        }
-        ty::FloatTy::F64 => {
-            let Ok(rust_f) = num.parse::<f64>() else { return None };
-            let mut f = num
-                .parse::<Double>()
-                .unwrap_or_else(|e| panic!("apfloat::ieee::Double failed to parse `{num}`: {e:?}"));
-
-            assert!(
-                u128::from(rust_f.to_bits()) == f.to_bits(),
-                "apfloat::ieee::Double gave different result for `{}`: \
-                 {}({:#x}) vs Rust's {}({:#x})",
-                rust_f,
-                f,
-                f.to_bits(),
-                Double::from_bits(rust_f.to_bits().into()),
-                rust_f.to_bits()
-            );
-
-            if neg {
-                f = -f;
-            }
-
-            Some(ScalarInt::from(f))
-        }
-        // FIXME(f16_f128): When available, compare to the library parser as with `f32` and `f64`
-        ty::FloatTy::F128 => {
-            let mut f = num.parse::<Quad>().ok()?;
-            if neg {
-                f = -f;
-            }
-            Some(ScalarInt::from(f))
         }
     }
 }

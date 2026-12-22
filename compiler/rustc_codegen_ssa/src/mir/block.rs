@@ -2,24 +2,25 @@ use std::cmp;
 use std::ops::Range;
 
 use rustc_abi::{
-    Align, ArmCall, BackendRepr, CanonAbi, ExternAbi, FieldsShape, HasDataLayout, Reg, Size,
-    VariantIdx, Variants, WrappingRange,
+    Align, ArmCall, BackendRepr, CanonAbi, ExternAbi, FieldsShape, HasDataLayout, Signedness, Size,
+    VariantIdx, Variants,
 };
 use rustc_ast as ast;
 use rustc_ast::{InlineAsmOptions, InlineAsmTemplatePiece};
+use rustc_attr_ir::UnrollAttr;
+use rustc_attr_ir::lang_items::LangItem;
 use rustc_data_structures::packed::Pu128;
-use rustc_hir::attrs::AttributeKind;
-use rustc_hir::lang_items::LangItem;
 use rustc_lint_defs::builtin::TAIL_CALL_TRACK_CALLER;
 use rustc_middle::mir::interpret::{CTFE_ALLOC_SALT, Scalar};
 use rustc_middle::mir::{self, AssertKind, InlineAsmMacro, SwitchTargets, UnwindTerminateReason};
 use rustc_middle::ty::layout::{HasTyCtxt, LayoutOf, TyAndLayout, ValidityRequirement};
 use rustc_middle::ty::print::{with_no_trimmed_paths, with_no_visible_paths};
-use rustc_middle::ty::{self, Instance, Ty, TypeVisitableExt};
-use rustc_middle::{bug, span_bug};
+use rustc_middle::ty::{self, Instance, Intrinsic, Ty, TypeVisitableExt};
 use rustc_session::config::OptLevel;
-use rustc_span::{Span, Spanned};
-use rustc_target::callconv::{ArgAbi, ArgAttributes, CastTarget, FnAbi, PassMode};
+use rustc_span::{Span, Spanned, bug, span_bug};
+use rustc_target::callconv::{
+    ArgAbi, ArgAttribute, ArgAttributes, CastTarget, FnAbi, IndirectMode, PassMode,
+};
 use tracing::{debug, info};
 
 use super::operand::OperandRef;
@@ -98,7 +99,7 @@ impl<'a, 'tcx> TerminatorCodegenHelper<'tcx> {
         }
         if is_cleanupret {
             // Cross-funclet jump - need a trampoline
-            assert!(base::wants_new_eh_instructions(fx.cx.tcx().sess));
+            assert!(base::wants_new_eh_instructions(&fx.cx.tcx().sess.target));
             debug!("llbb_with_cleanup: creating cleanup trampoline for {:?}", target);
             let name = &format!("{:?}_cleanup_trampoline_{:?}", self.bb, target);
             let trampoline_llbb = Bx::append_block(fx.cx, fx.llfn, name);
@@ -141,7 +142,7 @@ impl<'a, 'tcx> TerminatorCodegenHelper<'tcx> {
         bx: &mut Bx,
         target: mir::BasicBlock,
         mergeable_succ: bool,
-        attributes: &[AttributeKind],
+        loop_hint_attrs: &[UnrollAttr],
     ) -> MergingSucc {
         let (needs_landing_pad, is_cleanupret) = self.llbb_characteristics(fx, target);
         if mergeable_succ && !needs_landing_pad && !is_cleanupret {
@@ -157,7 +158,7 @@ impl<'a, 'tcx> TerminatorCodegenHelper<'tcx> {
                 // to a trampoline.
                 bx.cleanup_ret(self.funclet(fx).unwrap(), Some(lltarget));
             } else {
-                bx.br_with_attrs(lltarget, attributes);
+                bx.br_with_attrs(lltarget, loop_hint_attrs);
             }
             MergingSucc::False
         }
@@ -165,12 +166,16 @@ impl<'a, 'tcx> TerminatorCodegenHelper<'tcx> {
 
     /// Call `fn_ptr` of `fn_abi` with the arguments `llargs`, the optional
     /// return destination `destination` and the unwind action `unwind`.
+    /// The `return_slot` is [`ReturnSlot::Indirect`] for functions returning
+    /// via `PassMode::Indirect`, and points to a buffer where the return value
+    /// shall be stored.
     fn do_call<Bx: BuilderMethods<'a, 'tcx>>(
         &self,
         fx: &mut FunctionCx<'a, 'tcx, Bx>,
         bx: &mut Bx,
         fn_abi: &'tcx FnAbi<'tcx, Ty<'tcx>>,
         fn_ptr: Bx::Value,
+        return_slot: ReturnSlot<Bx::Value>,
         llargs: &[Bx::Value],
         destination: Option<(ReturnDest<'tcx, Bx::Value>, mir::BasicBlock)>,
         mut unwind: mir::UnwindAction,
@@ -196,7 +201,7 @@ impl<'a, 'tcx> TerminatorCodegenHelper<'tcx> {
                     "compiler_builtins call to diverging function {:?} replaced with abort",
                     instance.def_id()
                 );
-                bx.abort();
+                bx.abort_immediate();
                 bx.unreachable();
                 return MergingSucc::False;
             }
@@ -217,6 +222,18 @@ impl<'a, 'tcx> TerminatorCodegenHelper<'tcx> {
             unwind = mir::UnwindAction::Unreachable;
         }
 
+        // If the function ABI says it might unwind, but the InstanceKind is for a specific body
+        // (for example, not a virtual call or drop glue), check if the body in question is known to
+        // not unwind.
+        if matches!(unwind, mir::UnwindAction::Terminate(_) | mir::UnwindAction::Cleanup(_))
+            && let Some(instance) = instance
+            && let ty::InstanceKind::Item(def_id) = instance.def
+            && tcx.codegen_fn_attrs(def_id).body_determines_unwinding()
+            && tcx.body_is_nounwind(def_id)
+        {
+            unwind = mir::UnwindAction::Unreachable;
+        }
+
         let unwind_block = match unwind {
             mir::UnwindAction::Cleanup(cleanup) => {
                 if !fx.nop_landing_pads.contains(cleanup) {
@@ -228,12 +245,12 @@ impl<'a, 'tcx> TerminatorCodegenHelper<'tcx> {
             mir::UnwindAction::Continue => None,
             mir::UnwindAction::Unreachable => None,
             mir::UnwindAction::Terminate(reason) => {
-                if fx.mir[self.bb].is_cleanup && base::wants_wasm_eh(fx.cx.tcx().sess) {
+                if fx.mir[self.bb].is_cleanup && base::wants_wasm_eh(&fx.cx.tcx().sess.target) {
                     // For wasm, we need to generate a nested `cleanuppad within %outer_pad`
                     // to catch exceptions during cleanup and call `panic_in_cleanup`.
                     Some(fx.terminate_block(reason, Some(self.bb)))
                 } else if fx.mir[self.bb].is_cleanup
-                    && base::wants_new_eh_instructions(fx.cx.tcx().sess)
+                    && base::wants_new_eh_instructions(&fx.cx.tcx().sess.target)
                 {
                     // MSVC SEH will abort automatically if an exception tries to
                     // propagate out from cleanup.
@@ -244,8 +261,23 @@ impl<'a, 'tcx> TerminatorCodegenHelper<'tcx> {
             }
         };
 
+        debug_assert_eq!(
+            return_slot.is_indirect(),
+            fn_abi.ret.is_indirect(),
+            "a return slot must be provided if and only if the return is `PassMode::Indirect`",
+        );
+
         if kind == CallKind::Tail {
-            bx.tail_call(fn_ty, caller_attrs, fn_abi, fn_ptr, llargs, self.funclet(fx), instance);
+            bx.tail_call(
+                fn_ty,
+                caller_attrs,
+                fn_abi,
+                fn_ptr,
+                return_slot,
+                llargs,
+                self.funclet(fx),
+                instance,
+            );
             return MergingSucc::False;
         }
 
@@ -260,6 +292,7 @@ impl<'a, 'tcx> TerminatorCodegenHelper<'tcx> {
                 caller_attrs,
                 Some(fn_abi),
                 fn_ptr,
+                return_slot,
                 llargs,
                 ret_llbb,
                 unwind_block,
@@ -281,7 +314,9 @@ impl<'a, 'tcx> TerminatorCodegenHelper<'tcx> {
                 // If the return value was retagged as it was stored,
                 // then we might be in a different basic block now.
                 // Update the cached block for `target` to point to this new
-                // block, where codegen will continue.
+                // block, where codegen will continue. Additionally, store_return() may have
+                // required a branch into a new codegen backend basic block (currently this occurs
+                // when `cast_target.pass_via_x87_floating_point_stack` is set).
                 fx.cached_llbbs[target] = CachedLlbb::Some(bx.llbb());
             }
             MergingSucc::False
@@ -291,6 +326,7 @@ impl<'a, 'tcx> TerminatorCodegenHelper<'tcx> {
                 caller_attrs,
                 Some(fn_abi),
                 fn_ptr,
+                return_slot,
                 llargs,
                 self.funclet(fx),
                 instance,
@@ -430,8 +466,8 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
             let otherwise = targets.otherwise();
             let lltarget = helper.llbb_with_cleanup(self, target);
             let llotherwise = helper.llbb_with_cleanup(self, otherwise);
-            let target_cold = self.cold_blocks[target];
-            let otherwise_cold = self.cold_blocks[otherwise];
+            let target_cold = self.cold_blocks.contains(target);
+            let otherwise_cold = self.cold_blocks.contains(otherwise);
             // If `target_cold == otherwise_cold`, the branches have the same weight
             // so there is no expectation. If they differ, the `target` branch is expected
             // when the `otherwise` branch is cold.
@@ -470,7 +506,7 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
             let expected_cond_value = if self.cx.sess().opts.optimize == OptLevel::No {
                 None
             } else {
-                match (self.cold_blocks[true_bb], self.cold_blocks[false_bb]) {
+                match (self.cold_blocks.contains(true_bb), self.cold_blocks.contains(false_bb)) {
                     // Same coldness, no expectation
                     (true, true) | (false, false) => None,
                     // Different coldness, expect the non-cold one
@@ -513,9 +549,10 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
             bx.cond_br(cmp, ll1, ll2);
         } else {
             let otherwise = targets.otherwise();
-            let otherwise_cold = self.cold_blocks[otherwise];
+            let otherwise_cold = self.cold_blocks.contains(otherwise);
             let otherwise_unreachable = self.mir[otherwise].is_empty_unreachable();
-            let cold_count = targets.iter().filter(|(_, target)| self.cold_blocks[*target]).count();
+            let cold_count =
+                targets.iter().filter(|(_, target)| self.cold_blocks.contains(*target)).count();
             let none_cold = cold_count == 0;
             let all_cold = cold_count == targets.iter().len();
             if (none_cold && (!otherwise_cold || otherwise_unreachable))
@@ -536,7 +573,9 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
                     helper.llbb_with_cleanup(self, targets.otherwise()),
                     otherwise_cold,
                     target_iter.map(|(value, target)| {
-                        (value, helper.llbb_with_cleanup(self, target), self.cold_blocks[target])
+                        let target_llbb = helper.llbb_with_cleanup(self, target);
+                        let is_target_cold = self.cold_blocks.contains(target);
+                        (value, target_llbb, is_target_cold)
                     }),
                 );
             }
@@ -567,7 +606,7 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
             // so we should make sure that we never actually do.
             // We play it safe by using a well-defined `abort`, but we could go for immediate UB
             // if that turns out to be helpful.
-            bx.abort();
+            bx.abort_immediate();
             // `abort` does not terminate the block, so we still need to generate
             // an `unreachable` terminator after it.
             bx.unreachable();
@@ -581,14 +620,10 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
 
             PassMode::Direct(_) | PassMode::Pair(..) => {
                 let op = self.codegen_consume(bx, mir::Place::return_place().as_ref());
-                if let Ref(place_val) = op.val {
-                    bx.load_from_place(bx.backend_type(op.layout), place_val)
-                } else {
-                    op.immediate_or_packed_pair(bx)
-                }
+                op.immediate_or_packed_pair(bx)
             }
 
-            PassMode::Cast { cast: cast_ty, pad_i32: _ } => {
+            PassMode::Cast { cast: cast_ty, pad_i32_count: _ } => {
                 let op = match self.locals[mir::RETURN_PLACE] {
                     LocalRef::Operand(op) => op,
                     LocalRef::PendingOperand => bug!("use of return before def"),
@@ -606,10 +641,7 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
                         scratch.val.llval
                     }
                     Ref(place_val) => {
-                        assert_eq!(
-                            place_val.align, op.layout.align.abi,
-                            "return place is unaligned!"
-                        );
+                        assert_eq!(place_val.align, op.layout.align, "return place is unaligned!");
                         place_val.llval
                     }
                     ZeroSized => bug!("ZST return value shouldn't be in PassMode::Cast"),
@@ -622,8 +654,9 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
                     self.clear_padding_cmse(bx, llslot, ret_layout.size, ret_layout);
                 }
 
-                load_cast(bx, cast_ty, llslot, self.fn_abi.ret.layout.align.abi)
+                load_cast(bx, cast_ty, llslot, self.fn_abi.ret.layout.align)
             }
+            PassMode::IndirectUnsized { .. } => bug!("unsized returns are not supported"),
         };
         bx.ret(llval);
     }
@@ -706,8 +739,11 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
             let is_not_null = bx.append_sibling_block("is_not_null");
             let llty = bx.fn_ptr_backend_type(fn_abi);
             let null = bx.const_null(llty);
-            let non_null =
-                bx.icmp(base::bin_op_to_icmp_predicate(mir::BinOp::Ne, false), drop_fn, null);
+            let non_null = bx.icmp(
+                base::bin_op_to_icmp_predicate(mir::BinOp::Ne, Signedness::Unsigned),
+                drop_fn,
+                null,
+            );
             bx.cond_br(non_null, is_not_null, helper.llbb_with_cleanup(self, target));
             bx.switch_to_block(is_not_null);
             self.set_debug_loc(bx, *source_info);
@@ -718,6 +754,7 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
             bx,
             fn_abi,
             drop_fn,
+            ReturnSlot::Direct,
             args,
             Some((ReturnDest::Nothing, target)),
             unwind,
@@ -822,6 +859,7 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
             bx,
             fn_abi,
             llfn,
+            ReturnSlot::Direct,
             &args,
             None,
             unwind,
@@ -853,6 +891,7 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
             bx,
             fn_abi,
             llfn,
+            ReturnSlot::Direct,
             &[],
             None,
             mir::UnwindAction::Unreachable,
@@ -879,7 +918,10 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
         // Emit a panic or a no-op for `assert_*` intrinsics.
         // These are intrinsics that compile to panics so that we can get a message
         // which mentions the offending type, even from a const context.
-        let Some(requirement) = ValidityRequirement::from_intrinsic(intrinsic.name) else {
+        let Intrinsic::Rustc(name) = intrinsic.name else {
+            return None;
+        };
+        let Some(requirement) = ValidityRequirement::from_rustc_intrinsic(name) else {
             return None;
         };
 
@@ -922,6 +964,7 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
             bx,
             fn_abi,
             llfn,
+            ReturnSlot::Direct,
             &[msg.0, msg.1],
             target.as_ref().map(|bb| (ReturnDest::Nothing, *bb)),
             unwind,
@@ -951,7 +994,7 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
         // Create the callee. This is a fn ptr or zero-sized and hence a kind of scalar.
         let callee = self.codegen_operand(bx, func);
 
-        let (instance, mut llfn) = match *callee.layout.ty.kind() {
+        let (instance, mut llfn) = match callee.layout.ty.kind() {
             ty::FnDef(def_id, generic_args) => {
                 let instance = ty::Instance::expect_resolve(
                     bx.tcx(),
@@ -1010,7 +1053,7 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
                             };
 
                         if let Some(place) = result_place
-                            && place.align < result_layout.align.abi
+                            && place.align < result_layout.align
                         {
                             // Currently, MIR code generation does not create calls
                             // that store directly to fields of packed structs (in
@@ -1041,7 +1084,7 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
                                         layout: result_layout,
                                         move_annotation: None,
                                     };
-                                    self.overwrite_local(local, LocalRef::Operand(op));
+                                    self.define_local(local, op);
                                     self.debug_introduce_local(bx, local);
                                 }
                                 (Some(place_val), None) => {
@@ -1062,28 +1105,36 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
                                 };
                             }
                             IntrinsicResult::Err(_) => {
-                                // Even though we're definitely going to error, we need it initialize
-                                // the local or `maybe_codegen_consume_direct` might ICE later
-                                // when it goes to use the result from this intrinsic.
+                                // Even though we're definitely going to error, we need to
+                                // initialize the local or `maybe_codegen_consume_direct` might ICE
+                                // later when it goes to use the result from this intrinsic.
                                 if let Some(local) = store_in_local {
                                     let op = OperandRef {
                                         val: OperandValue::poison(bx, result_layout),
                                         layout: result_layout,
                                         move_annotation: None,
                                     };
-                                    self.overwrite_local(local, LocalRef::Operand(op));
+                                    self.define_local(local, op);
                                 }
-                                // Also we need to terminate the block to avoid an LLVM assertion,
-                                // even though we're not going to actually use the IR.
-                                bx.abort();
-                                return MergingSucc::False;
+                                return if let Some(target) = target {
+                                    // Emit a branch to the target (if there is one) to make sure it
+                                    // still gets codegen'd. Without this we can miss some "invalid
+                                    // monomorphization" errors.
+                                    helper.funclet_br(self, bx, target, mergeable_succ, &[])
+                                } else {
+                                    // We need to terminate the block to avoid an LLVM assertion,
+                                    // even though we're not going to actually use the IR.
+                                    bx.abort_immediate();
+                                    MergingSucc::False
+                                };
                             }
                             IntrinsicResult::Fallback(instance) => {
                                 if intrinsic.must_be_overridden {
+                                    let path = bx.tcx().def_path_str(def_id);
                                     span_bug!(
                                         fn_span,
-                                        "intrinsic {} must be overridden by codegen backend, but isn't",
-                                        intrinsic.name,
+                                        "intrinsic `{path}` must be overridden by codegen \
+                                        backend, but isn't",
                                     );
                                 }
                                 (Some(instance), None)
@@ -1139,38 +1190,42 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
             let result_layout =
                 self.cx.layout_of(self.monomorphized_place_ty(destination.as_ref()));
 
-            let return_dest = if result_layout.is_zst() {
-                ReturnDest::Nothing
-            } else if let Some(index) = destination.as_local() {
-                match self.locals[index] {
-                    LocalRef::Place(dest) => ReturnDest::Store(dest),
-                    LocalRef::UnsizedPlace(_) => bug!("return type must be sized"),
-                    LocalRef::PendingOperand => {
-                        // Handle temporary places, specifically `Operand` ones, as
-                        // they don't have `alloca`s.
-                        ReturnDest::DirectOperand(index)
-                    }
-                    LocalRef::Operand(_) => bug!("place local already assigned to"),
+            let return_mode = if result_layout.is_zst() {
+                PassMode::Ignore
+            } else if let BackendRepr::ScalarPair { .. } = result_layout.backend_repr {
+                PassMode::Pair(ArgAttributes::new(), ArgAttributes::new())
+            } else if result_layout.is_aggregate() {
+                PassMode::Indirect {
+                    attrs: ArgAttributes::new(),
+                    address_space: None,
+                    mode: IndirectMode::Pointer,
                 }
             } else {
-                ReturnDest::Store(self.codegen_place(bx, destination.as_ref()))
+                PassMode::Direct(ArgAttributes::new())
             };
+            let return_abi = ArgAbi { layout: result_layout, mode: return_mode };
+            let (return_dest, memory_return_place) =
+                self.make_return_place(bx, destination, &return_abi);
+            assert_eq!(
+                memory_return_place.is_some(),
+                !result_layout.is_zst()
+                    && matches!(result_layout.backend_repr, BackendRepr::Memory { sized: true })
+            );
 
             let args =
                 args.into_iter().map(|arg| self.codegen_operand(bx, &arg.node)).collect::<Vec<_>>();
 
             self.set_debug_loc(bx, source_info);
 
-            let llret =
-                bx.codegen_llvm_intrinsic_call(instance, &args, self.mir[helper.bb].is_cleanup);
+            let llret = bx.codegen_llvm_intrinsic_call(
+                instance,
+                &args,
+                memory_return_place,
+                self.mir[helper.bb].is_cleanup,
+            );
 
             if let Some(target) = target {
-                self.store_return(
-                    bx,
-                    return_dest,
-                    &ArgAbi { layout: result_layout, mode: PassMode::Direct(ArgAttributes::new()) },
-                    llret,
-                );
+                self.store_return(bx, return_dest, &return_abi, llret);
                 return helper.funclet_br(self, bx, target, mergeable_succ, &[]);
             } else {
                 bx.unreachable();
@@ -1202,21 +1257,24 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
         // We still need to call `make_return_dest` even if there's no `target`, since
         // `fn_abi.ret` could be `PassMode::Indirect`, even if it is uninhabited,
         // and `make_return_dest` adds the return-place indirect pointer to `llargs`.
-        let destination = match kind {
+        let (destination, return_slot) = match kind {
             CallKind::Normal => {
-                let return_dest = self.make_return_dest(bx, destination, &fn_abi.ret, &mut llargs);
-                target.map(|target| (return_dest, target))
+                let (return_dest, return_slot) =
+                    self.make_return_dest(bx, destination, &fn_abi.ret);
+                (target.map(|target| (return_dest, target)), return_slot)
             }
             CallKind::Tail => {
-                if fn_abi.ret.is_indirect() {
-                    match self.make_return_dest(bx, destination, &fn_abi.ret, &mut llargs) {
-                        ReturnDest::Nothing => {}
+                let return_slot = if fn_abi.ret.is_indirect() {
+                    match self.make_return_dest(bx, destination, &fn_abi.ret) {
+                        (ReturnDest::Nothing, return_slot) => return_slot,
                         _ => bug!(
                             "tail calls to functions with indirect returns cannot store into a destination"
                         ),
                     }
-                }
-                None
+                } else {
+                    ReturnSlot::Direct
+                };
+                (None, return_slot)
             }
         };
 
@@ -1230,7 +1288,7 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
             (args, None)
         };
 
-        // Special logic for tail calls with `PassMode::Indirect { on_stack: false, .. }` arguments.
+        // Special logic for tail calls with `PassMode::Indirect { mode: IndirectMode::Pointer, .. }` arguments.
         //
         // Normally an indirect argument that is allocated in the caller's stack frame
         // would be passed as a pointer into the callee's stack frame.
@@ -1255,10 +1313,17 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
         let mut tail_call_temporaries = vec![];
         if kind == CallKind::Tail {
             tail_call_temporaries = vec![None; first_args.len()];
-            // Copy the arguments that use `PassMode::Indirect { on_stack: false , ..}`
+            // Copy the arguments that use `PassMode::Indirect { mode: IndirectMode::Pointer , ..}`
             // to temporary stack allocations. See the comment above.
             for (i, arg) in first_args.iter().enumerate() {
-                if !matches!(fn_abi.args[i].mode, PassMode::Indirect { on_stack: false, .. }) {
+                if matches!(fn_abi.args[i].mode, PassMode::IndirectUnsized { .. }) {
+                    bug!("extern \"tail\" arguments must not be unsized");
+                }
+
+                if !matches!(
+                    fn_abi.args[i].mode,
+                    PassMode::Indirect { mode: IndirectMode::Pointer, .. }
+                ) {
                     continue;
                 }
 
@@ -1326,10 +1391,11 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
                 }
             }
 
-            let by_move = if let PassMode::Indirect { on_stack: false, .. } = fn_abi.args[i].mode
+            let by_move = if let PassMode::Indirect { mode: IndirectMode::Pointer, .. } =
+                fn_abi.args[i].mode
                 && kind == CallKind::Tail
             {
-                // Special logic for tail calls with `PassMode::Indirect { on_stack: false, .. }` arguments.
+                // Special logic for tail calls with `PassMode::Indirect { mode: IndirectMode::Pointer, .. }` arguments.
                 //
                 // Normally an indirect argument that is allocated in the caller's stack frame
                 // would be passed as a pointer into the callee's stack frame.
@@ -1441,6 +1507,7 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
             bx,
             fn_abi,
             fn_ptr,
+            return_slot,
             &llargs,
             destination,
             unwind,
@@ -1468,11 +1535,20 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
     ) -> MergingSucc {
         let span = terminator.source_info.span;
 
+        // If any input operand is `!`, then  we don't need to generate the asm terminator,
+        // but we still need to evaluate the operands.
+        // We do this in codegen instead of MIR building so that it doesn't affect borrowck.
+        // Fixes an ICE with `!` inline asm inputs (#154904).
+        let mut any_input_uninhabited = false;
+
         let operands: Vec<_> = operands
             .iter()
             .map(|op| match *op {
                 mir::InlineAsmOperand::In { reg, ref value } => {
                     let value = self.codegen_operand(bx, value);
+                    if value.layout.is_uninhabited() {
+                        any_input_uninhabited = true;
+                    }
                     InlineAsmOperandRef::In { reg, value }
                 }
                 mir::InlineAsmOperand::Out { reg, late, ref place } => {
@@ -1481,6 +1557,9 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
                 }
                 mir::InlineAsmOperand::InOut { reg, late, ref in_value, ref out_place } => {
                     let in_value = self.codegen_operand(bx, in_value);
+                    if in_value.layout.is_uninhabited() {
+                        any_input_uninhabited = true;
+                    }
                     let out_place =
                         out_place.map(|out_place| self.codegen_place(bx, out_place.as_ref()));
                     InlineAsmOperandRef::InOut { reg, late, in_value, out_place }
@@ -1501,7 +1580,7 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
                 }
                 mir::InlineAsmOperand::SymFn { ref value } => {
                     let const_ = self.monomorphize(value.const_);
-                    if let ty::FnDef(def_id, args) = *const_.ty().kind() {
+                    if let ty::FnDef(def_id, args) = const_.ty().kind() {
                         let instance = ty::Instance::resolve_for_fn_ptr(
                             bx.tcx(),
                             bx.typing_env(),
@@ -1540,25 +1619,26 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
             })
             .collect();
 
-        helper.do_inlineasm(
-            self,
-            bx,
-            template,
-            &operands,
-            options,
-            line_spans,
-            if asm_macro.diverges(options) { None } else { targets.get(0).copied() },
-            unwind,
-            instance,
-            mergeable_succ,
-        )
+        if any_input_uninhabited {
+            bx.unreachable();
+            MergingSucc::False
+        } else {
+            helper.do_inlineasm(
+                self,
+                bx,
+                template,
+                &operands,
+                options,
+                line_spans,
+                if asm_macro.diverges(options) { None } else { targets.get(0).copied() },
+                unwind,
+                instance,
+                mergeable_succ,
+            )
+        }
     }
 
-    pub(crate) fn codegen_block(&mut self, mut bb: mir::BasicBlock) {
-        let llbb = match self.try_llbb(bb) {
-            Some(llbb) => llbb,
-            None => return,
-        };
+    pub(crate) fn codegen_block(&mut self, mut bb: mir::BasicBlock, llbb: Bx::BasicBlock) {
         let bx = &mut Bx::build(self.cx, llbb);
         let mir = self.mir;
 
@@ -1575,7 +1655,7 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
             }
             self.codegen_stmt_debuginfos(bx, &data.after_last_stmt_debuginfos);
 
-            let merging_succ = self.codegen_terminator(bx, bb, data.terminator());
+            let merging_succ = self.codegen_terminator(bx, bb, &data.terminator);
             if let MergingSucc::False = merging_succ {
                 break;
             }
@@ -1587,7 +1667,7 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
             // Note: we must not have already generated code for the successor.
             // This is implicitly ensured by the reverse postorder traversal,
             // and the assertion explicitly guarantees that.
-            let mut successors = data.terminator().successors();
+            let mut successors = data.terminator.successors();
             let succ = successors.next().unwrap();
             assert!(matches!(self.cached_llbbs[succ], CachedLlbb::None));
             self.cached_llbbs[succ] = CachedLlbb::Skip;
@@ -1595,13 +1675,8 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
         }
     }
 
-    pub(crate) fn codegen_block_as_unreachable(&mut self, bb: mir::BasicBlock) {
-        let llbb = match self.try_llbb(bb) {
-            Some(llbb) => llbb,
-            None => return,
-        };
-        let bx = &mut Bx::build(self.cx, llbb);
-        debug!("codegen_block_as_unreachable({:?})", bb);
+    pub(crate) fn codegen_block_as_unreachable(&mut self, llbb: Bx::BasicBlock) {
+        let mut bx = Bx::build(self.cx, llbb);
         bx.unreachable();
     }
 
@@ -1644,8 +1719,8 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
                 MergingSucc::False
             }
 
-            mir::TerminatorKind::Goto { target } => {
-                helper.funclet_br(self, bx, target, mergeable_succ(), &terminator.attributes)
+            mir::TerminatorKind::Goto { target, ref loop_hint_attrs } => {
+                helper.funclet_br(self, bx, target, mergeable_succ(), loop_hint_attrs)
             }
 
             mir::TerminatorKind::SwitchInt { ref discr, ref targets } => {
@@ -1887,7 +1962,7 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
         let discr_ty = layout.ty.discriminant_ty(bx.tcx());
         let enum_ptr = bx.inbounds_ptradd(base_ptr, bx.const_usize(base_offset.bytes()));
         let operand = OperandRef {
-            val: OperandValue::Ref(PlaceValue::new_sized(enum_ptr, layout.align.abi)),
+            val: OperandValue::Ref(PlaceValue::new_sized(enum_ptr, layout.align)),
             layout,
             move_annotation: None,
         };
@@ -1935,97 +2010,99 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
         lifetime_ends_after_call: &mut Vec<(Bx::Value, Size)>,
     ) {
         match arg.mode {
-            PassMode::Ignore => return,
-            PassMode::Cast { pad_i32: true, .. } => {
-                // Fill padding with undef value, where applicable.
-                llargs.push(bx.const_undef(bx.reg_backend_type(&Reg::i32())));
-            }
+            PassMode::Ignore => {}
+            PassMode::Direct(_) => match op.val {
+                Immediate(v) => llargs.push(v),
+                _ => bug!("codegen_argument: {:?} invalid for direct argument", op),
+            },
             PassMode::Pair(..) => match op.val {
                 Pair(a, b) => {
                     llargs.push(a);
                     llargs.push(b);
-                    return;
                 }
                 _ => bug!("codegen_argument: {:?} invalid for pair argument", op),
             },
-            PassMode::Indirect { attrs: _, meta_attrs: Some(_), on_stack: _ } => match op.val {
-                Ref(PlaceValue { llval: a, llextra: Some(b), .. }) => {
-                    llargs.push(a);
-                    llargs.push(b);
-                    return;
-                }
-                _ => bug!("codegen_argument: {:?} invalid for unsized indirect argument", op),
-            },
-            _ => {}
-        }
-
-        // Force by-ref if we have to load through a cast pointer.
-        let (mut llval, align, by_ref) = match op.val {
-            Immediate(_) | Pair(..) => match arg.mode {
-                PassMode::Indirect { attrs, .. } => {
-                    // Indirect argument may have higher alignment requirements than the type's
-                    // alignment. This can happen, e.g. when passing types with <4 byte alignment
-                    // on the stack on x86.
-                    let required_align = match attrs.pointee_align {
-                        Some(pointee_align) => cmp::max(pointee_align, arg.layout.align.abi),
-                        None => arg.layout.align.abi,
-                    };
-                    let scratch = PlaceValue::alloca(bx, arg.layout.size, required_align);
-                    bx.lifetime_start(scratch.llval, arg.layout.size);
-                    op.store_with_annotation(bx, scratch.with_type(arg.layout));
-                    lifetime_ends_after_call.push((scratch.llval, arg.layout.size));
-                    (scratch.llval, scratch.align, true)
-                }
-                PassMode::Cast { .. } => {
-                    let scratch = PlaceRef::alloca(bx, arg.layout);
-                    op.store_with_annotation(bx, scratch);
-                    (scratch.val.llval, scratch.val.align, true)
-                }
-                PassMode::Direct(_) => (op.immediate(), arg.layout.align.abi, false),
-                PassMode::Ignore | PassMode::Pair(..) => unreachable!("handled above"),
-            },
-            Ref(op_place_val) => match arg.mode {
-                PassMode::Indirect { attrs, on_stack, .. } => {
-                    // For `foo(packed.large_field)`, and types with <4 byte alignment on x86,
-                    // alignment requirements may be higher than the type's alignment, so copy
-                    // to a higher-aligned alloca.
-                    let required_align = match attrs.pointee_align {
-                        Some(pointee_align) => cmp::max(pointee_align, arg.layout.align.abi),
-                        None => arg.layout.align.abi,
-                    };
-                    // Copy to an alloca when the argument is neither by-val nor by-move.
-                    if op_place_val.align < required_align || (!on_stack && !by_move) {
+            PassMode::Indirect { attrs, address_space: _, mode } => {
+                let value = match op.val {
+                    Immediate(_) | Pair(..) => {
+                        // Indirect argument may have higher alignment requirements than the type's
+                        // alignment. This can happen, e.g. when passing types with <4 byte alignment
+                        // on the stack on x86.
+                        let required_align = match attrs.pointee_align {
+                            Some(pointee_align) => cmp::max(pointee_align, arg.layout.align),
+                            None => arg.layout.align,
+                        };
                         let scratch = PlaceValue::alloca(bx, arg.layout.size, required_align);
                         bx.lifetime_start(scratch.llval, arg.layout.size);
                         op.store_with_annotation(bx, scratch.with_type(arg.layout));
                         lifetime_ends_after_call.push((scratch.llval, arg.layout.size));
-                        (scratch.llval, scratch.align, true)
-                    } else {
-                        (op_place_val.llval, op_place_val.align, true)
+                        scratch
                     }
-                }
-                _ => (op_place_val.llval, op_place_val.align, true),
-            },
-            ZeroSized => match arg.mode {
-                PassMode::Indirect { on_stack, .. } => {
-                    if on_stack {
-                        // It doesn't seem like any target can have `byval` ZSTs, so this assert
-                        // is here to replace a would-be untested codepath.
-                        bug!("ZST {op:?} passed on stack with abi {arg:?}");
+                    Ref(op_place_val) => {
+                        if mode == IndirectMode::AmdgpuKernelArg {
+                            bug!("{op:?} passed as amdgpu kernel argument with abi {arg:?}");
+                        }
+                        // For `foo(packed.large_field)`, and types with <4 byte alignment on x86,
+                        // alignment requirements may be higher than the type's alignment, so copy
+                        // to a higher-aligned alloca.
+                        let required_align = match attrs.pointee_align {
+                            Some(pointee_align) => cmp::max(pointee_align, arg.layout.align),
+                            None => arg.layout.align,
+                        };
+                        // Copy to an alloca when the argument is neither by-val nor by-move.
+                        if op_place_val.align < required_align
+                            || (mode == IndirectMode::Pointer && !by_move)
+                        {
+                            let scratch = PlaceValue::alloca(bx, arg.layout.size, required_align);
+                            bx.lifetime_start(scratch.llval, arg.layout.size);
+                            op.store_with_annotation(bx, scratch.with_type(arg.layout));
+                            lifetime_ends_after_call.push((scratch.llval, arg.layout.size));
+                            scratch
+                        } else {
+                            op_place_val
+                        }
                     }
-                    // Though `extern "Rust"` doesn't pass ZSTs, some ABIs pass
-                    // a pointer for `repr(C)` structs even when empty, so get
-                    // one from an `alloca` (which can be left uninitialized).
-                    let scratch = PlaceRef::alloca(bx, arg.layout);
-                    (scratch.val.llval, scratch.val.align, true)
+                    ZeroSized => {
+                        match mode {
+                            IndirectMode::AmdgpuKernelArg => {
+                                bug!("{op:?} passed as amdgpu kernel argument with abi {arg:?}")
+                            }
+                            // It doesn't seem like any target can have `byval` ZSTs, so this assert
+                            // is here to replace a would-be untested codepath.
+                            IndirectMode::OnStack => {
+                                bug!("ZST {op:?} passed on stack with abi {arg:?}")
+                            }
+                            IndirectMode::Pointer => {}
+                        }
+                        // Though `extern "Rust"` doesn't pass ZSTs, some ABIs pass
+                        // a pointer for `repr(C)` structs even when empty, and MIPS64
+                        // unaligned argument padding mechanism does not ignore ZSTs,
+                        // so get one from an `alloca` (which can be left uninitialized).
+                        PlaceRef::alloca(bx, arg.layout).val
+                    }
+                };
+                llargs.push(value.llval);
+            }
+            PassMode::IndirectUnsized { attrs: _, meta_attrs: _ } => match op.val {
+                Ref(PlaceValue { llval: a, llextra: Some(b), .. }) => {
+                    llargs.push(a);
+                    llargs.push(b);
                 }
-                _ => bug!("ZST {op:?} wasn't ignored, but was passed with abi {arg:?}"),
+                _ => bug!("codegen_argument: {:?} invalid for unsized indirect argument", op),
             },
-        };
-
-        if by_ref && !arg.is_indirect() {
-            // Have to load the argument, maybe while casting it.
-            if let PassMode::Cast { cast, pad_i32: _ } = &arg.mode {
+            PassMode::Cast { pad_i32_count, ref cast } => {
+                // Fill padding with undef value, where applicable.
+                let undef = bx.const_undef(bx.type_i32());
+                llargs.extend(std::iter::repeat_n(undef, usize::from(pad_i32_count)));
+                let value = match op.val {
+                    Immediate(_) | Pair(..) => {
+                        let scratch = PlaceRef::alloca(bx, arg.layout);
+                        op.store_with_annotation(bx, scratch);
+                        scratch.val
+                    }
+                    Ref(op_place_val) => op_place_val,
+                    ZeroSized => bug!("ZST {op:?} wasn't ignored, but was passed with abi {arg:?}"),
+                };
                 // The ABI mandates that the value is passed as a different struct representation.
                 // Spill and reload it from the stack to convert from the Rust representation to
                 // the ABI representation.
@@ -2039,14 +2116,14 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
                 //   when passed by value, making it larger.
                 let copy_bytes = cmp::min(cast.unaligned_size(bx).bytes(), arg.layout.size.bytes());
                 // Allocate some scratch space...
-                let llscratch = bx.alloca(scratch_size, scratch_align);
-                bx.lifetime_start(llscratch, scratch_size);
+                let scratch = bx.alloca(scratch_size, scratch_align);
+                bx.lifetime_start(scratch, scratch_size);
                 // ...memcpy the value...
                 bx.memcpy(
-                    llscratch,
+                    scratch,
                     scratch_align,
-                    llval,
-                    align,
+                    value.llval,
+                    value.align,
                     bx.const_usize(copy_bytes),
                     MemFlags::empty(),
                     None,
@@ -2055,35 +2132,14 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
                 // The arguments of an `extern "cmse-nonsecure-call"` function cross the secure
                 // boundary. Clear any padding bytes so information does not leak.
                 if conv == CanonAbi::Arm(ArmCall::CCmseNonSecureCall) {
-                    self.clear_padding_cmse(
-                        bx,
-                        llscratch,
-                        Size::from_bytes(copy_bytes),
-                        arg.layout,
-                    );
+                    self.clear_padding_cmse(bx, scratch, Size::from_bytes(copy_bytes), arg.layout);
                 }
 
                 // ...and then load it with the ABI type.
-                llval = load_cast(bx, cast, llscratch, scratch_align);
-                bx.lifetime_end(llscratch, scratch_size);
-            } else {
-                // We can't use `PlaceRef::load` here because the argument
-                // may have a type we don't treat as immediate, but the ABI
-                // used for this call is passing it by-value. In that case,
-                // the load would just produce `OperandValue::Ref` instead
-                // of the `OperandValue::Immediate` we need for the call.
-                llval = bx.load(bx.backend_type(arg.layout), llval, align);
-                if let BackendRepr::Scalar(scalar) = arg.layout.backend_repr {
-                    if scalar.is_bool() {
-                        bx.range_metadata(llval, WrappingRange { start: 0, end: 1 });
-                    }
-                    // We store bools as `i8` so we need to truncate to `i1`.
-                    llval = bx.to_immediate_scalar(llval, scalar);
-                }
+                llargs.push(load_cast(bx, cast, scratch, scratch_align));
+                bx.lifetime_end(scratch, scratch_size);
             }
         }
-
-        llargs.push(llval);
     }
 
     fn codegen_arguments_untupled(
@@ -2176,7 +2232,7 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
     // FIXME(eddyb) rename this to `eh_pad_for_uncached`.
     fn landing_pad_for_uncached(&mut self, bb: mir::BasicBlock) -> Bx::BasicBlock {
         let llbb = self.llbb(bb);
-        if base::wants_new_eh_instructions(self.cx.sess()) {
+        if base::wants_new_eh_instructions(&self.cx.sess().target) {
             let cleanup_bb = Bx::append_block(self.cx, self.llfn, &format!("funclet_{bb:?}"));
             let mut cleanup_bx = Bx::build(self.cx, cleanup_bb);
             let funclet = cleanup_bx.cleanup_pad(None, &[]);
@@ -2220,7 +2276,7 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
         // what outer catch_pad it is contained in.
         debug_assert!(
             outer_catchpad_bb.is_some()
-                == (base::wants_wasm_eh(self.cx.tcx().sess)
+                == (base::wants_wasm_eh(&self.cx.tcx().sess.target)
                     && reason == UnwindTerminateReason::InCleanup)
         );
 
@@ -2250,7 +2306,7 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
         let funclet;
         let llbb;
         let mut bx;
-        if base::wants_new_eh_instructions(self.cx.sess()) {
+        if base::wants_new_eh_instructions(&self.cx.sess().target) {
             // This is a basic block that we're aborting the program for,
             // notably in an `extern` function. These basic blocks are inserted
             // so that we assert that `extern` functions do indeed not panic,
@@ -2316,7 +2372,7 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
             // The `null` in first argument here is actually a RTTI type
             // descriptor for the C++ personality function, but `catch (...)`
             // has no type so it's null.
-            let args = if base::wants_msvc_seh(self.cx.sess()) {
+            let args = if base::wants_msvc_seh(&self.cx.sess().target) {
                 // This bitmask is a single `HT_IsStdDotDot` flag, which
                 // represents that this is a C++-style `catch (...)` block that
                 // only captures programmatic exceptions, not all SEH
@@ -2355,11 +2411,20 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
         let (fn_abi, fn_ptr, instance) =
             common::build_langcall(&bx, self.mir.span, reason.lang_item());
         if is_call_from_compiler_builtins_to_upstream_monomorphization(bx.tcx(), instance) {
-            bx.abort();
+            bx.abort_immediate();
         } else {
             let fn_ty = bx.fn_decl_backend_type(fn_abi);
 
-            let llret = bx.call(fn_ty, None, Some(fn_abi), fn_ptr, &[], funclet.as_ref(), None);
+            let llret = bx.call(
+                fn_ty,
+                None,
+                Some(fn_abi),
+                fn_ptr,
+                ReturnSlot::Direct,
+                &[],
+                funclet.as_ref(),
+                None,
+            );
             bx.apply_attrs_to_cleanup_callsite(llret);
         }
 
@@ -2374,32 +2439,44 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
     // FIXME(eddyb) rename `llbb` and other `ll`-prefixed things to use a
     // more backend-agnostic prefix such as `cg` (i.e. this would be `cgbb`).
     pub fn llbb(&mut self, bb: mir::BasicBlock) -> Bx::BasicBlock {
-        self.try_llbb(bb).unwrap()
-    }
-
-    /// Like `llbb`, but may fail if the basic block should be skipped.
-    pub(crate) fn try_llbb(&mut self, bb: mir::BasicBlock) -> Option<Bx::BasicBlock> {
         match self.cached_llbbs[bb] {
             CachedLlbb::None => {
                 let llbb = Bx::append_block(self.cx, self.llfn, &format!("{bb:?}"));
                 self.cached_llbbs[bb] = CachedLlbb::Some(llbb);
-                Some(llbb)
+                llbb
             }
-            CachedLlbb::Some(llbb) => Some(llbb),
-            CachedLlbb::Skip => None,
+            CachedLlbb::Some(llbb) => llbb,
+            CachedLlbb::Skip => bug!(),
         }
     }
 
+    // This function is separate from `make_return_place` as `ReturnSlot` should only be constructed
+    // when it will be used for an indirect return (sret) from an actual backend function call.
     fn make_return_dest(
         &mut self,
         bx: &mut Bx,
         dest: mir::Place<'tcx>,
         fn_ret: &ArgAbi<'tcx, Ty<'tcx>>,
-        llargs: &mut Vec<Bx::Value>,
-    ) -> ReturnDest<'tcx, Bx::Value> {
+    ) -> (ReturnDest<'tcx, Bx::Value>, ReturnSlot<Bx::Value>) {
+        let (dest, place) = self.make_return_place(bx, dest, fn_ret);
+        (
+            dest,
+            match place {
+                None => ReturnSlot::Direct,
+                Some(place) => ReturnSlot::Indirect(place.llval),
+            },
+        )
+    }
+
+    fn make_return_place(
+        &mut self,
+        bx: &mut Bx,
+        dest: mir::Place<'tcx>,
+        fn_ret: &ArgAbi<'tcx, Ty<'tcx>>,
+    ) -> (ReturnDest<'tcx, Bx::Value>, Option<PlaceValue<Bx::Value>>) {
         // If the return is ignored, we can just return a do-nothing `ReturnDest`.
         if fn_ret.is_ignore() {
-            return ReturnDest::Nothing;
+            return (ReturnDest::Nothing, None);
         }
         let dest = if let Some(index) = dest.as_local() {
             match self.locals[index] {
@@ -2413,10 +2490,9 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
                         // but the calling convention has an indirect return.
                         let tmp = PlaceRef::alloca(bx, fn_ret.layout);
                         tmp.storage_live(bx);
-                        llargs.push(tmp.val.llval);
-                        ReturnDest::IndirectOperand(tmp, index)
+                        (ReturnDest::IndirectOperand(tmp, index), Some(tmp.val))
                     } else {
-                        ReturnDest::DirectOperand(index)
+                        (ReturnDest::DirectOperand(index), None)
                     };
                 }
                 LocalRef::Operand(_) => {
@@ -2427,7 +2503,7 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
             self.codegen_place(bx, dest.as_ref())
         };
         if fn_ret.is_indirect() {
-            if dest.val.align < dest.layout.align.abi {
+            if dest.val.align < dest.layout.align {
                 // Currently, MIR code generation does not create calls
                 // that store directly to fields of packed structs (in
                 // fact, the calls it creates write only to temps).
@@ -2436,14 +2512,13 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
                 // to create a temporary.
                 span_bug!(self.mir.span, "can't directly store to unaligned value");
             }
-            llargs.push(dest.val.llval);
-            ReturnDest::Nothing
+            (ReturnDest::Nothing, Some(dest.val))
         } else {
-            ReturnDest::Store(dest)
+            (ReturnDest::Store(dest), None)
         }
     }
 
-    // Stores the return value of a function call into it's final location.
+    /// Stores the return value of a function call into it's final location.
     fn store_return(
         &mut self,
         bx: &mut Bx,
@@ -2467,7 +2542,7 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
                 if retags_enabled {
                     op = self.codegen_retag_operand(bx, op, false);
                 }
-                self.overwrite_local(index, LocalRef::Operand(op));
+                self.define_local(index, op);
                 self.debug_introduce_local(bx, index);
             }
             DirectOperand(index) => {
@@ -2485,7 +2560,7 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
                 if retags_enabled {
                     op = self.codegen_retag_operand(bx, op, false);
                 }
-                self.overwrite_local(index, LocalRef::Operand(op));
+                self.define_local(index, op);
                 self.debug_introduce_local(bx, index);
             }
         }
@@ -2510,7 +2585,7 @@ fn load_cast<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>>(
     align: Align,
 ) -> Bx::Value {
     let cast_ty = bx.cast_backend_type(cast);
-    if let Some(offset_from_start) = cast.rest_offset {
+    let value = if let Some(offset_from_start) = cast.rest_offset {
         assert_eq!(cast.prefix.len(), 1);
         assert_eq!(cast.rest.unit.size, cast.rest.total);
         let first_ty = bx.reg_backend_type(&cast.prefix[0]);
@@ -2522,7 +2597,21 @@ fn load_cast<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>>(
         let res = bx.insert_value(res, first, 0);
         bx.insert_value(res, second, 1)
     } else {
-        bx.load(cast_ty, ptr, align)
+        let load_ty = if cast.pass_via_x87_floating_point_stack {
+            match cast.rest.unit.size.bytes() {
+                4 => bx.type_f32(),
+                8 => bx.type_f64(),
+                _ => bug!(),
+            }
+        } else {
+            cast_ty
+        };
+        bx.load(load_ty, ptr, align)
+    };
+    if cast.pass_via_x87_floating_point_stack {
+        bx.x87_lossless_float_to_fp_stack(value, cast.attrs.contains(ArgAttribute::NoUndef))
+    } else {
+        value
     }
 }
 
@@ -2533,6 +2622,20 @@ pub fn store_cast<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>>(
     ptr: Bx::Value,
     align: Align,
 ) {
+    let value = if cast.pass_via_x87_floating_point_stack {
+        let float_type = match cast.rest.unit.size.bytes() {
+            4 => bx.type_f32(),
+            8 => bx.type_f64(),
+            _ => bug!(),
+        };
+        bx.x87_lossless_fp_stack_to_float(
+            value,
+            float_type,
+            cast.attrs.contains(ArgAttribute::NoUndef),
+        )
+    } else {
+        value
+    };
     if let Some(offset_from_start) = cast.rest_offset {
         assert_eq!(cast.prefix.len(), 1);
         assert_eq!(cast.rest.unit.size, cast.rest.total);
@@ -2544,4 +2647,65 @@ pub fn store_cast<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>>(
     } else {
         bx.store(value, ptr, align);
     };
+}
+
+/// This function returns the fields of a Rust struct or tuple for use with
+/// [`store_intrinsic_return_struct`] below. All fields must be scalar or SIMD types. This returns
+/// a [`Vec`] of `(field_type, field_offset)` pairs.
+pub fn intrinsic_return_struct_fields<'tcx, Cx: CodegenMethods<'tcx>>(
+    cx: &Cx,
+    ret_layout: TyAndLayout<'tcx>,
+) -> Vec<(Cx::Type, Size)> {
+    let ret_layout = ret_layout.peel_transparent_wrappers_from_non_1zst(cx);
+    match ret_layout.ty.kind() {
+        ty::Adt(adt_def, _) if adt_def.is_struct() => {}
+        ty::Tuple(_) => {}
+        _ => bug!("invalid intrinsic return type: {ret_layout:?}"),
+    }
+    let fields = (0..ret_layout.fields.count())
+        .map(|i| {
+            let field = ret_layout.field(cx, i);
+            assert!(!field.is_aggregate(), "invalid intrinsic return field: {field:?}");
+            (cx.immediate_backend_type(field), ret_layout.fields.offset(i))
+        })
+        .collect::<Vec<_>>();
+    assert!(fields.len() >= 2, "invalid intrinsic return type: {ret_layout:?}");
+    fields
+}
+
+/// Some LLVM intrinsics return LLVM structs that don't have an equivalent in the Rust type system.
+/// This function allows the fields of a LLVM struct to be stored in the fields of a Rust struct.
+/// The Rust struct's fields can be obtained using [`intrinsic_return_struct_fields`]. `fields` must
+/// be a [`Vec`] of (field_offset, field_value) pairs.
+pub fn store_intrinsic_return_struct<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>>(
+    bx: &mut Bx,
+    ret_layout: TyAndLayout<'tcx>,
+    memory_return_place: Option<PlaceValue<Bx::Value>>,
+    fields: Vec<(Size, Bx::Value)>,
+) -> IntrinsicResult<'tcx, Bx::Value> {
+    match ret_layout.backend_repr {
+        BackendRepr::ScalarPair { a: _, b: _, b_offset } => {
+            let &[(offset0, value0), (offset1, value1)] = fields.as_slice() else {
+                bug!("Invalid fields for ScalarPair: {fields:?}")
+            };
+            assert_ne!(offset0, offset1);
+            assert!(offset0 == Size::ZERO || offset1 == Size::ZERO);
+            assert!(offset0 == b_offset || offset1 == b_offset);
+            let (a, b) = if offset0 < offset1 { (value0, value1) } else { (value1, value0) };
+            IntrinsicResult::Operand(OperandValue::Pair(a, b))
+        }
+        BackendRepr::Memory { sized: true } => {
+            let dest =
+                memory_return_place.expect("BackendRepr::Memory return with no return place");
+            for (offset, value) in fields.into_iter() {
+                let pointer = match offset.bytes() {
+                    0 => dest.llval,
+                    bytes => bx.inbounds_ptradd(dest.llval, bx.const_usize(bytes)),
+                };
+                bx.store(value, pointer, dest.align.restrict_for_offset(offset));
+            }
+            IntrinsicResult::WroteIntoPlace
+        }
+        _ => bug!("unexpected aggregate return layout: {ret_layout:?}"),
+    }
 }

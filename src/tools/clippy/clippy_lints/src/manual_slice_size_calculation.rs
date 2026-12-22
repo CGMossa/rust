@@ -3,12 +3,11 @@ use clippy_utils::diagnostics::span_lint_and_sugg;
 use clippy_utils::msrvs::{self, Msrv};
 use clippy_utils::source::snippet_with_context;
 use clippy_utils::ty::peel_and_count_ty_refs;
-use clippy_utils::{expr_or_init, is_in_const_context, std_or_core, sym};
+use clippy_utils::{expr_or_init, is_in_const_context, sym};
 use rustc_errors::Applicability;
 use rustc_hir::{BinOpKind, Expr, ExprKind};
-use rustc_lint::{LateContext, LateLintPass};
+use rustc_lint::{LateContext, LateLintPass, impl_lint_pass, std_or_core};
 use rustc_middle::ty;
-use rustc_session::impl_lint_pass;
 
 declare_clippy_lint! {
     /// ### What it does
@@ -47,7 +46,7 @@ pub struct ManualSliceSizeCalculation {
 
 impl ManualSliceSizeCalculation {
     pub fn new(conf: &Conf) -> Self {
-        Self { msrv: conf.msrv }
+        Self { msrv: conf.msrv.into() }
     }
 }
 
@@ -112,7 +111,7 @@ fn simplify_half<'tcx>(
         && cx.tcx.is_diagnostic_item(sym::mem_size_of, def_id)
         && let Some(ty2) = cx.typeck_results().node_args(func.hir_id).types().next()
         // T1 == T2?
-        && *ty1 == ty2
+        && ty1 == ty2
     {
         Some((receiver, refs_count))
     } else {

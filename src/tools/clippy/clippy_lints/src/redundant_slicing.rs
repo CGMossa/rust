@@ -1,15 +1,14 @@
 use clippy_utils::diagnostics::span_lint_and_then;
 use clippy_utils::get_parent_expr;
-use clippy_utils::res::MaybeDef;
 use clippy_utils::source::snippet_with_context;
 use clippy_utils::ty::peel_and_count_ty_refs;
-use rustc_ast::util::parser::ExprPrecedence;
+use rustc_ast::parser::ExprPrecedence;
+use rustc_attr_ir::lang_items::LangItem;
 use rustc_errors::Applicability;
-use rustc_hir::{BorrowKind, Expr, ExprKind, LangItem, Mutability};
-use rustc_lint::{LateContext, LateLintPass, Lint};
+use rustc_hir::{BorrowKind, Expr, ExprKind, Mutability};
+use rustc_lint::{LateContext, LateLintPass, Lint, declare_lint_pass};
 use rustc_middle::ty::adjustment::{Adjust, AutoBorrow, AutoBorrowMutability};
 use rustc_middle::ty::{self, GenericArg, Ty, Unnormalized};
-use rustc_session::declare_lint_pass;
 
 declare_clippy_lint! {
     /// ### What it does
@@ -84,7 +83,7 @@ impl<'tcx> LateLintPass<'tcx> for RedundantSlicing {
             && cx
                 .typeck_results()
                 .expr_ty_adjusted(range)
-                .is_lang_item(cx, LangItem::RangeFull)
+                .is_lang_item(cx.tcx, LangItem::RangeFull)
         {
             let (expr_ty, expr_ref_count, _) = peel_and_count_ty_refs(cx.typeck_results().expr_ty(expr));
             let (indexed_ty, indexed_ref_count, _) = peel_and_count_ty_refs(cx.typeck_results().expr_ty(indexed));

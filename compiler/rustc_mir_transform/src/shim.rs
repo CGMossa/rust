@@ -1,10 +1,10 @@
 use std::{assert_matches, fmt, iter};
 
 use rustc_abi::{ExternAbi, FIRST_VARIANT, FieldIdx, VariantIdx};
-use rustc_data_structures::thin_vec::ThinVec;
+use rustc_attr_ir::lang_items::LangItem;
+use rustc_data_structures::thin_vec::{ThinVec, thin_vec};
 use rustc_hir as hir;
 use rustc_hir::def_id::DefId;
-use rustc_hir::lang_items::LangItem;
 use rustc_index::{Idx, IndexVec};
 use rustc_middle::mir::visit::{MutVisitor, PlaceContext};
 use rustc_middle::mir::*;
@@ -12,8 +12,7 @@ use rustc_middle::query::Providers;
 use rustc_middle::ty::{
     self, CoroutineArgs, CoroutineArgsExt, EarlyBinder, GenericArgs, Ty, TyCtxt, Unnormalized,
 };
-use rustc_middle::{bug, span_bug};
-use rustc_span::{DUMMY_SP, Span, Spanned, dummy_spanned};
+use rustc_span::{DUMMY_SP, Span, Spanned, bug, dummy_spanned, span_bug};
 use tracing::{debug, instrument};
 
 use crate::deref_separator::deref_finder;
@@ -28,7 +27,7 @@ use crate::{
 mod async_destructor_ctor;
 
 pub(super) fn provide(providers: &mut Providers) {
-    providers.mir_shims = make_shim;
+    providers.mir_shims = |tcx, shim| tcx.arena.alloc(make_shim(tcx, shim));
 }
 
 fn make_shim<'tcx>(tcx: TyCtxt<'tcx>, shim: ty::ShimKind<'tcx>) -> Body<'tcx> {
@@ -81,10 +80,10 @@ fn make_shim<'tcx>(tcx: TyCtxt<'tcx>, shim: ty::ShimKind<'tcx>) -> Body<'tcx> {
         ty::ShimKind::DropGlue(def_id, ty) => {
             // FIXME(#91576): Drop shims for coroutines aren't subject to the MIR passes at the end
             // of this function. Is this intentional?
-            if let Some(&ty::Coroutine(coroutine_def_id, args)) = ty.map(Ty::kind) {
+            if let Some(ty::Coroutine(coroutine_def_id, args)) = ty.map(Ty::kind) {
                 let coroutine_body = tcx.optimized_mir(coroutine_def_id);
 
-                let ty::Coroutine(_, id_args) = *tcx.type_of(coroutine_def_id).skip_binder().kind()
+                let ty::Coroutine(_, id_args) = tcx.type_of(coroutine_def_id).skip_binder().kind()
                 else {
                     bug!()
                 };
@@ -124,11 +123,21 @@ fn make_shim<'tcx>(tcx: TyCtxt<'tcx>, shim: ty::ShimKind<'tcx>) -> Body<'tcx> {
                 return body;
             }
 
-            build_drop_shim(tcx, def_id, ty, ty::TypingEnv::post_analysis(tcx, def_id))
+            let ty::PseudoCanonicalInput { typing_env, value: ty } =
+                ty::TypingEnv::post_analysis_invalidating_rigid_aliases(tcx, def_id, ty);
+            // We intentionally don't normalize ty here. Any generic parameters it mentions
+            // belong to the caller, not to drop_glue, so typing_env cannot normalize its
+            // aliases. The caller normalizes the shim body in its own env instead.
+            build_drop_shim(tcx, def_id, ty.skip_normalization(), typing_env)
         }
         ty::ShimKind::ThreadLocal(..) => build_thread_local_shim(tcx, shim),
         ty::ShimKind::Clone(def_id, ty) => build_clone_shim(tcx, def_id, ty),
-        ty::ShimKind::FnPtrAddr(def_id, ty) => build_fn_ptr_addr_shim(tcx, def_id, ty),
+        ty::ShimKind::FnAddrAsPtr(def_id, ty) => build_fn_addr_as_ptr_shim(tcx, def_id, ty),
+        ty::ShimKind::FnPtrFromPtr(def_id, ty) => build_fn_ptr_from_ptr_shim(tcx, def_id, ty),
+        ty::ShimKind::FnStaticInstance(def_id, ty) => {
+            build_fn_static_instance_shim(tcx, def_id, ty)
+        }
+        ty::ShimKind::FnStaticAsPtr(def_id, ty) => build_fn_static_as_fn_shim(tcx, def_id, ty),
         ty::ShimKind::FutureDropPoll(def_id, proxy_ty, impl_ty) => {
             let mut body =
                 async_destructor_ctor::build_future_drop_poll_shim(tcx, def_id, proxy_ty, impl_ty);
@@ -279,16 +288,20 @@ pub fn build_drop_shim<'tcx>(
 
     let return_block = BasicBlock::new(1);
     let mut blocks = IndexVec::with_capacity(2);
-    let block = |blocks: &mut IndexVec<_, _>, kind| {
-        blocks.push(BasicBlockData::new(
-            Some(Terminator { source_info, kind, attributes: ThinVec::new() }),
-            false,
-        ))
+    let block = |blocks: &mut IndexVec<_, _>, kind| -> BasicBlock {
+        blocks.push(BasicBlockData::new(Terminator { source_info, kind }, false))
     };
     if ty.is_some() {
-        block(&mut blocks, TerminatorKind::Goto { target: return_block });
+        block(&mut blocks, TerminatorKind::goto(return_block));
     }
-    block(&mut blocks, TerminatorKind::Return);
+    let ret = block(&mut blocks, TerminatorKind::Return);
+    blocks[ret].statements.push(Statement::new(
+        source_info,
+        StatementKind::Assign(Box::new((
+            Place::return_place(),
+            Rvalue::Use(Operand::zero_sized_constant(tcx.types.unit, span), WithRetag::Yes),
+        ))),
+    ));
 
     let source = MirSource::from_shim(ty::ShimKind::DropGlue(def_id, ty));
     let mut body =
@@ -300,7 +313,7 @@ pub fn build_drop_shim<'tcx>(
 
     let dropee_ptr = Place::from(Local::arg(0));
 
-    if let ty::Array(ety, _len) = *ty.kind() {
+    if let ty::Array(ety, _len) = ty.kind() {
         // Don't write out the elaboration for each array type.
         // Instead, just delegate to the slice version.
         let slice_ty = Ty::new_slice(tcx, ety);
@@ -322,7 +335,7 @@ pub fn build_drop_shim<'tcx>(
                 ),
             ))),
         ));
-        start.terminator = Some(Terminator {
+        start.terminator = Terminator {
             source_info,
             kind: TerminatorKind::Call {
                 func: Operand::function_handle(
@@ -338,8 +351,7 @@ pub fn build_drop_shim<'tcx>(
                 call_source: CallSource::Misc,
                 fn_span: span,
             },
-            attributes: ThinVec::new(),
-        });
+        };
     } else {
         let patch = {
             let mut elaborator = DropShimElaborator {
@@ -400,6 +412,8 @@ fn new_body<'tcx>(
     );
     // Shims do not directly mention any consts.
     body.set_required_consts(Vec::new());
+    // We don't do any analysis on shims.
+    body.phase = MirPhase::Runtime(RuntimePhase::Initial);
     body
 }
 
@@ -484,14 +498,14 @@ fn build_thread_local_shim<'tcx>(tcx: TyCtxt<'tcx>, shim: ty::ShimKind<'tcx>) ->
     let source_info = SourceInfo::outermost(span);
 
     let blocks = IndexVec::from_raw(vec![BasicBlockData::new_stmts(
-        vec![Statement::new(
+        thin_vec![Statement::new(
             source_info,
             StatementKind::Assign(Box::new((
                 Place::return_place(),
                 Rvalue::ThreadLocalRef(def_id),
             ))),
         )],
-        Some(Terminator { source_info, kind: TerminatorKind::Return, attributes: ThinVec::new() }),
+        Terminator { source_info, kind: TerminatorKind::Return },
         false,
     )]);
 
@@ -521,8 +535,8 @@ fn build_clone_shim<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId, self_ty: Ty<'tcx>) -
         }
         ty::Tuple(..) => builder.tuple_like_shim(dest, src, self_ty.tuple_fields()),
         ty::Coroutine(coroutine_def_id, args) => {
-            assert_eq!(tcx.coroutine_movability(*coroutine_def_id), hir::Movability::Movable);
-            builder.coroutine_shim(dest, src, *coroutine_def_id, args.as_coroutine())
+            assert_eq!(tcx.coroutine_movability(coroutine_def_id), hir::Movability::Movable);
+            builder.coroutine_shim(dest, src, coroutine_def_id, args.as_coroutine())
         }
         _ => bug!("clone shim for `{:?}` which is not `Copy` and is not an aggregate", self_ty),
     };
@@ -570,14 +584,14 @@ impl<'tcx> CloneShimBuilder<'tcx> {
 
     fn block(
         &mut self,
-        statements: Vec<Statement<'tcx>>,
+        statements: ThinVec<Statement<'tcx>>,
         kind: TerminatorKind<'tcx>,
         is_cleanup: bool,
     ) -> BasicBlock {
         let source_info = self.source_info();
         self.blocks.push(BasicBlockData::new_stmts(
             statements,
-            Some(Terminator { source_info, kind, attributes: ThinVec::new() }),
+            Terminator { source_info, kind },
             is_cleanup,
         ))
     }
@@ -600,7 +614,7 @@ impl<'tcx> CloneShimBuilder<'tcx> {
             Place::return_place(),
             Rvalue::Use(Operand::Copy(rcvr), WithRetag::Yes),
         ))));
-        self.block(vec![ret_statement], TerminatorKind::Return, false);
+        self.block(thin_vec![ret_statement], TerminatorKind::Return, false);
     }
 
     fn make_place(&mut self, mutability: Mutability, ty: Ty<'tcx>) -> Place<'tcx> {
@@ -641,7 +655,7 @@ impl<'tcx> CloneShimBuilder<'tcx> {
 
         // `let loc = Clone::clone(ref_loc);`
         self.block(
-            vec![statement],
+            thin_vec![statement],
             TerminatorKind::Call {
                 func,
                 args: [Spanned { node: Operand::Move(ref_loc), span: DUMMY_SP }].into(),
@@ -687,7 +701,7 @@ impl<'tcx> CloneShimBuilder<'tcx> {
             let next_block = self.block_index_offset(2);
             self.make_clone_call(dest_field, src_field, ity, next_block, unwind);
             self.block(
-                vec![],
+                thin_vec![],
                 TerminatorKind::Drop {
                     place: dest_field,
                     target: unwind,
@@ -700,17 +714,25 @@ impl<'tcx> CloneShimBuilder<'tcx> {
             unwind = next_unwind;
         }
         // If all clones succeed then we end up here.
-        self.block(vec![], TerminatorKind::Goto { target }, false);
+        self.block(thin_vec![], TerminatorKind::goto(target), false);
         unwind
     }
 
-    fn tuple_like_shim<I>(&mut self, dest: Place<'tcx>, src: Place<'tcx>, tys: I)
-    where
-        I: IntoIterator<Item = Ty<'tcx>>,
-    {
-        self.block(vec![], TerminatorKind::Goto { target: self.block_index_offset(3) }, false);
-        let unwind = self.block(vec![], TerminatorKind::UnwindResume, true);
-        let target = self.block(vec![], TerminatorKind::Return, false);
+    fn tuple_like_shim(
+        &mut self,
+        dest: Place<'tcx>,
+        src: Place<'tcx>,
+        tys: &'tcx ty::List<Ty<'tcx>>,
+    ) {
+        if tys.is_empty() {
+            // With no fields to clone, initialize the return local directly.
+            self.copy_shim();
+            return;
+        }
+
+        self.block(thin_vec![], TerminatorKind::goto(self.block_index_offset(3)), false);
+        let unwind = self.block(thin_vec![], TerminatorKind::UnwindResume, true);
+        let target = self.block(thin_vec![], TerminatorKind::Return, false);
 
         let _final_cleanup_block = self.clone_fields(dest, src, target, unwind, tys);
     }
@@ -722,13 +744,13 @@ impl<'tcx> CloneShimBuilder<'tcx> {
         coroutine_def_id: DefId,
         args: CoroutineArgs<TyCtxt<'tcx>>,
     ) {
-        self.block(vec![], TerminatorKind::Goto { target: self.block_index_offset(3) }, false);
-        let unwind = self.block(vec![], TerminatorKind::UnwindResume, true);
+        self.block(thin_vec![], TerminatorKind::goto(self.block_index_offset(3)), false);
+        let unwind = self.block(thin_vec![], TerminatorKind::UnwindResume, true);
         // This will get overwritten with a switch once we know the target blocks
-        let switch = self.block(vec![], TerminatorKind::Unreachable, false);
+        let switch = self.block(thin_vec![], TerminatorKind::Unreachable, false);
         let unwind = self.clone_fields(dest, src, switch, unwind, args.upvar_tys());
-        let target = self.block(vec![], TerminatorKind::Return, false);
-        let unreachable = self.block(vec![], TerminatorKind::Unreachable, false);
+        let target = self.block(thin_vec![], TerminatorKind::Return, false);
+        let unreachable = self.block(thin_vec![], TerminatorKind::Unreachable, false);
         let mut cases = Vec::with_capacity(args.state_tys(coroutine_def_id, self.tcx).count());
         for (index, state_tys) in args.state_tys(coroutine_def_id, self.tcx).enumerate() {
             let variant_index = VariantIdx::new(index);
@@ -736,11 +758,11 @@ impl<'tcx> CloneShimBuilder<'tcx> {
             let src = self.tcx.mk_place_downcast_unnamed(src, variant_index);
             let clone_block = self.block_index_offset(1);
             let start_block = self.block(
-                vec![self.make_statement(StatementKind::SetDiscriminant {
+                thin_vec![self.make_statement(StatementKind::SetDiscriminant {
                     place: Box::new(Place::return_place()),
                     variant_index,
                 })],
-                TerminatorKind::Goto { target: clone_block },
+                TerminatorKind::goto(clone_block),
                 false,
             );
             cases.push((index as u128, start_block));
@@ -750,16 +772,13 @@ impl<'tcx> CloneShimBuilder<'tcx> {
         let temp = self.make_place(Mutability::Mut, discr_ty);
         let rvalue = Rvalue::Discriminant(src);
         let statement = self.make_statement(StatementKind::Assign(Box::new((temp, rvalue))));
-        match &mut self.blocks[switch] {
-            BasicBlockData { statements, terminator: Some(Terminator { kind, .. }), .. } => {
-                statements.push(statement);
-                *kind = TerminatorKind::SwitchInt {
-                    discr: Operand::Move(temp),
-                    targets: SwitchTargets::new(cases.into_iter(), unreachable),
-                };
-            }
-            BasicBlockData { terminator: None, .. } => unreachable!(),
-        }
+
+        let block = &mut self.blocks[switch];
+        block.statements.push(statement);
+        block.terminator.kind = TerminatorKind::SwitchInt {
+            discr: Operand::Move(temp),
+            targets: SwitchTargets::new(cases.into_iter(), unreachable),
+        };
     }
 }
 
@@ -851,7 +870,7 @@ fn build_call_shim<'tcx>(
         assert!(rcvr_adjustment.is_some());
         Place::from(Local::arg(0))
     };
-    let mut statements = vec![];
+    let mut statements = thin_vec![];
 
     let rcvr = rcvr_adjustment.map(|rcvr_adjustment| match rcvr_adjustment {
         Adjustment::Identity => Operand::Move(rcvr_place()),
@@ -923,7 +942,7 @@ fn build_call_shim<'tcx>(
     let block = |blocks: &mut IndexVec<_, _>, statements, kind, is_cleanup| {
         blocks.push(BasicBlockData::new_stmts(
             statements,
-            Some(Terminator { source_info, kind, attributes: ThinVec::new() }),
+            Terminator { source_info, kind },
             is_cleanup,
         ))
     };
@@ -953,7 +972,7 @@ fn build_call_shim<'tcx>(
         // BB #1 - drop for Self
         block(
             &mut blocks,
-            vec![],
+            thin_vec![],
             TerminatorKind::Drop {
                 place: rcvr_place(),
                 target: BasicBlock::new(2),
@@ -965,13 +984,13 @@ fn build_call_shim<'tcx>(
         );
     }
     // BB #1/#2 - return
-    let stmts = vec![];
+    let stmts = thin_vec![];
     block(&mut blocks, stmts, TerminatorKind::Return, false);
     if let Some(Adjustment::RefMut) = rcvr_adjustment {
         // BB #3 - drop if closure panics
         block(
             &mut blocks,
-            vec![],
+            thin_vec![],
             TerminatorKind::Drop {
                 place: rcvr_place(),
                 target: BasicBlock::new(4),
@@ -983,7 +1002,7 @@ fn build_call_shim<'tcx>(
         );
 
         // BB #4 - resume
-        block(&mut blocks, vec![], TerminatorKind::UnwindResume, true);
+        block(&mut blocks, thin_vec![], TerminatorKind::UnwindResume, true);
     }
 
     let mut body =
@@ -999,7 +1018,7 @@ fn build_call_shim<'tcx>(
 pub(super) fn build_adt_ctor(tcx: TyCtxt<'_>, ctor_id: DefId) -> Body<'_> {
     debug_assert!(tcx.is_constructor(ctor_id));
 
-    let typing_env = ty::TypingEnv::post_analysis(tcx, ctor_id);
+    let typing_env = ty::TypingEnv::post_analysis_no_rigid_aliases(tcx, ctor_id);
 
     // Normalize the sig.
     let sig = tcx
@@ -1049,8 +1068,8 @@ pub(super) fn build_adt_ctor(tcx: TyCtxt<'_>, ctor_id: DefId) -> Body<'_> {
     );
 
     let start_block = BasicBlockData::new_stmts(
-        vec![statement],
-        Some(Terminator { source_info, kind: TerminatorKind::Return, attributes: ThinVec::new() }),
+        thin_vec![statement],
+        Terminator { source_info, kind: TerminatorKind::Return },
         false,
     );
 
@@ -1080,40 +1099,224 @@ pub(super) fn build_adt_ctor(tcx: TyCtxt<'_>, ctor_id: DefId) -> Body<'_> {
 
 /// ```ignore (pseudo-impl)
 /// impl FnPtr for fn(u32) {
-///     fn addr(self) -> usize {
-///         self as usize
+///     fn addr(self) -> NonNull<Code> {
+///         unsafe { transmute(self as *const ())}
 ///     }
 /// }
 /// ```
-fn build_fn_ptr_addr_shim<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId, self_ty: Ty<'tcx>) -> Body<'tcx> {
-    assert_matches!(self_ty.kind(), ty::FnPtr(..), "expected fn ptr, found {self_ty}");
+fn build_fn_addr_as_ptr_shim<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    def_id: DefId,
+    self_ty: Ty<'tcx>,
+) -> Body<'tcx> {
     let span = tcx.def_span(def_id);
+    let nonnull_did = tcx.require_lang_item(LangItem::NonNull, span);
+    let code_did = tcx.require_lang_item(LangItem::Code, span);
+    let nonnull_ty = tcx
+        .type_of(nonnull_did)
+        .instantiate(
+            tcx,
+            &[ty::GenericArg::from(tcx.type_of(code_did).instantiate_identity().skip_norm_wip())],
+        )
+        .skip_norm_wip();
+
     let Some(sig) =
         tcx.fn_sig(def_id).instantiate(tcx, &[self_ty.into()]).skip_norm_wip().no_bound_vars()
     else {
-        span_bug!(span, "FnPtr::addr with bound vars for `{self_ty}`");
+        span_bug!(span, "FnAddr::as_ptr with bound vars for `{self_ty}`");
+    };
+    let mut locals = local_decls_for_sig(&sig, span);
+
+    let source_info = SourceInfo::outermost(span);
+
+    let mut statements = thin_vec![];
+
+    let fn_ptr = match self_ty.kind() {
+        ty::FnDef(..) | ty::Closure(..) => {
+            let (fn_sig, coercion) = match self_ty.kind() {
+                ty::FnDef(..) => {
+                    let sig = self_ty.fn_sig(tcx);
+                    (sig, ty::adjustment::PointerCoercion::ReifyFnPointer(sig.safety()))
+                }
+                ty::Closure(_, args) => {
+                    let closure_sig = args.as_closure().sig();
+                    let sig = tcx.signature_unclosure(closure_sig, closure_sig.safety());
+                    (sig, ty::adjustment::PointerCoercion::ClosureFnPointer(sig.safety()))
+                }
+                _ => unreachable!(),
+            };
+
+            let fn_ptr_ty = Ty::new_fn_ptr(tcx, fn_sig);
+            let fn_ptr =
+                Place::from(locals.push(LocalDecl::with_source_info(fn_ptr_ty, source_info)));
+
+            statements.push(Statement::new(
+                source_info,
+                StatementKind::Assign(Box::new((
+                    fn_ptr,
+                    Rvalue::Cast(
+                        CastKind::PointerCoercion(coercion, CoercionSource::Implicit),
+                        Operand::Move(Place::from(Local::arg(0))),
+                        fn_ptr_ty,
+                    ),
+                ))),
+            ));
+
+            fn_ptr
+        }
+        ty::FnPtr(..) => Place::from(Local::arg(0)),
+        _ => span_bug!(span, "FnAddr::as_ptr with non function type `{self_ty}`"),
+    };
+
+    // FIXME: use `expose_provenance` once we figure out whether function pointers have meaningful
+    // provenance.
+    let raw_unit_ptr = Ty::new_imm_ptr(tcx, tcx.types.unit);
+    let cast_to_raw_rvalue =
+        Rvalue::Cast(CastKind::FnPtrToPtr, Operand::Move(fn_ptr), raw_unit_ptr);
+
+    let raw_ptr = locals.push(LocalDecl::with_source_info(raw_unit_ptr, source_info)).into();
+    statements.push(Statement::new(
+        source_info,
+        StatementKind::Assign(Box::new((raw_ptr, cast_to_raw_rvalue))),
+    ));
+
+    let transmute_to_nonnull =
+        Rvalue::Cast(CastKind::Transmute, Operand::Move(Place::from(raw_ptr)), nonnull_ty);
+    statements.push(Statement::new(
+        source_info,
+        StatementKind::Assign(Box::new((Place::return_place(), transmute_to_nonnull))),
+    ));
+
+    let start_block = BasicBlockData::new_stmts(
+        statements,
+        Terminator { source_info, kind: TerminatorKind::Return },
+        false,
+    );
+    let source = MirSource::from_shim(ty::ShimKind::FnAddrAsPtr(def_id, self_ty));
+    new_body(source, IndexVec::from_elem_n(start_block, 1), locals, sig.inputs().len(), span)
+}
+
+fn build_fn_static_instance_shim<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    def_id: DefId,
+    self_ty: Ty<'tcx>,
+) -> Body<'tcx> {
+    assert_matches!(
+        self_ty.kind(),
+        ty::FnDef(..) | ty::Closure(..),
+        "expected function def or closure, found {self_ty}"
+    );
+
+    let span = tcx.def_span(def_id);
+    let source_info = SourceInfo::outermost(span);
+    let statement = Statement::new(
+        source_info,
+        StatementKind::Assign(Box::new((
+            Place::return_place(),
+            Rvalue::Use(Operand::zero_sized_constant(self_ty, span), WithRetag::No),
+        ))),
+    );
+    let block = BasicBlockData::new_stmts(
+        thin_vec![statement],
+        Terminator { source_info, kind: TerminatorKind::Return },
+        false,
+    );
+
+    new_body(
+        MirSource::from_shim(ty::ShimKind::FnStaticInstance(def_id, self_ty)),
+        IndexVec::from_elem_n(block, 1),
+        IndexVec::from_elem_n(LocalDecl::new(self_ty, span), 1),
+        0,
+        span,
+    )
+}
+
+fn build_fn_static_as_fn_shim<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    def_id: DefId,
+    self_ty: Ty<'tcx>,
+) -> Body<'tcx> {
+    let span = tcx.def_span(def_id);
+    let source_info = SourceInfo::outermost(span);
+
+    let Some(sig) =
+        tcx.fn_sig(def_id).instantiate(tcx, &[self_ty.into()]).skip_norm_wip().no_bound_vars()
+    else {
+        span_bug!(span, "FnStatic::as_fn with bound vars for `{self_ty}`");
+    };
+
+    let (fn_sig, coercion) = match self_ty.kind() {
+        ty::FnDef(..) => {
+            let sig = self_ty.fn_sig(tcx);
+            (sig, ty::adjustment::PointerCoercion::ReifyFnPointer(sig.safety()))
+        }
+        ty::Closure(_, args) => {
+            let closure_sig = args.as_closure().sig();
+            let sig = tcx.signature_unclosure(closure_sig, closure_sig.safety());
+            (sig, ty::adjustment::PointerCoercion::ClosureFnPointer(sig.safety()))
+        }
+        _ => span_bug!(span, "FnStatic::as_fn with non function type `{self_ty}`"),
+    };
+
+    let statement = Statement::new(
+        source_info,
+        StatementKind::Assign(Box::new((
+            Place::return_place(),
+            Rvalue::Cast(
+                CastKind::PointerCoercion(coercion, CoercionSource::Implicit),
+                Operand::Move(Place::from(Local::arg(0))),
+                Ty::new_fn_ptr(tcx, fn_sig),
+            ),
+        ))),
+    );
+
+    let block = BasicBlockData::new_stmts(
+        thin_vec![statement],
+        Terminator { source_info, kind: TerminatorKind::Return },
+        false,
+    );
+
+    new_body(
+        MirSource::from_shim(ty::ShimKind::FnStaticAsPtr(def_id, self_ty)),
+        IndexVec::from_elem_n(block, 1),
+        local_decls_for_sig(&sig, span),
+        sig.inputs().len(),
+        span,
+    )
+}
+
+fn build_fn_ptr_from_ptr_shim<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    def_id: DefId,
+    self_ty: Ty<'tcx>,
+) -> Body<'tcx> {
+    assert_matches!(self_ty.kind(), ty::FnPtr(..), "expected fn ptr, found {self_ty}");
+
+    let span = tcx.def_span(def_id);
+
+    let Some(sig) =
+        tcx.fn_sig(def_id).instantiate(tcx, &[self_ty.into()]).skip_norm_wip().no_bound_vars()
+    else {
+        span_bug!(span, "FnPtr::as_ptr with bound vars for `{self_ty}`");
     };
     let locals = local_decls_for_sig(&sig, span);
 
     let source_info = SourceInfo::outermost(span);
-    // FIXME: use `expose_provenance` once we figure out whether function pointers have meaningful
-    // provenance.
-    let rvalue = Rvalue::Cast(
-        CastKind::FnPtrToPtr,
-        Operand::Move(Place::from(Local::arg(0))),
-        Ty::new_imm_ptr(tcx, tcx.types.unit),
-    );
-    let stmt = Statement::new(
+
+    let mut statements = thin_vec![];
+    let transmute_to_self =
+        Rvalue::Cast(CastKind::Transmute, Operand::Move(Place::from(Local::arg(0))), self_ty);
+    statements.push(Statement::new(
         source_info,
-        StatementKind::Assign(Box::new((Place::return_place(), rvalue))),
-    );
-    let statements = vec![stmt];
+        StatementKind::Assign(Box::new((Place::return_place(), transmute_to_self))),
+    ));
+
     let start_block = BasicBlockData::new_stmts(
         statements,
-        Some(Terminator { source_info, kind: TerminatorKind::Return, attributes: ThinVec::new() }),
+        Terminator { source_info, kind: TerminatorKind::Return },
         false,
     );
-    let source = MirSource::from_shim(ty::ShimKind::FnPtrAddr(def_id, self_ty));
+    let source = MirSource::from_shim(ty::ShimKind::FnPtrFromPtr(def_id, self_ty));
     new_body(source, IndexVec::from_elem_n(start_block, 1), locals, sig.inputs().len(), span)
 }
 
@@ -1124,7 +1327,7 @@ fn build_construct_coroutine_by_move_shim<'tcx>(
 ) -> Body<'tcx> {
     let mut self_ty = tcx.type_of(coroutine_closure_def_id).instantiate_identity().skip_norm_wip();
     let mut self_local: Place<'tcx> = Local::arg(0).into();
-    let ty::CoroutineClosure(_, args) = *self_ty.kind() else {
+    let ty::CoroutineClosure(_, args) = self_ty.kind() else {
         bug!();
     };
 
@@ -1154,7 +1357,7 @@ fn build_construct_coroutine_by_move_shim<'tcx>(
         )
     });
     let sig = tcx.liberate_late_bound_regions(coroutine_closure_def_id, poly_sig);
-    let ty::Coroutine(coroutine_def_id, coroutine_args) = *sig.output().kind() else {
+    let ty::Coroutine(coroutine_def_id, coroutine_args) = sig.output().kind() else {
         bug!();
     };
 
@@ -1205,10 +1408,10 @@ fn build_construct_coroutine_by_move_shim<'tcx>(
         source_info,
         StatementKind::Assign(Box::new((Place::return_place(), rvalue))),
     );
-    let statements = vec![stmt];
+    let statements = thin_vec![stmt];
     let start_block = BasicBlockData::new_stmts(
         statements,
-        Some(Terminator { source_info, kind: TerminatorKind::Return, attributes: ThinVec::new() }),
+        Terminator { source_info, kind: TerminatorKind::Return },
         false,
     );
 

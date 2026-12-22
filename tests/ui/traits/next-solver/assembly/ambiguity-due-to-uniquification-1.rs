@@ -13,5 +13,5 @@ trait D<C, E>: B<C> + B<E> {
 impl<C, E> D<C, E> for () {}
 fn main() {
     (&() as &dyn D<&(), &()>).f()
-    //[next]~^ ERROR type annotations needed: cannot satisfy `dyn D<&(), &()>: B<&()>`
+    //[next]~^ ERROR: type annotations needed: cannot satisfy `dyn D<&(), &()>: B<&()>`
 }

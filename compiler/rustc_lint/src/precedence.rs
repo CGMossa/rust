@@ -1,8 +1,8 @@
 use rustc_ast::token::LitKind;
 use rustc_ast::{Expr, ExprKind, MethodCall, UnOp};
-use rustc_session::{declare_lint, declare_lint_pass};
+use rustc_lint_defs::{declare_lint, declare_lint_pass};
 
-use crate::lints::{
+use crate::diagnostics::{
     AmbiguousNegativeLiteralsCurrentBehaviorSuggestion, AmbiguousNegativeLiteralsDiag,
     AmbiguousNegativeLiteralsNegativeLiteralSuggestion,
 };
@@ -30,7 +30,7 @@ declare_lint! {
     pub AMBIGUOUS_NEGATIVE_LITERALS,
     Allow,
     "ambiguous negative literals operations",
-    report_in_external_macro
+    report_in_external_macro,
 }
 
 declare_lint_pass!(Precedence => [AMBIGUOUS_NEGATIVE_LITERALS]);

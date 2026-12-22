@@ -14,4 +14,13 @@ fn main() {
     /// line2
     /// line3
     foo!();
+
+    #[doc = {
+        let a = 1;
+        let b = 1;
+        let sum = a + b;
+        assert_eq!(sum, 2);
+    }]
+    //~^^^^^^ ERROR attribute value must be a literal
+    foo!();
 }

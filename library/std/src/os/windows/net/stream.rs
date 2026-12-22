@@ -1,4 +1,6 @@
-#![unstable(feature = "windows_unix_domain_sockets", issue = "150487")]
+#![stable(feature = "windows_unix_domain_sockets", since = "CURRENT_RUSTC_VERSION")]
+
+use crate::macros::rustdoc_skip_body;
 use crate::net::Shutdown;
 use crate::os::windows::io::{
     AsRawSocket, AsSocket, BorrowedSocket, FromRawSocket, IntoRawSocket, RawSocket,
@@ -21,8 +23,8 @@ use crate::{fmt, io};
 ///
 /// # Examples
 ///
-/// ```no_run
-/// #![feature(windows_unix_domain_sockets)]
+#[cfg_attr(windows, doc = "```no_run")]
+#[cfg_attr(not(windows), doc = "```ignore (needs windows)")]
 /// use std::os::windows::net::UnixStream;
 /// use std::io::prelude::*;
 ///
@@ -35,7 +37,9 @@ use crate::{fmt, io};
 ///     Ok(())
 /// }
 /// ```
+#[stable(feature = "windows_unix_domain_sockets", since = "CURRENT_RUSTC_VERSION")]
 pub struct UnixStream(pub(super) Socket);
+#[stable(feature = "windows_unix_domain_sockets", since = "CURRENT_RUSTC_VERSION")]
 impl fmt::Debug for UnixStream {
     fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut builder = fmt.debug_struct("UnixStream");
@@ -54,8 +58,8 @@ impl UnixStream {
     ///
     /// # Examples
     ///
-    /// ```no_run
-    /// #![feature(windows_unix_domain_sockets)]
+    #[cfg_attr(windows, doc = "```no_run")]
+    #[cfg_attr(not(windows), doc = "```ignore (needs windows)")]
     /// use std::os::windows::net::UnixStream;
     ///
     /// let socket = match UnixStream::connect("/tmp/sock") {
@@ -66,6 +70,7 @@ impl UnixStream {
     ///     }
     /// };
     /// ```
+    #[stable(feature = "windows_unix_domain_sockets", since = "CURRENT_RUSTC_VERSION")]
     pub fn connect<P: AsRef<Path>>(path: P) -> io::Result<UnixStream> {
         let socket_addr = SocketAddr::from_pathname(path)?;
         Self::connect_addr(&socket_addr)
@@ -77,8 +82,8 @@ impl UnixStream {
     ///
     /// # Examples
     ///
-    /// ```no_run
-    /// #![feature(windows_unix_domain_sockets)]
+    #[cfg_attr(windows, doc = "```no_run")]
+    #[cfg_attr(not(windows), doc = "```ignore (needs windows)")]
     /// use std::os::windows::net::{UnixListener, UnixStream};
     ///
     /// fn main() -> std::io::Result<()> {
@@ -95,6 +100,7 @@ impl UnixStream {
     ///     Ok(())
     /// }
     /// ````
+    #[stable(feature = "windows_unix_domain_sockets", since = "CURRENT_RUSTC_VERSION")]
     pub fn connect_addr(socket_addr: &SocketAddr) -> io::Result<UnixStream> {
         startup();
         let inner = Socket::new(AF_UNIX as _, SOCK_STREAM)?;
@@ -112,8 +118,8 @@ impl UnixStream {
     ///
     /// # Examples
     ///
-    /// ```no_run
-    /// #![feature(windows_unix_domain_sockets)]
+    #[cfg_attr(windows, doc = "```no_run")]
+    #[cfg_attr(not(windows), doc = "```ignore (needs windows)")]
     /// use std::os::windows::net::UnixStream;
     ///
     /// fn main() -> std::io::Result<()> {
@@ -122,6 +128,8 @@ impl UnixStream {
     ///     Ok(())
     /// }
     /// ```
+    #[stable(feature = "windows_unix_domain_sockets", since = "CURRENT_RUSTC_VERSION")]
+    #[rustdoc_skip_body]
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         SocketAddr::new(|addr, len| unsafe { getsockname(self.0.as_raw(), addr, len) })
     }
@@ -130,8 +138,8 @@ impl UnixStream {
     ///
     /// # Examples
     ///
-    /// ```no_run
-    /// #![feature(windows_unix_domain_sockets)]
+    #[cfg_attr(windows, doc = "```no_run")]
+    #[cfg_attr(not(windows), doc = "```ignore (needs windows)")]
     /// use std::os::windows::net::UnixStream;
     ///
     /// fn main() -> std::io::Result<()> {
@@ -140,6 +148,8 @@ impl UnixStream {
     ///     Ok(())
     /// }
     /// ```
+    #[stable(feature = "windows_unix_domain_sockets", since = "CURRENT_RUSTC_VERSION")]
+    #[rustdoc_skip_body]
     pub fn peer_addr(&self) -> io::Result<SocketAddr> {
         SocketAddr::new(|addr, len| unsafe { getpeername(self.0.as_raw(), addr, len) })
     }
@@ -148,8 +158,8 @@ impl UnixStream {
     ///
     /// # Examples
     ///
-    /// ```no_run
-    /// #![feature(windows_unix_domain_sockets)]
+    #[cfg_attr(windows, doc = "```no_run")]
+    #[cfg_attr(not(windows), doc = "```ignore (needs windows)")]
     /// use std::os::windows::net::UnixStream;
     /// use std::time::Duration;
     ///
@@ -160,6 +170,8 @@ impl UnixStream {
     ///     Ok(())
     /// }
     /// ```
+    #[stable(feature = "windows_unix_domain_sockets", since = "CURRENT_RUSTC_VERSION")]
+    #[rustdoc_skip_body]
     pub fn read_timeout(&self) -> io::Result<Option<Duration>> {
         self.0.timeout(SO_RCVTIMEO)
     }
@@ -168,8 +180,8 @@ impl UnixStream {
     ///
     /// # Examples
     ///
-    /// ```no_run
-    /// #![feature(windows_unix_domain_sockets)]
+    #[cfg_attr(windows, doc = "```no_run")]
+    #[cfg_attr(not(windows), doc = "```ignore (needs windows)")]
     /// use std::os::windows::net::UnixStream;
     ///
     /// fn main() -> std::io::Result<()> {
@@ -178,6 +190,7 @@ impl UnixStream {
     ///     Ok(())
     /// }
     /// ```
+    #[stable(feature = "windows_unix_domain_sockets", since = "CURRENT_RUSTC_VERSION")]
     pub fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
         self.0.set_nonblocking(nonblocking)
     }
@@ -192,8 +205,8 @@ impl UnixStream {
     ///
     /// # Examples
     ///
-    /// ```no_run
-    /// #![feature(windows_unix_domain_sockets)]
+    #[cfg_attr(windows, doc = "```no_run")]
+    #[cfg_attr(not(windows), doc = "```ignore (needs windows)")]
     /// use std::os::windows::net::UnixStream;
     /// use std::time::Duration;
     ///
@@ -207,8 +220,8 @@ impl UnixStream {
     /// An [`Err`] is returned if the zero [`Duration`] is passed to this
     /// method:
     ///
-    /// ```no_run
-    /// #![feature(windows_unix_domain_sockets)]
+    #[cfg_attr(windows, doc = "```no_run")]
+    #[cfg_attr(not(windows), doc = "```ignore (needs windows)")]
     /// use std::io;
     /// use std::os::windows::net::UnixStream;
     /// use std::time::Duration;
@@ -221,6 +234,8 @@ impl UnixStream {
     ///     Ok(())
     /// }
     /// ```
+    #[stable(feature = "windows_unix_domain_sockets", since = "CURRENT_RUSTC_VERSION")]
+    #[rustdoc_skip_body]
     pub fn set_read_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
         self.0.set_timeout(dur, SO_RCVTIMEO)
     }
@@ -235,8 +250,8 @@ impl UnixStream {
     ///
     /// # Examples
     ///
-    /// ```no_run
-    /// #![feature(windows_unix_domain_sockets)]
+    #[cfg_attr(windows, doc = "```no_run")]
+    #[cfg_attr(not(windows), doc = "```ignore (needs windows)")]
     /// use std::os::windows::net::UnixStream;
     /// use std::time::Duration;
     ///
@@ -251,8 +266,8 @@ impl UnixStream {
     /// An [`Err`] is returned if the zero [`Duration`] is passed to this
     /// method:
     ///
-    /// ```no_run
-    /// #![feature(windows_unix_domain_sockets)]
+    #[cfg_attr(windows, doc = "```no_run")]
+    #[cfg_attr(not(windows), doc = "```ignore (needs windows)")]
     /// use std::io;
     /// use std::os::windows::net::UnixStream;
     /// use std::time::Duration;
@@ -265,6 +280,8 @@ impl UnixStream {
     ///     Ok(())
     /// }
     /// ```
+    #[stable(feature = "windows_unix_domain_sockets", since = "CURRENT_RUSTC_VERSION")]
+    #[rustdoc_skip_body]
     pub fn set_write_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
         self.0.set_timeout(dur, SO_SNDTIMEO)
     }
@@ -277,8 +294,8 @@ impl UnixStream {
     ///
     /// # Examples
     ///
-    /// ```no_run
-    /// #![feature(windows_unix_domain_sockets)]
+    #[cfg_attr(windows, doc = "```no_run")]
+    #[cfg_attr(not(windows), doc = "```ignore (needs windows)")]
     /// use std::os::windows::net::UnixStream;
     /// use std::net::Shutdown;
     ///
@@ -288,6 +305,7 @@ impl UnixStream {
     ///     Ok(())
     /// }
     /// ```
+    #[stable(feature = "windows_unix_domain_sockets", since = "CURRENT_RUSTC_VERSION")]
     pub fn shutdown(&self, how: Shutdown) -> io::Result<()> {
         self.0.shutdown(how)
     }
@@ -296,8 +314,8 @@ impl UnixStream {
     ///
     /// # Examples
     ///
-    /// ```no_run
-    /// #![feature(windows_unix_domain_sockets)]
+    #[cfg_attr(windows, doc = "```no_run")]
+    #[cfg_attr(not(windows), doc = "```ignore (needs windows)")]
     /// use std::os::windows::net::UnixStream;
     ///
     /// fn main() -> std::io::Result<()> {
@@ -308,6 +326,7 @@ impl UnixStream {
     ///     Ok(())
     /// }
     /// ```
+    #[stable(feature = "windows_unix_domain_sockets", since = "CURRENT_RUSTC_VERSION")]
     pub fn take_error(&self) -> io::Result<Option<io::Error>> {
         self.0.take_error()
     }
@@ -321,8 +340,8 @@ impl UnixStream {
     ///
     /// # Examples
     ///
-    /// ```no_run
-    /// #![feature(windows_unix_domain_sockets)]
+    #[cfg_attr(windows, doc = "```no_run")]
+    #[cfg_attr(not(windows), doc = "```ignore (needs windows)")]
     /// use std::os::windows::net::UnixStream;
     ///
     /// fn main() -> std::io::Result<()> {
@@ -331,6 +350,7 @@ impl UnixStream {
     ///     Ok(())
     /// }
     /// ```
+    #[stable(feature = "windows_unix_domain_sockets", since = "CURRENT_RUSTC_VERSION")]
     pub fn try_clone(&self) -> io::Result<UnixStream> {
         self.0.duplicate().map(UnixStream)
     }
@@ -339,8 +359,8 @@ impl UnixStream {
     ///
     /// # Examples
     ///
-    /// ```no_run
-    /// #![feature(windows_unix_domain_sockets)]
+    #[cfg_attr(windows, doc = "```no_run")]
+    #[cfg_attr(not(windows), doc = "```ignore (needs windows)")]
     /// use std::os::windows::net::UnixStream;
     /// use std::time::Duration;
     ///
@@ -352,32 +372,47 @@ impl UnixStream {
     ///     Ok(())
     /// }
     /// ```
+    #[stable(feature = "windows_unix_domain_sockets", since = "CURRENT_RUSTC_VERSION")]
+    #[rustdoc_skip_body]
     pub fn write_timeout(&self) -> io::Result<Option<Duration>> {
         self.0.timeout(SO_SNDTIMEO)
     }
 }
 
+#[stable(feature = "windows_unix_domain_sockets", since = "CURRENT_RUSTC_VERSION")]
 impl io::Read for UnixStream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         io::Read::read(&mut &*self, buf)
     }
 }
 
+#[stable(feature = "windows_unix_domain_sockets", since = "CURRENT_RUSTC_VERSION")]
 impl<'a> io::Read for &'a UnixStream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         self.0.read(buf)
     }
 }
 
+#[stable(feature = "windows_unix_domain_sockets", since = "CURRENT_RUSTC_VERSION")]
 impl io::Write for UnixStream {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         io::Write::write(&mut &*self, buf)
+    }
+
+    fn write_vectored(&mut self, bufs: &[io::IoSlice<'_>]) -> io::Result<usize> {
+        io::Write::write_vectored(&mut &*self, bufs)
+    }
+
+    #[inline]
+    fn is_write_vectored(&self) -> bool {
+        io::Write::is_write_vectored(&self)
     }
 
     fn flush(&mut self) -> io::Result<()> {
         io::Write::flush(&mut &*self)
     }
 }
+#[stable(feature = "windows_unix_domain_sockets", since = "CURRENT_RUSTC_VERSION")]
 impl<'a> io::Write for &'a UnixStream {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         self.write_vectored(&[io::IoSlice::new(buf)])
@@ -395,28 +430,36 @@ impl<'a> io::Write for &'a UnixStream {
     }
 }
 
+#[stable(feature = "windows_unix_domain_sockets", since = "CURRENT_RUSTC_VERSION")]
 impl AsSocket for UnixStream {
     #[inline]
+    #[rustdoc_skip_body]
     fn as_socket(&self) -> BorrowedSocket<'_> {
         self.0.as_socket()
     }
 }
 
+#[stable(feature = "windows_unix_domain_sockets", since = "CURRENT_RUSTC_VERSION")]
 impl AsRawSocket for UnixStream {
     #[inline]
+    #[rustdoc_skip_body]
     fn as_raw_socket(&self) -> RawSocket {
         self.0.as_raw_socket()
     }
 }
 
+#[stable(feature = "windows_unix_domain_sockets", since = "CURRENT_RUSTC_VERSION")]
 impl FromRawSocket for UnixStream {
     #[inline]
+    #[rustdoc_skip_body]
     unsafe fn from_raw_socket(sock: RawSocket) -> Self {
         unsafe { UnixStream(Socket::from_raw_socket(sock)) }
     }
 }
 
+#[stable(feature = "windows_unix_domain_sockets", since = "CURRENT_RUSTC_VERSION")]
 impl IntoRawSocket for UnixStream {
+    #[rustdoc_skip_body]
     fn into_raw_socket(self) -> RawSocket {
         self.0.into_raw_socket()
     }

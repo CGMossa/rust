@@ -1,7 +1,6 @@
 use clippy_utils::diagnostics::span_lint_hir;
 use rustc_hir::{Impl, Item, ItemKind};
-use rustc_lint::{LateContext, LateLintPass};
-use rustc_session::declare_lint_pass;
+use rustc_lint::{LateContext, LateLintPass, declare_lint_pass};
 use rustc_span::sym;
 
 declare_clippy_lint! {
@@ -39,7 +38,7 @@ impl<'tcx> LateLintPass<'tcx> for PartialEqNeImpl {
             ..
         }) = item.kind
             && !cx.tcx.is_automatically_derived(item.owner_id.to_def_id())
-            && let Some(eq_trait) = cx.tcx.lang_items().eq_trait()
+            && let Some(eq_trait) = cx.tcx.lang_items().partial_eq_trait()
             && of_trait.trait_ref.path.res.def_id() == eq_trait
         {
             for impl_item in impl_items {

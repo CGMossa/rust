@@ -110,6 +110,25 @@ As we gradually implement our lint logic, we will keep running this UI test comm
 Clippy will begin outputting information that allows us to check if the output is
 turning into what we want it to be.
 
+### Naming Test Cases
+
+Give each test function a name that says what it checks. If the test comes
+from an issue, put the issue number in a comment above it:
+
+```rust
+// #1XXXX: the receiver is a macro argument, so the suggestion must not cut through `id!(..)`
+fn dont_cut_through_macro_call() {
+    // ...
+}
+```
+
+A name like `fn issue1XXXX()` sends whoever breaks the test off to look up the
+issue before they know what broke. Many existing tests are named that way, but
+new tests and test files should get a descriptive name. The rustc-dev-guide
+has more on [naming tests].
+
+[naming tests]: https://rustc-dev-guide.rust-lang.org/tests/best-practices.html#test-naming
+
 ### Example output
 
 As our `foo_functions` lint is tested, the output would look something like this:
@@ -141,7 +160,8 @@ error: aborting due to 3 previous errors
 Note the *failures* label at the top of the fragment, we'll get rid of it
 (saving this output) in the next section.
 
-> _Note:_ You can run multiple test files by specifying a comma separated list:
+> [!NOTE]
+> You can run multiple test files by specifying a comma separated list:
 > `TESTNAME=foo_functions,bar_methods,baz_structs`.
 
 ### `cargo bless`
@@ -162,7 +182,8 @@ our lint, we need to commit the generated `.stderr` files, too.
 In general, you should only commit files changed by `cargo bless` for the
 specific lint you are creating/editing.
 
-> _Note:_ If the generated `.stderr`, and `.fixed` files are empty,
+> [!NOTE]
+> If the generated `.stderr`, and `.fixed` files are empty,
 > they should be removed.
 
 ## `toml` Tests
@@ -225,7 +246,7 @@ We'll talk about suggestions more in depth in a [later chapter](emitting_lints.m
 Use `cargo bless` to automatically generate the `.fixed` file after running
 the tests.
 
-[`rustfix`]: https://github.com/rust-lang/cargo/tree/master/crates/rustfix
+[`rustfix`]: https://github.com/rust-lang/cargo/tree/main/crates/rustfix
 [`span_lint_and_sugg`]: https://doc.rust-lang.org/beta/nightly-rustc/clippy_utils/diagnostics/fn.span_lint_and_sugg.html
 
 ## Testing Manually

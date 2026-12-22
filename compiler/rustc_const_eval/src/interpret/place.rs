@@ -6,9 +6,11 @@ use std::assert_matches;
 
 use either::{Either, Left, Right};
 use rustc_abi::{BackendRepr, HasDataLayout, Size};
+use rustc_ast::Mutability;
+use rustc_middle::mir;
 use rustc_middle::ty::layout::TyAndLayout;
 use rustc_middle::ty::{self, Ty};
-use rustc_middle::{bug, mir, span_bug};
+use rustc_span::{bug, span_bug};
 use tracing::field::Empty;
 use tracing::{instrument, trace};
 
@@ -97,10 +99,19 @@ impl<Prov: Provenance> MemPlace<Prov> {
 }
 
 /// A MemPlace with its layout. Constructing it is only possible in this module.
-#[derive(Clone, Hash, Eq, PartialEq)]
+#[derive(Hash, Eq, PartialEq)]
 pub struct MPlaceTy<'tcx, Prov: Provenance = CtfeProvenance> {
     mplace: MemPlace<Prov>,
     pub layout: TyAndLayout<'tcx>,
+}
+
+// Written by hand instead of derived because the compiler doesn't know that `mplace` is `Copy`
+// when deriving due to the `Prov` generic arg and so it uses `clone`, which is slower.
+impl<Prov: Provenance> Clone for MPlaceTy<'_, Prov> {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self { mplace: self.mplace, layout: self.layout }
+    }
 }
 
 impl<Prov: Provenance> std::fmt::Debug for MPlaceTy<'_, Prov> {
@@ -120,7 +131,7 @@ impl<'tcx, Prov: Provenance> MPlaceTy<'tcx, Prov> {
     #[inline]
     pub fn fake_alloc_zst(layout: TyAndLayout<'tcx>) -> Self {
         assert!(layout.is_zst());
-        let align = layout.align.abi;
+        let align = layout.align;
         let ptr = Pointer::without_provenance(align.bytes()); // no provenance, absolute address
         MPlaceTy { mplace: MemPlace { ptr, meta: MemPlaceMeta::None, misaligned: None }, layout }
     }
@@ -205,10 +216,18 @@ pub(super) enum Place<Prov: Provenance = CtfeProvenance> {
 /// for longer than a single operation. Popping and then pushing a stack frame can make `PlaceTy`
 /// point to the wrong destination. If the interpreter has multiple stacks, stack switching will
 /// also invalidate a `PlaceTy`.
-#[derive(Clone)]
 pub struct PlaceTy<'tcx, Prov: Provenance = CtfeProvenance> {
     place: Place<Prov>, // Keep this private; it helps enforce invariants.
     pub layout: TyAndLayout<'tcx>,
+}
+
+// Written by hand instead of derived because the compiler doesn't know that `place` is `Copy` when
+// deriving due to the `Prov` generic arg and so it uses `clone`, which is slower.
+impl<Prov: Provenance> Clone for PlaceTy<'_, Prov> {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self { place: self.place, layout: self.layout }
+    }
 }
 
 impl<Prov: Provenance> std::fmt::Debug for PlaceTy<'_, Prov> {
@@ -395,8 +414,7 @@ where
         layout: TyAndLayout<'tcx>,
         unaligned: bool,
     ) -> MPlaceTy<'tcx, M::Provenance> {
-        let misaligned =
-            if unaligned { None } else { self.is_ptr_misaligned(ptr, layout.align.abi) };
+        let misaligned = if unaligned { None } else { self.is_ptr_misaligned(ptr, layout.align) };
         MPlaceTy { mplace: MemPlace { ptr, meta, misaligned }, layout }
     }
 
@@ -435,7 +453,7 @@ where
 
         // `imm_ptr_to_mplace` is called on raw pointers even if they don't actually get dereferenced;
         // we hence can't call `size_and_align_of` since that asserts more validity than we want.
-        let ptr = ptr.to_pointer(self)?;
+        let ptr = ptr.to_pointer(self);
         interp_ok(self.ptr_with_meta_to_mplace(ptr, meta, layout, /*unaligned*/ false))
     }
 
@@ -504,7 +522,7 @@ where
                 // Dereferencability and alignment check. This also implicitly checks metadata validity.
                 let (size, align) = self
                     .size_and_align_of_val(&mplace)?
-                    .unwrap_or_else(|| (mplace.layout.size, mplace.layout.align.abi));
+                    .unwrap_or_else(|| (mplace.layout.size, mplace.layout.align));
                 self.check_ptr_access(mplace.ptr(), size, CheckInAllocMsg::Dereferenceable(kind))?;
                 self.check_ptr_align(mplace.ptr(), align).map_err_kind(|err| {
                 let err_ub!(AlignmentCheckFailed(Misalignment { required, has }, _msg)) = err else { bug!() };
@@ -522,7 +540,7 @@ where
                     let tail = self.tcx.struct_tail_for_codegen(mplace.layout.ty, self.typing_env);
                     match tail.kind() {
                         ty::Dynamic(data, _) => {
-                            let vtable = mplace.meta().unwrap_meta().to_pointer(self)?;
+                            let vtable = mplace.meta().unwrap_meta().to_pointer(self);
                             self.get_ptr_vtable_ty(vtable, Some(data))?;
                         }
                         ty::Slice(..) | ty::Str | ty::Foreign(..) => {
@@ -545,7 +563,7 @@ where
     {
         let (size, _align) = self
             .size_and_align_of_val(mplace)?
-            .unwrap_or((mplace.layout.size, mplace.layout.align.abi));
+            .unwrap_or((mplace.layout.size, mplace.layout.align));
         // We check alignment separately, and *after* checking everything else.
         // If an access is both OOB and misaligned, we want to see the bounds error.
         let a = self.get_ptr_alloc(mplace.ptr(), size)?;
@@ -561,7 +579,7 @@ where
     {
         let (size, _align) = self
             .size_and_align_of_val(mplace)?
-            .unwrap_or((mplace.layout.size, mplace.layout.align.abi));
+            .unwrap_or((mplace.layout.size, mplace.layout.align));
         // We check alignment separately, and raise that error *after* checking everything else.
         // If an access is both OOB and misaligned, we want to see the bounds error.
         // However we have to call `check_misalign` first to make the borrow checker happy.
@@ -1120,7 +1138,7 @@ where
         let Some((size, align)) = self.size_and_align_from_meta(&meta, &layout)? else {
             span_bug!(self.cur_span(), "cannot allocate space for `extern` type, size is not known")
         };
-        let ptr = self.allocate_ptr(size, align, kind, AllocInit::Uninit)?;
+        let ptr = self.allocate_ptr(size, align, kind, AllocInit::Uninit, Mutability::Mut)?;
         interp_ok(self.ptr_with_meta_to_mplace(ptr.into(), meta, layout, /*unaligned*/ false))
     }
 

@@ -7,9 +7,8 @@ use clippy_utils::ty::{implements_trait, is_copy};
 use rustc_ast::ast::LitKind;
 use rustc_errors::Applicability;
 use rustc_hir::{Expr, ExprKind, Lit};
-use rustc_lint::{LateContext, LateLintPass, LintContext};
+use rustc_lint::{LateContext, LateLintPass, LintContext as _, declare_lint_pass};
 use rustc_middle::ty::{self, Ty, Unnormalized};
-use rustc_session::declare_lint_pass;
 use rustc_span::symbol::Ident;
 
 declare_clippy_lint! {
@@ -137,7 +136,7 @@ impl<'tcx> LateLintPass<'tcx> for BoolAssertComparison {
                 let sugg = Sugg::hir_with_context(cx, non_lit_expr, macro_call.span.ctxt(), "..", &mut applicability);
                 let sugg = if bool_value ^ eq_macro {
                     !sugg.maybe_paren()
-                } else if ty::Bool == *non_lit_ty.kind() {
+                } else if ty::Bool == non_lit_ty.kind() {
                     sugg
                 } else {
                     !!sugg.maybe_paren()

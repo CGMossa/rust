@@ -4,7 +4,7 @@ use clippy_utils::source;
 use rustc_ast::Mutability;
 use rustc_hir::{Expr, ExprKind, Node};
 use rustc_lint::LateContext;
-use rustc_middle::ty::layout::LayoutOf;
+use rustc_middle::ty::layout::LayoutOf as _;
 use rustc_middle::ty::{self, Ty, TypeAndMut};
 
 use super::CAST_SLICE_DIFFERENT_SIZES;
@@ -25,7 +25,12 @@ pub(super) fn check<'tcx>(cx: &LateContext<'tcx>, expr: &Expr<'tcx>, msrv: Msrv)
     {
         let from_size = from_layout.size.bytes();
         let to_size = to_layout.size.bytes();
-        if from_size != to_size && from_size != 0 && to_size != 0 && msrv.meets(cx, msrvs::PTR_SLICE_RAW_PARTS) {
+        if from_size != to_size
+            && from_size != 0
+            && to_size != 0
+            && msrv.meets(cx, msrvs::PTR_SLICE_RAW_PARTS)
+            && !expr.span.in_external_macro(cx.tcx.sess.source_map())
+        {
             span_lint_and_then(
                 cx,
                 CAST_SLICE_DIFFERENT_SIZES,
@@ -82,7 +87,7 @@ fn is_child_of_cast(cx: &LateContext<'_>, expr: &Expr<'_>) -> bool {
 fn get_raw_slice_ty_mut(ty: Ty<'_>) -> Option<TypeAndMut<'_>> {
     match ty.kind() {
         ty::RawPtr(slice_ty, mutbl) => match slice_ty.kind() {
-            ty::Slice(ty) => Some(TypeAndMut { ty: *ty, mutbl: *mutbl }),
+            ty::Slice(ty) => Some(TypeAndMut { ty, mutbl }),
             _ => None,
         },
         _ => None,

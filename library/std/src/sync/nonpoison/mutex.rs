@@ -47,7 +47,7 @@ use crate::sys::sync as sys;
 /// ```
 #[unstable(feature = "nonpoison_mutex", issue = "134645")]
 #[cfg_attr(not(test), rustc_diagnostic_item = "NonPoisonMutex")]
-pub struct Mutex<T: ?Sized> {
+pub struct Mutex<#[rustc_assert_variance(invariant)] T: ?Sized> {
     inner: sys::Mutex,
     data: UnsafeCell<T>,
 }
@@ -96,7 +96,10 @@ unsafe impl<T: ?Sized + Send> Sync for Mutex<T> {}
 #[unstable(feature = "nonpoison_mutex", issue = "134645")]
 #[clippy::has_significant_drop]
 #[cfg_attr(not(test), rustc_diagnostic_item = "NonPoisonMutexGuard")]
-pub struct MutexGuard<'a, T: ?Sized + 'a> {
+pub struct MutexGuard<
+    #[rustc_assert_variance(covariant)] 'a,
+    #[rustc_assert_variance(invariant)] T: ?Sized + 'a,
+> {
     lock: &'a Mutex<T>,
 }
 
@@ -138,7 +141,10 @@ unsafe impl<T: ?Sized + Sync> Sync for MutexGuard<'_, T> {}
 #[unstable(feature = "mapped_lock_guards", issue = "117108")]
 // #[unstable(feature = "nonpoison_mutex", issue = "134645")]
 #[clippy::has_significant_drop]
-pub struct MappedMutexGuard<'a, T: ?Sized + 'a> {
+pub struct MappedMutexGuard<
+    #[rustc_assert_variance(covariant)] 'a,
+    #[rustc_assert_variance(invariant)] T: ?Sized + 'a,
+> {
     // NB: we use a pointer instead of `&'a mut T` to avoid `noalias` violations, because a
     // `MappedMutexGuard` argument doesn't hold uniqueness for its whole scope, only until it drops.
     // `NonNull` is covariant over `T`, so we add a `PhantomData<&'a mut T>` field
@@ -171,6 +177,23 @@ impl<T> Mutex<T> {
     #[inline]
     pub const fn new(t: T) -> Mutex<T> {
         Mutex { inner: sys::Mutex::new(), data: UnsafeCell::new(t) }
+    }
+
+    /// Consumes this mutex, returning the underlying data.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// #![feature(nonpoison_mutex)]
+    ///
+    /// use std::sync::nonpoison::Mutex;
+    ///
+    /// let mutex = Mutex::new(0);
+    /// assert_eq!(mutex.into_inner(), 0);
+    /// ```
+    #[unstable(feature = "nonpoison_mutex", issue = "134645")]
+    pub fn into_inner(self) -> T {
+        self.data.into_inner()
     }
 
     /// Returns the contained value by cloning it.
@@ -277,7 +300,7 @@ impl<T: ?Sized> Mutex<T> {
     ///
     /// thread::spawn(move || {
     ///     *c_mutex.lock() = 10;
-    /// }).join().expect("thread::spawn failed");
+    /// }).join().expect("`thread::spawn` should not fail");
     /// assert_eq!(*mutex.lock(), 10);
     /// ```
     #[unstable(feature = "nonpoison_mutex", issue = "134645")]
@@ -316,32 +339,12 @@ impl<T: ?Sized> Mutex<T> {
     ///     } else {
     ///         println!("try_lock failed");
     ///     }
-    /// }).join().expect("thread::spawn failed");
+    /// }).join().expect("`thread::spawn` should not fail");
     /// assert_eq!(*mutex.lock().unwrap(), 10);
     /// ```
     #[unstable(feature = "nonpoison_mutex", issue = "134645")]
     pub fn try_lock(&self) -> TryLockResult<MutexGuard<'_, T>> {
         unsafe { if self.inner.try_lock() { Ok(MutexGuard::new(self)) } else { Err(WouldBlock) } }
-    }
-
-    /// Consumes this mutex, returning the underlying data.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// #![feature(nonpoison_mutex)]
-    ///
-    /// use std::sync::nonpoison::Mutex;
-    ///
-    /// let mutex = Mutex::new(0);
-    /// assert_eq!(mutex.into_inner(), 0);
-    /// ```
-    #[unstable(feature = "nonpoison_mutex", issue = "134645")]
-    pub fn into_inner(self) -> T
-    where
-        T: Sized,
-    {
-        self.data.into_inner()
     }
 
     /// Returns a mutable reference to the underlying data.
@@ -447,7 +450,7 @@ impl<T: ?Sized + fmt::Debug> fmt::Debug for Mutex<T> {
 
 impl<'mutex, T: ?Sized> MutexGuard<'mutex, T> {
     unsafe fn new(lock: &'mutex Mutex<T>) -> MutexGuard<'mutex, T> {
-        return MutexGuard { lock };
+        MutexGuard { lock }
     }
 }
 

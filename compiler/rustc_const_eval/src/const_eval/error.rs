@@ -22,7 +22,6 @@ use crate::interpret::{
 pub enum ConstEvalErrKind {
     ConstAccessesMutGlobal,
     ModifiedGlobal,
-    RecursiveStatic,
     AssertFailure(AssertKind<ConstInt>),
     Panic {
         msg: Symbol,
@@ -30,6 +29,7 @@ pub enum ConstEvalErrKind {
         col: u32,
         file: Symbol,
     },
+    Abort,
     WriteThroughImmutablePointer,
     /// Called `const_make_global` twice.
     ConstMakeGlobalPtrAlreadyMadeGlobal(AllocId),
@@ -51,9 +51,7 @@ impl fmt::Display for ConstEvalErrKind {
                 write!(f, "modifying a static's initial value from another static's initializer")
             }
             Panic { msg, .. } => write!(f, "evaluation panicked: {msg}"),
-            RecursiveStatic => {
-                write!(f, "encountered static that tried to access itself during initialization")
-            }
+            Abort => write!(f, "the program aborted execution"),
             AssertFailure(x) => write!(f, "{x}"),
             WriteThroughImmutablePointer => {
                 write!(
@@ -175,6 +173,9 @@ pub(super) fn report<'tcx>(
         // Don't emit a new diagnostic for these errors, they are already reported elsewhere or
         // should remain silent.
         err_inval!(AlreadyReported(info)) => ErrorHandled::Reported(info, DUMMY_SP),
+        err_inval!(ErroneousVtable(guar)) => {
+            ErrorHandled::Reported(ReportedErrorInfo::non_const_eval_error(guar), DUMMY_SP)
+        }
         err_inval!(Layout(LayoutError::TooGeneric(_))) | err_inval!(TooGeneric) => {
             ErrorHandled::TooGeneric(DUMMY_SP)
         }
@@ -223,11 +224,11 @@ pub(super) fn report<'tcx>(
             );
 
             mk(&mut err, span, frames);
-            let g = err.emit();
+            let guar = err.emit_err();
             let reported = if allowed_in_infallible {
-                ReportedErrorInfo::allowed_in_infallible(g)
+                ReportedErrorInfo::allowed_in_infallible(guar)
             } else {
-                ReportedErrorInfo::const_eval_error(g)
+                ReportedErrorInfo::const_eval_error(guar)
             };
             ErrorHandled::Reported(reported, span)
         }
@@ -240,10 +241,10 @@ pub(super) fn report<'tcx>(
 pub(super) fn lint<'tcx, L>(
     tcx: TyCtxtAt<'tcx>,
     machine: &CompileTimeMachine<'tcx>,
-    lint: &'static rustc_session::lint::Lint,
+    lint: &'static rustc_lint_defs::Lint,
     decorator: impl FnOnce(Vec<diagnostics::FrameNote>) -> L,
 ) where
-    L: for<'a> rustc_errors::Diagnostic<'a, ()>,
+    L: for<'a> rustc_errors::Diagnostic<'a>,
 {
     let (span, frames) = get_span_and_frames(tcx, &machine.stack);
 

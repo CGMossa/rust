@@ -1,4 +1,4 @@
-//@ compile-flags: -Zoffload=Test -Zunstable-options -C opt-level=1 -Clto=fat
+//@ compile-flags: -Zoffload=Host -Zunstable-options -C opt-level=1 -Clto=fat
 //@ no-prefer-dynamic
 //@ needs-offload
 
@@ -6,13 +6,13 @@
 // the kernel as i64
 
 #![feature(abi_gpu_kernel)]
+#![feature(gpu_offload)]
 #![feature(rustc_attrs)]
-#![feature(core_intrinsics)]
 #![no_main]
 
 // CHECK: define{{( dso_local)?}} void @main()
 // CHECK-NOT: define
-// CHECK: %addr = alloca i64, align 8
+// CHECK: %addr = alloca [8 x i8], align 8
 // CHECK: store float 4.200000e+01, ptr [[TMP:%[^,]+]], align 4
 // CHECK: [[VAL:%[0-9]+]] = load i32, ptr [[TMP]], align 4
 // CHECK: [[VAL_I64:%[0-9]+]] = zext i32 [[VAL]] to i64
@@ -28,7 +28,10 @@ fn main() {
     let mut x = 0.0f32;
     let k = core::hint::black_box(42.0f32);
 
-    core::intrinsics::offload::<_, _, ()>(foo, [1, 1, 1], [1, 1, 1], 0, (&mut x as *mut f32, k));
+    core::offload::offload! {
+        kernel = foo,
+        args = (&mut x as *mut f32, k),
+    }
 }
 
 unsafe extern "C" {

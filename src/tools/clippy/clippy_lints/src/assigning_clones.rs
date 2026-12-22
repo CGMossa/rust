@@ -2,15 +2,14 @@ use clippy_config::Conf;
 use clippy_utils::diagnostics::span_lint_and_then;
 use clippy_utils::mir::{PossibleBorrowerMap, enclosing_mir};
 use clippy_utils::msrvs::{self, Msrv};
-use clippy_utils::res::{MaybeDef, MaybeResPath};
+use clippy_utils::res::{MaybeDef as _, MaybeResPath as _};
 use clippy_utils::sugg::Sugg;
 use clippy_utils::{is_in_test, last_path_segment, local_is_initialized, sym};
 use rustc_errors::Applicability;
 use rustc_hir::{self as hir, Expr, ExprKind};
-use rustc_lint::{LateContext, LateLintPass};
+use rustc_lint::{LateContext, LateLintPass, impl_lint_pass};
 use rustc_middle::mir;
 use rustc_middle::ty::{self, Instance, Mutability};
-use rustc_session::impl_lint_pass;
 use rustc_span::{Span, SyntaxContext};
 
 declare_clippy_lint! {
@@ -61,7 +60,7 @@ pub struct AssigningClones {
 
 impl AssigningClones {
     pub fn new(conf: &'static Conf) -> Self {
-        Self { msrv: conf.msrv }
+        Self { msrv: conf.msrv.into() }
     }
 }
 
@@ -109,7 +108,7 @@ impl<'tcx> LateLintPass<'tcx> for AssigningClones {
             })
             && let resolved_assoc_items = cx.tcx.associated_items(resolved_impl)
             // Only suggest if `clone_from`/`clone_into` is explicitly implemented
-            && resolved_assoc_items.in_definition_order().any(|assoc|
+            && resolved_assoc_items.named_items_in_definition_order().any(|assoc|
                 match which_trait {
                     CloneTrait::Clone => assoc.name() == sym::clone_from,
                     CloneTrait::ToOwned => assoc.name() == sym::clone_into,
@@ -172,13 +171,13 @@ fn clone_source_borrows_from_dest(cx: &LateContext<'_>, lhs: &Expr<'_>, call_spa
     // bb2:
     //  s = s_temp
     if let Some(terminator) = mir.basic_blocks.iter()
-            .map(mir::BasicBlockData::terminator)
+            .map(|bb| &bb.terminator)
             .find(|term| term.source_info.span == call_span)
         && let mir::TerminatorKind::Call { ref args, target: Some(assign_bb), .. } = terminator.kind
         && let [source] = &**args
         && let mir::Operand::Move(source) = &source.node
         && let assign_bb = &mir.basic_blocks[assign_bb]
-        && let assign_bb = match assign_bb.terminator().kind {
+        && let assign_bb = match assign_bb.terminator.kind {
             // Skip the drop of the assignment's destination.
             mir::TerminatorKind::Drop { target, .. } => &mir.basic_blocks[target],
             _ => assign_bb,
@@ -189,7 +188,7 @@ fn clone_source_borrows_from_dest(cx: &LateContext<'_>, lhs: &Expr<'_>, call_spa
             .find(|stmt| {
                 !matches!(stmt.kind, mir::StatementKind::StorageDead(_) | mir::StatementKind::StorageLive(_))
             })
-        && let mir::StatementKind::Assign(box (borrowed, _)) = &assignment.kind
+        && let mir::StatementKind::Assign((borrowed, _)) = &assignment.kind
         && let Some(borrowers) = borrow_map.get(&borrowed.local)
     {
         borrowers.contains(source.local)

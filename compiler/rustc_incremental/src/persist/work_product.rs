@@ -1,14 +1,14 @@
-//! Functions for saving and removing intermediate [work products].
+//! Function for saving intermediate [work products].
 //!
 //! [work products]: WorkProduct
 
-use std::fs as std_fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use rustc_data_structures::unord::UnordMap;
 use rustc_fs_util::link_or_copy;
-use rustc_middle::dep_graph::{WorkProduct, WorkProductId};
-use rustc_session::{IncrCompSession, Session};
+use rustc_macros::{Decodable, Encodable};
+use rustc_middle::dep_graph::{IncrCompSession, WorkProduct, WorkProductId};
+use rustc_session::Session;
 use tracing::debug;
 
 use crate::diagnostics;
@@ -20,11 +20,10 @@ use crate::persist::fs::*;
 /// Panics when incr comp is disabled.
 pub fn copy_cgu_workproduct_to_incr_comp_cache_dir(
     sess: &Session,
-    incr_comp_session: &IncrCompSession,
+    incr_comp_session: &mut IncrCompSession,
     cgu_name: &str,
     files: &[(&'static str, &Path)],
-    known_links: &[PathBuf],
-) -> (WorkProductId, WorkProduct) {
+) {
     debug!(?cgu_name, ?files);
     assert!(sess.opts.incremental.is_some());
 
@@ -32,11 +31,7 @@ pub fn copy_cgu_workproduct_to_incr_comp_cache_dir(
     for (ext, path) in files {
         let file_name = format!("{cgu_name}.{ext}");
         let path_in_incr_dir = in_incr_comp_dir_sess(incr_comp_session, &file_name);
-        if known_links.contains(&path_in_incr_dir) {
-            let _ = saved_files.insert(ext.to_string(), file_name);
-            continue;
-        }
-        match link_or_copy(path, &path_in_incr_dir) {
+        match link_or_copy(path, &path_in_incr_dir, false /* allow_overwrite */) {
             Ok(_) => {
                 let _ = saved_files.insert(ext.to_string(), file_name);
             }
@@ -53,19 +48,14 @@ pub fn copy_cgu_workproduct_to_incr_comp_cache_dir(
     let work_product = WorkProduct { cgu_name: cgu_name.to_string(), saved_files };
     debug!(?work_product);
     let work_product_id = WorkProductId::from_cgu_name(cgu_name);
-    (work_product_id, work_product)
+    incr_comp_session.new_work_products.insert(work_product_id, work_product);
 }
 
-/// Removes files for a given work product.
-pub(crate) fn delete_workproduct_files(
-    sess: &Session,
-    incr_comp_session: &IncrCompSession,
-    work_product: &WorkProduct,
-) {
-    for (_, path) in work_product.saved_files.items().into_sorted_stable_ord() {
-        let path = in_incr_comp_dir_sess(incr_comp_session, path);
-        if let Err(err) = std_fs::remove_file(&path) {
-            sess.dcx().emit_warn(diagnostics::DeleteWorkProduct { path: &path, err });
-        }
-    }
+#[derive(Debug, Encodable, Decodable)]
+pub(crate) struct SerializedWorkProduct {
+    /// node that produced the work-product
+    pub id: WorkProductId,
+
+    /// work-product data itself
+    pub work_product: WorkProduct,
 }

@@ -51,7 +51,7 @@ impl<'tcx> NonDefiningUseReason<'tcx> {
                     .dcx()
                     .struct_span_err(span, "non-defining opaque type use in defining scope")
                     .with_span_note(spans, format!("{descr} used multiple times"))
-                    .emit()
+                    .emit_err()
             }
         }
     }
@@ -62,7 +62,7 @@ impl<'tcx> NonDefiningUseReason<'tcx> {
 /// and we only emit an error if no defining use exists.
 ///
 /// [rustc-dev-guide chapter]:
-/// https://rustc-dev-guide.rust-lang.org/opaque-types-region-infer-restrictions.html
+/// https://rustc-dev-guide.rust-lang.org/borrow-check/opaque-types-region-inference-restrictions.html
 pub fn opaque_type_has_defining_use_args<'tcx>(
     infcx: &InferCtxt<'tcx>,
     opaque_type_key: OpaqueTypeKey<'tcx>,
@@ -137,7 +137,7 @@ struct LazyOpaqueTyEnv<'tcx> {
     ///     `type Opaque<'a: 'static, 'b: 'c, 'c: 'b> = impl Sized;`
     ///     Identity args: `['a, 'b, 'c]`
     ///     Canonical args: `['static, 'b, 'b]`
-    canonical_args: std::cell::OnceCell<ty::GenericArgsRef<'tcx>>,
+    canonical_args: std::cell::OnceCell<GenericArgs<'tcx>>,
 }
 
 impl<'tcx> LazyOpaqueTyEnv<'tcx> {
@@ -158,7 +158,7 @@ impl<'tcx> LazyOpaqueTyEnv<'tcx> {
         self.get_canonical_args()[param_index].error_reported()
     }
 
-    fn get_canonical_args(&self) -> ty::GenericArgsRef<'tcx> {
+    fn get_canonical_args(&self) -> GenericArgs<'tcx> {
         if let Some(&canonical_args) = self.canonical_args.get() {
             return canonical_args;
         }
@@ -231,5 +231,5 @@ pub fn report_item_does_not_constrain_error<'tcx>(
             format!("this use of `{opaque_ty}` does not have unique universal generic arguments"),
         );
     }
-    err.emit()
+    err.emit_err()
 }

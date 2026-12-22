@@ -511,7 +511,7 @@
 //! [`Result`] of a collection of each contained value of the original
 //! [`Result`] values, or [`Err`] if any of the elements was [`Err`].
 //!
-//! [impl-FromIterator]: Result#impl-FromIterator%3CResult%3CA,+E%3E%3E-for-Result%3CV,+E%3E
+//! [impl-FromIterator]: Result#impl-FromIterator%3CResult%3CT,+E%3E%3E-for-Result%3CV,+E%3E
 //!
 //! ```
 //! let v = [Ok(2), Ok(4), Err("err!"), Ok(8)];
@@ -544,7 +544,7 @@
 use crate::iter::{self, FusedIterator, TrustedLen};
 use crate::marker::Destruct;
 use crate::ops::{self, ControlFlow, Deref, DerefMut};
-use crate::{convert, fmt, hint};
+use crate::{fmt, hint};
 
 /// `Result` is a type that represents either success ([`Ok`]) or failure ([`Err`]).
 ///
@@ -624,8 +624,44 @@ impl<T, E> Result<T, E> {
         E: [const] Destruct,
     {
         match self {
-            Err(_) => false,
             Ok(x) => f(x),
+            Err(_) => false,
+        }
+    }
+
+    /// Returns `true` if the result is [`Ok`], or it is [`Err`] and the error value inside of it
+    /// matches a predicate.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// #![feature(is_ok_err_or)]
+    /// let x: Result<u32, &str> = Ok(2);
+    /// assert_eq!(x.is_ok_or(|err| err.contains("i")), true);
+    ///
+    /// let x: Result<u32, &str> = Err("not found");
+    /// assert_eq!(x.is_ok_or(|err| err.contains("i")), false);
+    ///
+    /// let x: Result<u32, &str> = Err("denied");
+    /// assert_eq!(x.is_ok_or(|err| err.contains("i")), true);
+    ///
+    /// let x: Result<u32, String> = Err("ownership".to_string());
+    /// assert_eq!(x.as_ref().is_ok_or(|err| err.contains("i")), true);
+    /// println!("still alive {:?}", x);
+    /// ```
+    #[must_use]
+    #[inline]
+    #[unstable(feature = "is_ok_err_or", issue = "166740")]
+    #[rustc_const_unstable(feature = "const_result_trait_fn", issue = "144211")]
+    pub const fn is_ok_or<F>(self, f: F) -> bool
+    where
+        F: [const] FnOnce(E) -> bool + [const] Destruct,
+        T: [const] Destruct,
+        E: [const] Destruct,
+    {
+        match self {
+            Ok(_) => true,
+            Err(e) => f(e),
         }
     }
 
@@ -656,16 +692,16 @@ impl<T, E> Result<T, E> {
     /// use std::io::{Error, ErrorKind};
     ///
     /// let x: Result<u32, Error> = Err(Error::new(ErrorKind::NotFound, "!"));
-    /// assert_eq!(x.is_err_and(|x| x.kind() == ErrorKind::NotFound), true);
+    /// assert_eq!(x.is_err_and(|err| err.kind() == ErrorKind::NotFound), true);
     ///
     /// let x: Result<u32, Error> = Err(Error::new(ErrorKind::PermissionDenied, "!"));
-    /// assert_eq!(x.is_err_and(|x| x.kind() == ErrorKind::NotFound), false);
+    /// assert_eq!(x.is_err_and(|err| err.kind() == ErrorKind::NotFound), false);
     ///
     /// let x: Result<u32, Error> = Ok(123);
-    /// assert_eq!(x.is_err_and(|x| x.kind() == ErrorKind::NotFound), false);
+    /// assert_eq!(x.is_err_and(|err| err.kind() == ErrorKind::NotFound), false);
     ///
     /// let x: Result<u32, String> = Err("ownership".to_string());
-    /// assert_eq!(x.as_ref().is_err_and(|x| x.len() > 1), true);
+    /// assert_eq!(x.as_ref().is_err_and(|err| err.len() > 1), true);
     /// println!("still alive {:?}", x);
     /// ```
     #[must_use]
@@ -681,6 +717,42 @@ impl<T, E> Result<T, E> {
         match self {
             Ok(_) => false,
             Err(e) => f(e),
+        }
+    }
+
+    /// Returns `true` if the result is [`Err`], or it is [`Ok`] and the value inside of it
+    /// matches a predicate.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// #![feature(is_ok_err_or)]
+    /// let x: Result<u32, &str> = Ok(2);
+    /// assert_eq!(x.is_err_or(|x| x > 2), false);
+    ///
+    /// let x: Result<u32, &str> = Ok(10);
+    /// assert_eq!(x.is_err_or(|x| x > 2), true);
+    ///
+    /// let x: Result<u32, &str> = Err("max");
+    /// assert_eq!(x.is_err_or(|x| x > 2), true);
+    ///
+    /// let x: Result<u32, String> = Err("ownership".to_string());
+    /// assert_eq!(x.as_ref().is_err_or(|x| *x > 2), true);
+    /// println!("still alive {:?}", x);
+    /// ```
+    #[must_use]
+    #[inline]
+    #[unstable(feature = "is_ok_err_or", issue = "166740")]
+    #[rustc_const_unstable(feature = "const_result_trait_fn", issue = "144211")]
+    pub const fn is_err_or<F>(self, f: F) -> bool
+    where
+        F: [const] FnOnce(T) -> bool + [const] Destruct,
+        T: [const] Destruct,
+        E: [const] Destruct,
+    {
+        match self {
+            Ok(x) => f(x),
+            Err(_) => true,
         }
     }
 
@@ -842,9 +914,9 @@ impl<T, E> Result<T, E> {
     /// Returns the provided default (if [`Err`]), or
     /// applies a function to the contained value (if [`Ok`]).
     ///
-    /// Arguments passed to `map_or` are eagerly evaluated; if you are passing
+    /// The `default` argument passed to `map_or` is eagerly evaluated; if you are passing
     /// the result of a function call, it is recommended to use [`map_or_else`],
-    /// which is lazily evaluated.
+    /// which lazily evaluates `default`.
     ///
     /// [`map_or_else`]: Result::map_or_else
     ///
@@ -1181,7 +1253,7 @@ impl<T, E> Result<T, E> {
     {
         match self {
             Ok(t) => t,
-            Err(e) => unwrap_failed(msg, &e),
+            Err(e) => unwrap_failed(msg, e),
         }
     }
 
@@ -1229,7 +1301,7 @@ impl<T, E> Result<T, E> {
     {
         match self {
             Ok(t) => t,
-            Err(e) => unwrap_failed("called `Result::unwrap()` on an `Err` value", &e),
+            Err(e) => unwrap_failed("called `Result::unwrap()` on an `Err` value", e),
         }
     }
 
@@ -1294,7 +1366,7 @@ impl<T, E> Result<T, E> {
         T: fmt::Debug,
     {
         match self {
-            Ok(t) => unwrap_failed(msg, &t),
+            Ok(t) => unwrap_failed(msg, t),
             Err(e) => e,
         }
     }
@@ -1325,7 +1397,7 @@ impl<T, E> Result<T, E> {
         T: fmt::Debug,
     {
         match self {
-            Ok(t) => unwrap_failed("called `Result::unwrap_err()` on an `Ok` value", &t),
+            Ok(t) => unwrap_failed("called `Result::unwrap_err()` on an `Ok` value", t),
             Err(e) => e,
         }
     }
@@ -1343,9 +1415,6 @@ impl<T, E> Result<T, E> {
     /// # Examples
     ///
     /// ```
-    /// # #![feature(never_type)]
-    /// # #![feature(unwrap_infallible)]
-    ///
     /// fn only_good_news() -> Result<String, !> {
     ///     Ok("this is fine".into())
     /// }
@@ -1353,7 +1422,7 @@ impl<T, E> Result<T, E> {
     /// let s: String = only_good_news().into_ok();
     /// println!("{s}");
     /// ```
-    #[unstable(feature = "unwrap_infallible", issue = "61695")]
+    #[stable(feature = "unwrap_infallible", since = "1.101.0")]
     #[inline]
     #[rustc_allow_const_fn_unstable(const_precise_live_drops)]
     #[rustc_const_unstable(feature = "const_convert", issue = "143773")]
@@ -1380,9 +1449,6 @@ impl<T, E> Result<T, E> {
     /// # Examples
     ///
     /// ```
-    /// # #![feature(never_type)]
-    /// # #![feature(unwrap_infallible)]
-    ///
     /// fn only_bad_news() -> Result<!, String> {
     ///     Err("Oops, it failed".into())
     /// }
@@ -1390,7 +1456,7 @@ impl<T, E> Result<T, E> {
     /// let error: String = only_bad_news().into_err();
     /// println!("{error}");
     /// ```
-    #[unstable(feature = "unwrap_infallible", issue = "61695")]
+    #[stable(feature = "unwrap_infallible", since = "1.101.0")]
     #[inline]
     #[rustc_allow_const_fn_unstable(const_precise_live_drops)]
     #[rustc_const_unstable(feature = "const_convert", issue = "143773")]
@@ -1738,6 +1804,7 @@ impl<T, E> Result<&T, E> {
     /// ```
     #[inline]
     #[stable(feature = "result_cloned", since = "1.59.0")]
+    #[expect(clippy::map_clone, reason = "implements Result::cloned")]
     pub fn cloned(self) -> Result<T, E>
     where
         T: Clone,
@@ -1863,12 +1930,22 @@ impl<T, E> Result<Result<T, E>, E> {
 }
 
 // This is a separate function to reduce the code size of the methods
+//
+// Take `error` by value so that `unwrap` doesn't need to include a landing pad to drop `error`
+// during unwinding. This reduces the size of `unwrap` and allows it to be MIR inlined.
 #[cfg(not(panic = "immediate-abort"))]
-#[inline(never)]
+#[rustc_no_mir_inline]
 #[cold]
 #[track_caller]
-fn unwrap_failed(msg: &str, error: &dyn fmt::Debug) -> ! {
-    panic!("{msg}: {error:?}");
+fn unwrap_failed<T: fmt::Debug>(msg: &str, error: T) -> ! {
+    // Do the actual formatting with a `&dyn Debug` to reduce code size.
+    #[inline(never)]
+    #[cold]
+    #[track_caller]
+    fn unwrap_failed_inner(msg: &str, error: &dyn fmt::Debug) -> ! {
+        panic!("{msg}: {error:?}")
+    }
+    unwrap_failed_inner(msg, &error)
 }
 
 // This is a separate function to avoid constructing a `dyn Debug`
@@ -1879,7 +1956,7 @@ fn unwrap_failed(msg: &str, error: &dyn fmt::Debug) -> ! {
 #[inline]
 #[cold]
 #[track_caller]
-const fn unwrap_failed<T>(_msg: &str, _error: &T) -> ! {
+const fn unwrap_failed<T>(_msg: &str, _error: T) -> ! {
     panic!()
 }
 
@@ -2112,7 +2189,7 @@ unsafe impl<A> TrustedLen for IntoIter<A> {}
 /////////////////////////////////////////////////////////////////////////////
 
 #[stable(feature = "rust1", since = "1.0.0")]
-impl<A, E, V: FromIterator<A>> FromIterator<Result<A, E>> for Result<V, E> {
+impl<T, E, V: FromIterator<T>> FromIterator<Result<T, E>> for Result<V, E> {
     /// Takes each element in the `Iterator`: if it is an `Err`, no further
     /// elements are taken, and the `Err` is returned. Should no `Err` occur, a
     /// container with the values of each `Result` is returned.
@@ -2156,7 +2233,7 @@ impl<A, E, V: FromIterator<A>> FromIterator<Result<A, E>> for Result<V, E> {
     /// Since the third element caused an underflow, no further elements were taken,
     /// so the final value of `shared` is 6 (= `3 + 2 + 1`), not 16.
     #[inline]
-    fn from_iter<I: IntoIterator<Item = Result<A, E>>>(iter: I) -> Result<V, E> {
+    fn from_iter<I: IntoIterator<Item = Result<T, E>>>(iter: I) -> Result<V, E> {
         iter::try_process(iter.into_iter(), |i| i.collect())
     }
 }
@@ -2165,7 +2242,7 @@ impl<A, E, V: FromIterator<A>> FromIterator<Result<A, E>> for Result<V, E> {
 #[rustc_const_unstable(feature = "const_try", issue = "74935")]
 const impl<T, E> ops::Try for Result<T, E> {
     type Output = T;
-    type Residual = Result<convert::Infallible, E>;
+    type Residual = Result<!, E>;
 
     #[inline]
     fn from_output(output: Self::Output) -> Self {
@@ -2183,12 +2260,10 @@ const impl<T, E> ops::Try for Result<T, E> {
 
 #[unstable(feature = "try_trait_v2", issue = "84277", old_name = "try_trait")]
 #[rustc_const_unstable(feature = "const_try", issue = "74935")]
-const impl<T, E, F: [const] From<E>> ops::FromResidual<Result<convert::Infallible, E>>
-    for Result<T, F>
-{
+const impl<T, E, F: [const] From<E>> ops::FromResidual<Result<!, E>> for Result<T, F> {
     #[inline]
     #[track_caller]
-    fn from_residual(residual: Result<convert::Infallible, E>) -> Self {
+    fn from_residual(residual: Result<!, E>) -> Self {
         match residual {
             Err(e) => Err(From::from(e)),
         }
@@ -2206,6 +2281,6 @@ const impl<T, E, F: [const] From<E>> ops::FromResidual<ops::Yeet<E>> for Result<
 
 #[unstable(feature = "try_trait_v2_residual", issue = "91285")]
 #[rustc_const_unstable(feature = "const_try", issue = "74935")]
-const impl<T, E> ops::Residual<T> for Result<convert::Infallible, E> {
+const impl<T, E> ops::Residual<T> for Result<!, E> {
     type TryType = Result<T, E>;
 }

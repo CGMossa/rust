@@ -1,9 +1,9 @@
 use rustc_hir::{self as hir, AmbigArg};
 use rustc_infer::infer::TyCtxtInferExt;
+use rustc_lint_defs::{declare_lint, declare_lint_pass};
 use rustc_macros::{Diagnostic, Subdiagnostic};
-use rustc_middle::ty::print::{PrintTraitPredicateExt as _, TraitPredPrintModifiersAndPath};
-use rustc_middle::ty::{self, BottomUpFolder, Ty, TypeFoldable, Unnormalized};
-use rustc_session::{declare_lint, declare_lint_pass};
+use rustc_middle::ty::print::{PrintTraitClauseExt as _, TraitClausePrintModifiersAndPath};
+use rustc_middle::ty::{self, BottomUpFolder, Ty, TypeFoldable, TypingMode, Unnormalized};
 use rustc_span::{Span, kw};
 use rustc_trait_selection::traits::{self, ObligationCtxt};
 
@@ -61,7 +61,7 @@ declare_lint! {
     /// fixed by changing `Tait = impl Sized` into `Tait = impl Sized + Duh`.
     pub OPAQUE_HIDDEN_INFERRED_BOUND,
     Warn,
-    "detects the use of nested `impl Trait` types in associated type bounds that are not general enough"
+    "detects the use of nested `impl Trait` types in associated type bounds that are not general enough",
 }
 
 declare_lint_pass!(OpaqueHiddenInferredBound => [OPAQUE_HIDDEN_INFERRED_BOUND]);
@@ -84,7 +84,9 @@ impl<'tcx> LateLintPass<'tcx> for OpaqueHiddenInferredBound {
         }
 
         let def_id = opaque.def_id.to_def_id();
-        let infcx = &cx.tcx.infer_ctxt().build(cx.typing_mode());
+        // the lint checks the signature's bounds from outside the body while cx.typing_mode() gives the
+        // inside view which reveals the hidden type under the new solver.
+        let infcx = &cx.tcx.infer_ctxt().build(TypingMode::non_body_analysis());
         // For every projection predicate in the opaque type's explicit bounds,
         // check that the type that we're assigning actually satisfies the bounds
         // of the associated type.
@@ -104,7 +106,7 @@ impl<'tcx> LateLintPass<'tcx> for OpaqueHiddenInferredBound {
 
                 // HACK: `impl Trait<Assoc = impl Trait2>` from an RPIT is "ok"...
                 if let ty::Alias(_, ty::AliasTy { kind: ty::Opaque { def_id: opaque_def_id }, .. }) =
-                    *proj_term.kind()
+                    proj_term.kind()
                     && cx.tcx.parent(opaque_def_id) == def_id
                     && matches!(
                         opaque.origin,
@@ -117,7 +119,7 @@ impl<'tcx> LateLintPass<'tcx> for OpaqueHiddenInferredBound {
                 // HACK: `async fn() -> Self` in traits is "ok"...
                 // This is not really that great, but it's similar to why the `-> Self`
                 // return type is well-formed in traits even when `Self` isn't sized.
-                if let ty::Param(param_ty) = *proj_term.kind()
+                if let ty::Param(param_ty) = proj_term.kind()
                     && param_ty.name == kw::SelfUpper
                     && matches!(
                         opaque.origin,
@@ -157,7 +159,7 @@ impl<'tcx> LateLintPass<'tcx> for OpaqueHiddenInferredBound {
                         cx.param_env,
                         Unnormalized::new_wip(assoc_pred),
                     );
-                    if !ocx.evaluate_obligations_error_on_ambiguity().is_empty() {
+                    if !ocx.evaluate_obligations_error_on_ambiguity().no_errors() {
                         // Can't normalize for some reason...?
                         continue;
                     }
@@ -172,7 +174,7 @@ impl<'tcx> LateLintPass<'tcx> for OpaqueHiddenInferredBound {
                     // If that predicate doesn't hold modulo regions (but passed during type-check),
                     // then we must've taken advantage of the hack in `project_and_unify_types` where
                     // we replace opaques with inference vars. Emit a warning!
-                    if !ocx.evaluate_obligations_error_on_ambiguity().is_empty() {
+                    if !ocx.evaluate_obligations_error_on_ambiguity().no_errors() {
                         // If it's a trait bound and an opaque that doesn't satisfy it,
                         // then we can emit a suggestion to add the bound.
                         let add_bound = match (proj_term.kind(), assoc_pred.kind().skip_binder()) {
@@ -180,7 +182,7 @@ impl<'tcx> LateLintPass<'tcx> for OpaqueHiddenInferredBound {
                                 ty::Alias(_, ty::AliasTy { kind: ty::Opaque { def_id }, .. }),
                                 ty::ClauseKind::Trait(trait_pred),
                             ) => Some(AddBound {
-                                suggest_span: cx.tcx.def_span(*def_id).shrink_to_hi(),
+                                suggest_span: cx.tcx.def_span(def_id).shrink_to_hi(),
                                 trait_ref: trait_pred.print_modifiers_and_trait_path(),
                             }),
                             _ => None,
@@ -229,5 +231,5 @@ struct OpaqueHiddenInferredBoundLint<'tcx> {
 struct AddBound<'tcx> {
     #[primary_span]
     suggest_span: Span,
-    trait_ref: TraitPredPrintModifiersAndPath<'tcx>,
+    trait_ref: TraitClausePrintModifiersAndPath<'tcx>,
 }

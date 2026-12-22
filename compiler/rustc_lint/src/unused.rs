@@ -1,14 +1,15 @@
-use rustc_ast::util::{classify, parser};
-use rustc_ast::{self as ast, ExprKind, FnRetTy, ForLoop, HasAttrs as _, StmtKind};
+use rustc_ast::{
+    self as ast, ExprKind, FnRetTy, ForLoop, HasAttrs as _, StmtKind, classify, parser,
+};
 use rustc_data_structures::fx::FxHashMap;
 use rustc_errors::MultiSpan;
-use rustc_hir::{self as hir};
+use rustc_hir as hir;
+use rustc_lint_defs::{declare_lint, declare_lint_pass, impl_lint_pass};
 use rustc_middle::ty::{self, adjustment};
-use rustc_session::{declare_lint, declare_lint_pass, impl_lint_pass};
 use rustc_span::edition::Edition::Edition2015;
 use rustc_span::{BytePos, Span, kw, sym};
 
-use crate::lints::{
+use crate::diagnostics::{
     PathStatementDrop, PathStatementDropSub, PathStatementNoEffect, UnusedAllocationDiag,
     UnusedAllocationMutDiag, UnusedDelim, UnusedDelimSuggestion, UnusedImportBracesDiag,
 };
@@ -34,7 +35,7 @@ declare_lint! {
     /// It is usually a mistake to have a statement that has no effect.
     pub PATH_STATEMENTS,
     Warn,
-    "path statements with no effect"
+    "path statements with no effect",
 }
 
 declare_lint_pass!(PathStatements => [PATH_STATEMENTS]);
@@ -134,6 +135,94 @@ trait UnusedDelimLint {
         right_pos: Option<BytePos>,
         is_kw: bool,
     );
+
+    /// Returns whether the outer braces of a single-expression function/method
+    /// argument block can be removed.
+    ///
+    /// In Rust 2024, `{ expr }` can drop tail-expression temporaries before the
+    /// call starts. Removing the block may extend those temporaries, so lint only
+    /// expression forms that are harmless here.
+    fn expr_allows_remove_arg_block(expr: &ast::Expr) -> bool {
+        use ast::ExprKind::*;
+
+        match &expr.peel_parens().kind {
+            Lit(_) | IncludedBytes(_) | Path(..) => true,
+            Unary(_, expr)
+            | Cast(expr, _)
+            | Type(expr, _)
+            | Use(expr, _)
+            | Await(expr, _)
+            | Try(expr)
+            | Move(expr, _)
+            | AddrOf(_, _, expr)
+            | RawHandle(expr)
+            | UnsafeBinderCast(_, expr, _) => Self::expr_allows_remove_arg_block(expr),
+            Array(exprs) | Tup(exprs) => {
+                exprs.iter().all(|expr| Self::expr_allows_remove_arg_block(expr))
+            }
+            Binary(_, lhs, rhs) | Assign(lhs, rhs, _) | AssignOp(_, lhs, rhs) => {
+                Self::expr_allows_remove_arg_block(lhs) && Self::expr_allows_remove_arg_block(rhs)
+            }
+            Index(base, index, _) => {
+                Self::expr_allows_remove_arg_block(base)
+                    && Self::expr_allows_remove_arg_block(index)
+            }
+            Range(start, end, _) => {
+                start.as_ref().is_none_or(|expr| Self::expr_allows_remove_arg_block(expr))
+                    && end.as_ref().is_none_or(|expr| Self::expr_allows_remove_arg_block(expr))
+            }
+            Struct(expr) => {
+                expr.fields.iter().all(|field| Self::expr_allows_remove_arg_block(&field.expr))
+                    && match &expr.rest {
+                        ast::StructRest::Base(expr) => Self::expr_allows_remove_arg_block(expr),
+                        ast::StructRest::Rest(_) | ast::StructRest::None => true,
+                        ast::StructRest::NoneWithError(_) => false,
+                    }
+            }
+            Repeat(expr, _) => Self::expr_allows_remove_arg_block(expr),
+            ConstBlock(_)
+            | If(..)
+            | While(..)
+            | ForLoop { .. }
+            | Loop(..)
+            | Match(..)
+            | Closure(_)
+            | Block(..)
+            | Gen(..)
+            | TryBlock(..)
+            | Break(..)
+            | Continue(_)
+            | Ret(_)
+            | InlineAsm(_)
+            | OffsetOf(..)
+            | Yield(_)
+            | Yeet(_)
+            | Paren(_)
+            | Become(_) => true,
+            Call(..) | MethodCall(_) | Let(..) | Field(..) | MacCall(_) | FormatArgs(_) => false,
+            // FIXME(temporary_rescoping): we can be more precise
+            Rescope(..) => false,
+            // `gca!()` is invalid in function/method argument position.
+            Gca(_) => false,
+            // don't lint for placeholder/error-recovery
+            Underscore | Err(_) | Dummy => false,
+
+            // FIXME(scrabsha):
+            ExprKind::ViewProjection(..) => unimplemented!(),
+        }
+    }
+
+    /// Returns whether `{ expr }` must be kept in function/method argument
+    /// position to avoid changing temporary lifetime semantics.
+    fn needs_arg_block_to_preserve_temporaries(
+        ctx: UnusedDelimsCtx,
+        arg_block: &ast::Expr,
+        expr: &ast::Expr,
+    ) -> bool {
+        matches!(ctx, UnusedDelimsCtx::FunctionArg | UnusedDelimsCtx::MethodArg)
+            && arg_block.span.edition().at_least_rust_2024()
+            && !Self::expr_allows_remove_arg_block(expr)
+    }
 
     fn is_expr_delims_necessary(
         inner: &ast::Expr,
@@ -309,17 +398,39 @@ trait UnusedDelimLint {
         keep_space: (bool, bool),
         is_kw: bool,
     ) {
+        if cx.in_external_macro_item {
+            return;
+        }
+        let sm = cx.sess().source_map();
+        // The warning points at the delimiter alone. The help only does so if there is a comment
+        // between the delimiter and the inner value, so the comment is kept.
+        let shrink = |span: Span, open: bool, in_help: bool| -> Span {
+            if span.is_empty() {
+                return span;
+            }
+            let (delim, gap) = if open {
+                let delim = span.with_hi(span.lo() + BytePos(1));
+                (delim, span.with_lo(delim.hi()))
+            } else {
+                let delim = span.with_lo(span.hi() - BytePos(1));
+                (delim, span.with_hi(delim.lo()))
+            };
+            let is_delim =
+                sm.span_to_snippet(delim).is_ok_and(|s| matches!(&*s, "(" | ")" | "{" | "}"));
+            let has_comment = sm.span_to_snippet(gap).is_ok_and(|s| !s.trim().is_empty());
+            if is_delim && (!in_help || has_comment) { delim } else { span }
+        };
         let primary_span = if let Some((lo, hi)) = spans {
             if hi.is_empty() {
                 // do not point at delims that do not exist
                 return;
             }
-            MultiSpan::from(vec![lo, hi])
+            MultiSpan::from(vec![shrink(lo, true, false), shrink(hi, false, false)])
         } else {
             MultiSpan::from(value_span)
         };
         let suggestion = spans.map(|(lo, hi)| {
-            let sm = cx.sess().source_map();
+            let (lo, hi) = (shrink(lo, true, true), shrink(hi, false, true));
             let lo_replace = if (keep_space.0 || is_kw)
                 && let Ok(snip) = sm.span_to_prev_source(lo)
                 && !snip.ends_with(' ')
@@ -471,7 +582,7 @@ trait UnusedDelimLint {
                 if let Some((init, els)) = local.kind.init_else_opt() {
                     if els.is_some()
                         && let ExprKind::Paren(paren) = &init.kind
-                        && !init.span.eq_ctxt(paren.span)
+                        && init.span.ctxt() != paren.span.ctxt()
                     {
                         // This branch prevents cases where parentheses wrap an expression
                         // resulting from macro expansion, such as:
@@ -561,7 +672,7 @@ declare_lint! {
     /// preferred style for writing these expressions.
     pub(super) UNUSED_PARENS,
     Warn,
-    "`if`, `match`, `while` and `return` do not need parentheses"
+    "`if`, `match`, `while` and `return` do not need parentheses",
 }
 
 #[derive(Default)]
@@ -701,6 +812,14 @@ impl UnusedParens {
         }
     }
 
+    /// A pattern that a `macro_rules!` metavariable brings in from the call site keeps the call
+    /// site's syntax context, while the pattern's surroundings keep the macro's. Parentheses in
+    /// such a pattern can be required by the matcher even when they are redundant in the
+    /// expansion, so removing them would break the macro call. (Issue #86959)
+    fn pat_is_macro_arg(pat_span: Span, parent_span: Span) -> bool {
+        pat_span.ctxt() != parent_span.ctxt()
+    }
+
     fn cast_followed_by_lt(&self, expr: &ast::Expr) -> Option<ast::NodeId> {
         if let ExprKind::Binary(op, lhs, _rhs) = &expr.kind
             && (op.node == ast::BinOpKind::Lt || op.node == ast::BinOpKind::Shl)
@@ -729,7 +848,8 @@ impl EarlyLintPass for UnusedParens {
 
         match e.kind {
             ExprKind::Let(ref pat, _, _, _) | ExprKind::ForLoop(ForLoop { ref pat, .. }) => {
-                self.check_unused_parens_pat(cx, pat, false, false, (true, true));
+                let avoid_or = Self::pat_is_macro_arg(pat.span, e.span);
+                self.check_unused_parens_pat(cx, pat, avoid_or, false, (true, true));
             }
             // We ignore parens in cases like `if (((let Some(0) = Some(1))))` because we already
             // handle a hard error for them during AST lowering in `lower_expr_mut`, but we still
@@ -808,17 +928,19 @@ impl EarlyLintPass for UnusedParens {
             | Err(_) => {}
             // These are list-like patterns; parens can always be removed.
             TupleStruct(_, _, ps) | Tuple(ps) | Slice(ps) | Or(ps) => {
-                for p in ps {
-                    self.check_unused_parens_pat(cx, p, false, false, keep_space);
+                for sub in ps {
+                    let avoid_or = Self::pat_is_macro_arg(sub.span, p.span);
+                    self.check_unused_parens_pat(cx, sub, avoid_or, false, keep_space);
                 }
             }
             Struct(_, _, fps, _) => {
                 for f in fps {
-                    self.check_unused_parens_pat(cx, &f.pat, false, false, keep_space);
+                    let avoid_or = Self::pat_is_macro_arg(f.pat.span, p.span);
+                    self.check_unused_parens_pat(cx, &f.pat, avoid_or, false, keep_space);
                 }
             }
-            // Avoid linting on `i @ (p0 | .. | pn)` and `box (p0 | .. | pn)`, #64106.
-            Ident(.., Some(p)) | Box(p) | Deref(p) | Guard(p, _) => {
+            // Avoid linting on `i @ (p0 | .. | pn)`, #64106.
+            Ident(.., Some(p)) | Deref(p) | Guard(p, _) => {
                 self.check_unused_parens_pat(cx, p, true, false, keep_space)
             }
             // Avoid linting on `&(mut x)` as `&mut x` has a different meaning, #55342.
@@ -831,6 +953,15 @@ impl EarlyLintPass for UnusedParens {
                     // FIXME(pin_ergonomics): Remove this gate once pinned patterns are stable.
                     || cx.builder.features().pin_ergonomics() =>
             {
+                // Avoid linting on patterns like `&(x @ _)`, as without parens `&x @ _`
+                // it creates confusion and seems like `x` is binding by reference, #165636.
+                if let Paren(ref pat) = p.kind
+                    && *pinned == Pinnedness::Not
+                    && let Ident(_, _, Some(..)) = pat.kind
+                {
+                    return;
+                }
+                // Check other cases.
                 self.check_unused_parens_pat(
                     cx,
                     p,
@@ -856,7 +987,8 @@ impl EarlyLintPass for UnusedParens {
     }
 
     fn check_arm(&mut self, cx: &EarlyContext<'_>, arm: &ast::Arm) {
-        self.check_unused_parens_pat(cx, &arm.pat, false, false, (false, false));
+        let avoid_or = Self::pat_is_macro_arg(arm.pat.span, arm.span);
+        self.check_unused_parens_pat(cx, &arm.pat, avoid_or, false, (false, false));
     }
 
     fn check_ty(&mut self, cx: &EarlyContext<'_>, ty: &ast::Ty) {
@@ -906,7 +1038,7 @@ impl EarlyLintPass for UnusedParens {
 
                 self.with_self_ty_parens = false;
             }
-            ast::TyKind::Ref(_, mut_ty) | ast::TyKind::Ptr(mut_ty) => {
+            ast::TyKind::Ref(_, inner_ty, _) | ast::TyKind::Ptr(inner_ty, _) => {
                 // If this type itself appears in no-bounds position, we propagate its
                 // potentially tighter constraint or risk a false posive (issue 143653).
                 let own_constraint = self.in_no_bounds_pos.get(&ty.id);
@@ -915,7 +1047,7 @@ impl EarlyLintPass for UnusedParens {
                     Some(NoBoundsException::OneBound) => NoBoundsException::OneBound,
                     None => NoBoundsException::OneBound,
                 };
-                self.in_no_bounds_pos.insert(mut_ty.ty.id, constraint);
+                self.in_no_bounds_pos.insert(inner_ty.id, constraint);
             }
             ast::TyKind::TraitObject(bounds, _) | ast::TyKind::ImplTrait(_, bounds) => {
                 for i in 0..bounds.len() {
@@ -1039,7 +1171,7 @@ declare_lint! {
     /// preferred style for writing these expressions.
     pub(super) UNUSED_BRACES,
     Warn,
-    "unnecessary braces around an expression"
+    "unnecessary braces around an expression",
 }
 
 declare_lint_pass!(UnusedBraces => [UNUSED_BRACES]);
@@ -1094,6 +1226,11 @@ impl UnusedDelimLint for UnusedBraces {
                 if let [stmt] = inner.stmts.as_slice()
                     && let ast::StmtKind::Expr(ref expr) = stmt.kind
                     && !Self::is_expr_delims_necessary(expr, ctx, followed_by_block)
+                    // In Rust 2024, this block may drop tail-expression temporaries, such as a
+                    // lock guard, before the loop starts.
+                    && !(ctx == UnusedDelimsCtx::ForIterExpr
+                        && value.span.edition().at_least_rust_2024())
+                    && !Self::needs_arg_block_to_preserve_temporaries(ctx, value, expr)
                     && (ctx != UnusedDelimsCtx::AnonConst
                         || (matches!(expr.kind, ast::ExprKind::Lit(_))
                             && !expr.span.from_expansion()))
@@ -1222,7 +1359,7 @@ declare_lint! {
     /// stylistic choice.
     UNUSED_IMPORT_BRACES,
     Allow,
-    "unnecessary braces around an imported item"
+    "unnecessary braces around an imported item",
 }
 
 declare_lint_pass!(UnusedImportBraces => [UNUSED_IMPORT_BRACES]);
@@ -1231,17 +1368,17 @@ impl UnusedImportBraces {
     fn check_use_tree(&self, cx: &EarlyContext<'_>, use_tree: &ast::UseTree, item: &ast::Item) {
         if let ast::UseTreeKind::Nested { ref items, .. } = use_tree.kind {
             // Recursively check nested UseTrees
-            for (tree, _) in items {
-                self.check_use_tree(cx, tree, item);
+            for tree in items {
+                self.check_use_tree(cx, &tree.inner, item);
             }
 
             // Trigger the lint only if there is one nested item
-            let [(tree, _)] = items.as_slice() else { return };
+            let [tree] = items.as_slice() else { return };
 
             // Trigger the lint if the nested item is a non-self single item
-            let node_name = match tree.kind {
+            let node_name = match tree.inner.kind {
                 ast::UseTreeKind::Simple(rename) => {
-                    let orig_ident = tree.prefix.segments.last().unwrap().ident;
+                    let orig_ident = tree.inner.prefix.segments.last().unwrap().ident;
                     if orig_ident.name == kw::SelfLower {
                         return;
                     }
@@ -1289,7 +1426,7 @@ declare_lint! {
     /// should be used instead to avoid the allocation.
     pub(super) UNUSED_ALLOCATION,
     Warn,
-    "detects unnecessary allocations that can be eliminated"
+    "detects unnecessary allocations that can be eliminated",
 }
 
 declare_lint_pass!(UnusedAllocation => [UNUSED_ALLOCATION]);

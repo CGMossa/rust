@@ -298,12 +298,10 @@ pub enum InitLocation {
 /// Additional information about the initialization.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum InitKind {
-    /// Deep init, even on panic
-    Deep,
-    /// Only does a shallow init
-    Shallow,
-    /// This doesn't initialize the variable on panic (and a panic is possible).
-    NonPanicPathOnly,
+    /// Always initialize the variable.
+    Unconditional,
+    /// Only initializes the variable on the terminator "return" path, excluding panics.
+    OnReturn,
 }
 
 impl fmt::Debug for Init {
@@ -332,7 +330,7 @@ pub struct MovePathLookup<'tcx> {
     /// subsequent search so that it is solely relative to that
     /// base-place). For the remaining lookup, we map the projection
     /// elem to the associated MovePathIndex.
-    projections: FxHashMap<(MovePathIndex, MoveSubPath), MovePathIndex>,
+    projections: FxHashMap<(MovePathIndex, MoveSubPath<'tcx>), MovePathIndex>,
 
     un_derefer: UnDerefer<'tcx>,
 }
@@ -431,27 +429,32 @@ impl<'tcx> MoveData<'tcx> {
 
 /// A projection into a move path producing a child path
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-enum MoveSubPath {
+enum MoveSubPath<'tcx> {
     Deref,
     Field(FieldIdx),
+    Fields(&'tcx [FieldIdx]),
     ConstantIndex(u64),
     Downcast(VariantIdx),
     UnwrapUnsafeBinder,
+    Wrap,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-enum MoveSubPathResult {
-    One(MoveSubPath),
+enum MoveSubPathResult<'tcx> {
+    One(MoveSubPath<'tcx>),
     Subslice { from: u64, to: u64 },
     Skip,
     Stop,
 }
 
-impl MoveSubPath {
-    fn of(elem: ProjectionKind) -> MoveSubPathResult {
+impl<'tcx> MoveSubPath<'tcx> {
+    fn of(elem: ProjectionKind<'tcx>) -> MoveSubPathResult<'tcx> {
         let subpath = match elem {
             // correspond to a MoveSubPath
             ProjectionKind::Deref => MoveSubPath::Deref,
+            ProjectionKind::PhantomDeref => {
+                unreachable!("unexpected PhantomDeref in MoveSubPath::of")
+            }
             ProjectionKind::Field(idx, _) => MoveSubPath::Field(idx),
             ProjectionKind::ConstantIndex { offset, min_length: _, from_end: false } => {
                 MoveSubPath::ConstantIndex(offset)
@@ -478,6 +481,10 @@ impl MoveSubPath {
             ProjectionKind::Subslice { from, to, from_end: false } => {
                 return MoveSubPathResult::Subslice { from, to };
             }
+
+            ProjectionElem::Wrap(_) => MoveSubPath::Wrap,
+
+            ProjectionKind::View(fields) => MoveSubPath::Fields(fields),
         };
 
         MoveSubPathResult::One(subpath)

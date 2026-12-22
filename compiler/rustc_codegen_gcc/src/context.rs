@@ -1,8 +1,10 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
+#[cfg(feature = "master")]
+use gccjit::FnAttribute;
 use gccjit::{Block, CType, Context, Function, FunctionType, LValue, Location, RValue, Type};
-use rustc_abi::{Align, HasDataLayout, PointeeInfo, Size, TargetDataLayout, VariantIdx};
+use rustc_abi::{Align, HasDataLayout, TargetDataLayout, VariantIdx};
 use rustc_codegen_ssa::base::wants_msvc_seh;
 use rustc_codegen_ssa::diagnostics as ssa_errors;
 use rustc_codegen_ssa::traits::{BackendTypes, BaseTypeCodegenMethods, MiscCodegenMethods};
@@ -10,22 +12,25 @@ use rustc_data_structures::base_n::{ALPHANUMERIC_ONLY, ToBaseN};
 use rustc_data_structures::fx::{FxHashMap, FxHashSet};
 use rustc_middle::mir::interpret::Allocation;
 use rustc_middle::mono::CodegenUnit;
-use rustc_middle::span_bug;
 use rustc_middle::ty::layout::{
     FnAbiError, FnAbiOf, FnAbiOfHelpers, FnAbiRequest, HasTyCtxt, HasTypingEnv, LayoutError,
-    LayoutOfHelpers,
+    LayoutOfHelpers, codegen_handle_fn_abi_err,
 };
-use rustc_middle::ty::{self, ExistentialTraitRef, Instance, Ty, TyCtxt};
+use rustc_middle::ty::{self, ExistentialTraitRef, Instance, Intrinsic, Ty, TyCtxt};
 #[cfg(feature = "master")]
 use rustc_session::config::DebugInfo;
 use rustc_session::{PointerAuthSchema, Session};
-use rustc_span::{DUMMY_SP, Span, Symbol, respan};
+use rustc_span::{DUMMY_SP, Span};
+#[cfg(feature = "master")]
+use rustc_target::spec::{Arch, Os};
 use rustc_target::spec::{HasTargetSpec, HasX86AbiOpt, Target, TlsModel, X86Abi};
 
 #[cfg(feature = "master")]
 use crate::abi::conv_to_fn_attribute;
 use crate::callee::get_fn;
 use crate::common::SignType;
+use crate::declare::NamedGlobal;
+use crate::type_::StructTypeKey;
 
 #[cfg_attr(not(feature = "master"), expect(dead_code))]
 pub struct CodegenCx<'gcc, 'tcx> {
@@ -73,6 +78,7 @@ pub struct CodegenCx<'gcc, 'tcx> {
 
     pub supports_128bit_integers: bool,
     pub supports_f16_type: bool,
+    pub supports_f16b_type: bool,
     pub supports_f32_type: bool,
     pub supports_f64_type: bool,
     pub supports_f128_type: bool,
@@ -85,7 +91,20 @@ pub struct CodegenCx<'gcc, 'tcx> {
     pub types: RefCell<FxHashMap<(Ty<'tcx>, Option<VariantIdx>), Type<'gcc>>>,
     pub tcx: TyCtxt<'tcx>,
 
-    pub struct_types: RefCell<FxHashMap<Vec<Type<'gcc>>, Type<'gcc>>>,
+    /// Cache of the anonymous struct types.
+    pub struct_types: RefCell<FxHashMap<StructTypeKey<'gcc>, Type<'gcc>>>,
+
+    /// Cache of the array types used for runs of constant bytes, keyed by length.
+    ///
+    /// libgccjit mints a fresh type on every `new_array_type`, and struct types are keyed on their
+    /// field types, so without this two equal byte runs would yield two distinct anonymous structs.
+    pub byte_array_types: RefCell<FxHashMap<usize, Type<'gcc>>>,
+
+    /// Cache of the return types of the pairs returned in two registers, keyed by the types of the
+    /// two scalars.
+    pub two_register_pair_types: RefCell<FxHashMap<(Type<'gcc>, Type<'gcc>), Type<'gcc>>>,
+    /// The types of `two_register_pair_types`.
+    pub two_register_pair_type_set: RefCell<FxHashSet<Type<'gcc>>>,
 
     /// Cache instances of monomorphic and polymorphic items
     pub instances: RefCell<FxHashMap<Instance<'tcx>, LValue<'gcc>>>,
@@ -101,8 +120,11 @@ pub struct CodegenCx<'gcc, 'tcx> {
     /// Mapping from function to indexes of on stack parameters.
     pub on_stack_function_params: RefCell<FxHashMap<Function<'gcc>, FxHashSet<usize>>>,
 
-    /// Cache of emitted const globals (value -> global)
-    pub const_globals: RefCell<FxHashMap<RValue<'gcc>, RValue<'gcc>>>,
+    /// Local holding the return value of the defined functions returning it in memory.
+    pub functions_with_indirect_return: RefCell<FxHashMap<Function<'gcc>, LValue<'gcc>>>,
+
+    /// Cache of emitted const globals (value -> global and its alignment)
+    pub const_globals: RefCell<FxHashMap<RValue<'gcc>, (RValue<'gcc>, Align)>>,
 
     /// Map from the address of a global variable (rvalue) to the global variable itself (lvalue).
     /// FIXME(antoyo): remove when the rustc API is fixed.
@@ -112,7 +134,7 @@ pub struct CodegenCx<'gcc, 'tcx> {
     pub const_str_cache: RefCell<FxHashMap<String, LValue<'gcc>>>,
 
     /// Cache of globals.
-    pub globals: RefCell<FxHashMap<String, RValue<'gcc>>>,
+    pub globals: RefCell<FxHashMap<String, NamedGlobal<'gcc>>>,
 
     /// A counter that is used for generating local symbol names
     local_gen_sym_counter: Cell<usize>,
@@ -122,12 +144,27 @@ pub struct CodegenCx<'gcc, 'tcx> {
 
     eh_personality: Cell<Option<Function<'gcc>>>,
     #[cfg(feature = "master")]
-    pub rust_try_fn: Cell<Option<(Type<'gcc>, Function<'gcc>)>>,
+    pub rust_try_fn: Cell<Option<Function<'gcc>>>,
 
-    pub pointee_infos: RefCell<FxHashMap<(Ty<'tcx>, Size), Option<PointeeInfo>>>,
-
+    /// Cleanup landing pads, with the variable holding the exception they unwind with, so `invoke`
+    /// can tell an unwind edge into a cleanup from a catch/terminate.
     #[cfg(feature = "master")]
-    pub cleanup_blocks: RefCell<FxHashSet<Block<'gcc>>>,
+    pub landing_pads: RefCell<FxHashMap<Block<'gcc>, LValue<'gcc>>>,
+    /// Catch blocks of `catch_unwind`, with the variable their handlers store the exception in.
+    #[cfg(feature = "master")]
+    pub catch_pads: RefCell<FxHashMap<Block<'gcc>, LValue<'gcc>>>,
+    /// The blocks `rustc_codegen_ssa` created for the current function, from which
+    /// `finish_landing_pads` walks its control flow.
+    #[cfg(all(feature = "master", debug_assertions))]
+    codegen_blocks: RefCell<Vec<Block<'gcc>>>,
+    /// Terminate blocks, the only blocks other than landing pads and catch blocks that an `invoke`
+    /// can unwind to.
+    #[cfg(all(feature = "master", debug_assertions))]
+    pub terminate_pads: RefCell<FxHashSet<Block<'gcc>>>,
+    /// The `_Unwind_Resume` declaration that `unwind_resume` calls through a pointer, declared on
+    /// first use.
+    #[cfg(feature = "master")]
+    unwind_resume: Cell<Option<Function<'gcc>>>,
     /// The alignment of a u128/i128 type.
     // We cache this, since it is needed for alignment checks during loads.
     pub int128_align: Align,
@@ -141,6 +178,7 @@ impl<'gcc, 'tcx> CodegenCx<'gcc, 'tcx> {
         tcx: TyCtxt<'tcx>,
         supports_128bit_integers: bool,
         supports_f16_type: bool,
+        supports_f16b_type: bool,
         supports_f32_type: bool,
         supports_f64_type: bool,
         supports_f128_type: bool,
@@ -170,7 +208,7 @@ impl<'gcc, 'tcx> CodegenCx<'gcc, 'tcx> {
             {
                 // Since libgccjit 12 doesn't contain the fix to compare aligned integer types,
                 // only align u128 and i128.
-                if layout.ty.int_size_and_signed(tcx).0.bytes() == 16 {
+                if layout.ty.int_size_and_signedness(tcx).0.bytes() == 16 {
                     context.new_c_type(ctype).get_aligned(align)
                 } else {
                     context.new_c_type(ctype)
@@ -226,19 +264,13 @@ impl<'gcc, 'tcx> CodegenCx<'gcc, 'tcx> {
         let isize_type = usize_type;
         let bool_type = context.new_type::<bool>();
 
-        let mut functions = FxHashMap::default();
-        let builtins = ["abort"];
-
-        for builtin in builtins.iter() {
-            functions.insert(builtin.to_string(), context.get_builtin_function(builtin));
-        }
+        let functions = FxHashMap::default();
 
         let mut cx = Self {
             int128_align: tcx
                 .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(tcx.types.i128))
                 .expect("Can't get the layout of `i128`")
-                .align
-                .abi,
+                .align,
             const_cache: Default::default(),
             codegen_unit,
             context,
@@ -277,6 +309,7 @@ impl<'gcc, 'tcx> CodegenCx<'gcc, 'tcx> {
 
             supports_128bit_integers,
             supports_f16_type,
+            supports_f16b_type,
             supports_f32_type,
             supports_f64_type,
             supports_f128_type,
@@ -289,6 +322,7 @@ impl<'gcc, 'tcx> CodegenCx<'gcc, 'tcx> {
             function_instances: Default::default(),
             intrinsic_instances: Default::default(),
             on_stack_function_params: Default::default(),
+            functions_with_indirect_return: Default::default(),
             vtables: Default::default(),
             const_globals: Default::default(),
             global_lvalues: Default::default(),
@@ -298,29 +332,101 @@ impl<'gcc, 'tcx> CodegenCx<'gcc, 'tcx> {
             types: Default::default(),
             tcx,
             struct_types: Default::default(),
+            byte_array_types: Default::default(),
+            two_register_pair_types: Default::default(),
+            two_register_pair_type_set: Default::default(),
             local_gen_sym_counter: Cell::new(0),
             global_gen_sym_counter: Cell::new(0),
             eh_personality: Cell::new(None),
             #[cfg(feature = "master")]
             rust_try_fn: Cell::new(None),
-            pointee_infos: Default::default(),
             #[cfg(feature = "master")]
-            cleanup_blocks: Default::default(),
+            landing_pads: Default::default(),
+            #[cfg(feature = "master")]
+            catch_pads: Default::default(),
+            #[cfg(all(feature = "master", debug_assertions))]
+            codegen_blocks: Default::default(),
+            #[cfg(all(feature = "master", debug_assertions))]
+            terminate_pads: Default::default(),
+            #[cfg(feature = "master")]
+            unwind_resume: Cell::new(None),
         };
         // FIXME(antoyo): instead of doing this, add SsizeT to libgccjit.
         cx.isize_type = usize_type.to_signed(&cx);
         cx
     }
 
-    pub fn rvalue_as_function(&self, value: RValue<'gcc>) -> Function<'gcc> {
-        let function: Function<'gcc> = unsafe { std::mem::transmute(value) };
-        debug_assert!(
-            self.functions.borrow().values().any(|value| *value == function),
-            "{:?} ({:?}) is not a function",
-            value,
-            value.get_type()
-        );
-        function
+    /// A pointer to the function that continues unwinding at the end of a cleanup. It must not be
+    /// `__builtin_unwind_resume`: `ipa-pure-const` doesn't count it as throwing, so the callers of
+    /// a function that resumes with it lose their cleanups and `catch_unwind` catches.
+    #[cfg(feature = "master")]
+    pub fn unwind_resume(&self) -> RValue<'gcc> {
+        let void_pointer = self.type_void().make_pointer();
+        let function = self.unwind_resume.get().unwrap_or_else(|| {
+            // The same choice as std's `unwind` crate, whose unwinder this resumes.
+            let target = &self.tcx.sess.target;
+            let name =
+                if target.is_like_darwin && target.arch == Arch::Arm && target.os != Os::WatchOs {
+                    "_Unwind_SjLj_Resume"
+                } else {
+                    "_Unwind_Resume"
+                };
+            let existing_function = self.functions.borrow().get(name).copied();
+            let function = existing_function.unwrap_or_else(|| {
+                let function = self.declare_func(name, self.type_void(), &[void_pointer], false);
+                function.add_attribute(FnAttribute::Cold);
+                function.add_attribute(FnAttribute::NoReturn);
+                function
+            });
+            self.unwind_resume.set(Some(function));
+            function
+        });
+        // The crate can declare or define the function with another signature, like the
+        // `_Unwind_Resume` stubs of `no_std` programs.
+        let pointer_type =
+            self.context.new_function_pointer_type(None, self.type_void(), &[void_pointer], false);
+        self.context.new_cast(None, function.get_address(None), pointer_type)
+    }
+
+    /// Create a block requested by `rustc_codegen_ssa`, through `append_block` and
+    /// `append_sibling_block`; cg_gcc's own helper blocks use `Function::new_block` directly.
+    /// Debug builds remember these blocks: `finish_landing_pads` walks the control flow from them
+    /// to check that no normal edge reaches a landing pad, wherever in cg_gcc the edge was made.
+    pub fn new_codegen_block(&self, function: Function<'gcc>, name: &str) -> Block<'gcc> {
+        let block = function.new_block(name);
+        #[cfg(all(feature = "master", debug_assertions))]
+        self.codegen_blocks.borrow_mut().push(block);
+        block
+    }
+
+    /// Forget the landing pads of the function that was just defined, checking in debug builds
+    /// that only unwind edges reach them: their exception variable is only set on those edges.
+    #[cfg(feature = "master")]
+    pub fn finish_landing_pads(&self) {
+        #[cfg(debug_assertions)]
+        {
+            // The handlers in `invoke`'s regions are no block's successor, so this walk sees every
+            // other edge, including those of the blocks cg_gcc adds itself.
+            let landing_pads = self.landing_pads.borrow();
+            let catch_pads = self.catch_pads.borrow();
+            let mut pending = std::mem::take(&mut *self.codegen_blocks.borrow_mut());
+            let mut visited: FxHashSet<Block<'gcc>> = pending.iter().copied().collect();
+            while let Some(block) = pending.pop() {
+                for successor in block.get_successors() {
+                    assert!(
+                        !landing_pads.contains_key(&successor)
+                            && !catch_pads.contains_key(&successor),
+                        "a normal edge reaches a landing pad",
+                    );
+                    if visited.insert(successor) {
+                        pending.push(successor);
+                    }
+                }
+            }
+            self.terminate_pads.borrow_mut().clear();
+        }
+        self.landing_pads.borrow_mut().clear();
+        self.catch_pads.borrow_mut().clear();
     }
 
     pub fn is_native_int_type(&self, typ: Type<'gcc>) -> bool {
@@ -377,10 +483,18 @@ impl<'gcc, 'tcx> CodegenCx<'gcc, 'tcx> {
     }
 }
 
+pub struct PhiBuilder<'gcc> {
+    /// `None` means this `PhiBuilder` is empty and no temp variable has been created.
+    /// `Some(temp, type)` means that the result of the phi should be stored to `temp`, which has
+    /// the type `type`.
+    pub(crate) var: Option<(LValue<'gcc>, Type<'gcc>)>,
+}
+
 impl<'gcc, 'tcx> BackendTypes for CodegenCx<'gcc, 'tcx> {
     type Function = Function<'gcc>;
     type BasicBlock = Block<'gcc>;
     type Funclet = (); // FIXME(antoyo)
+    type PhiBuilder = PhiBuilder<'gcc>;
 
     type Value = RValue<'gcc>;
     type Type = Type<'gcc>;
@@ -407,7 +521,7 @@ impl<'gcc, 'tcx> MiscCodegenMethods<'tcx> for CodegenCx<'gcc, 'tcx> {
         instance: Instance<'tcx>,
         _pointer_auth_schema: Option<&PointerAuthSchema>,
     ) -> RValue<'gcc> {
-        let func_name = self.tcx.symbol_name(instance).name;
+        let func_name = self.symbol_name(instance);
 
         let func = if let Some(variable) = self.get_declared_value(func_name) {
             return variable;
@@ -451,25 +565,27 @@ impl<'gcc, 'tcx> MiscCodegenMethods<'tcx> for CodegenCx<'gcc, 'tcx> {
         }
         let tcx = self.tcx;
         let func = match tcx.lang_items().eh_personality() {
-            Some(def_id) if !wants_msvc_seh(self.sess()) => {
+            Some(def_id) if !wants_msvc_seh(&self.sess().target) => {
                 let instance = ty::Instance::expect_resolve(
                     tcx,
                     self.typing_env(),
                     def_id,
-                    ty::List::empty(),
+                    ty::GenericArgs::empty(),
                     DUMMY_SP,
                 );
 
-                let symbol_name = tcx.symbol_name(instance).name;
+                let symbol_name = self.symbol_name(instance);
                 let fn_abi = self.fn_abi_of_instance(instance, ty::List::empty());
                 self.linkage.set(FunctionType::Extern);
                 self.declare_fn(symbol_name, fn_abi)
             }
             _ => {
-                let name = if wants_msvc_seh(self.sess()) {
+                let rust_name;
+                let name = if wants_msvc_seh(&self.sess().target) {
                     "__CxxFrameHandler3"
                 } else {
-                    "rust_eh_personality"
+                    rust_name = rustc_symbol_mangling::eh_personality_symbol(tcx);
+                    &rust_name
                 };
                 self.declare_func(name, self.type_i32(), &[], true)
             }
@@ -495,7 +611,9 @@ impl<'gcc, 'tcx> MiscCodegenMethods<'tcx> for CodegenCx<'gcc, 'tcx> {
         let entry_name = self.sess().target.entry_name.as_ref();
         if !self.functions.borrow().contains_key(entry_name) {
             let conv = cfg_select! {
-                feature = "master" => conv_to_fn_attribute(self.sess(), self.sess().target.entry_abi),
+                feature = "master" => {
+                    conv_to_fn_attribute(self.sess(), self.sess().target.entry_abi)
+                }
                 _ => None,
             };
             Some(self.declare_entry_fn(entry_name, fn_type, conv))
@@ -506,7 +624,7 @@ impl<'gcc, 'tcx> MiscCodegenMethods<'tcx> for CodegenCx<'gcc, 'tcx> {
         }
     }
 
-    fn intrinsic_call_expects_place_always(&self, _name: Symbol) -> bool {
+    fn intrinsic_call_expects_place_always(&self, _name: Intrinsic) -> bool {
         true
     }
 }
@@ -560,23 +678,7 @@ impl<'gcc, 'tcx> FnAbiOfHelpers<'tcx> for CodegenCx<'gcc, 'tcx> {
         span: Span,
         fn_abi_request: FnAbiRequest<'tcx>,
     ) -> ! {
-        if let FnAbiError::Layout(LayoutError::SizeOverflow(_) | LayoutError::InvalidSimd { .. }) =
-            err
-        {
-            self.tcx.dcx().emit_fatal(respan(span, err))
-        } else {
-            match fn_abi_request {
-                FnAbiRequest::OfFnPtr { sig, extra_args } => {
-                    span_bug!(span, "`fn_abi_of_fn_ptr({sig}, {extra_args:?})` failed: {err:?}");
-                }
-                FnAbiRequest::OfInstance { instance, extra_args } => {
-                    span_bug!(
-                        span,
-                        "`fn_abi_of_instance({instance}, {extra_args:?})` failed: {err:?}"
-                    );
-                }
-            }
-        }
+        codegen_handle_fn_abi_err(self.tcx, err, span, fn_abi_request).raise_fatal()
     }
 }
 

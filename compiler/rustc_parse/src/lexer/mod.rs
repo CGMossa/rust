@@ -1,20 +1,21 @@
 use diagnostics::make_errors_for_mismatched_closing_delims;
 use rustc_ast::ast::{self, AttrStyle};
-use rustc_ast::token::{self, CommentKind, Delimiter, IdentIsRaw, Token, TokenKind};
+use rustc_ast::token::{self, CommentKind, Delimiter, IdentKind, Token, TokenKind};
 use rustc_ast::tokenstream::TokenStream;
-use rustc_ast::util::unicode::{TEXT_FLOW_CONTROL_CHARS, contains_text_flow_control_chars};
 use rustc_errors::codes::*;
 use rustc_errors::{Applicability, Diag, DiagCtxtHandle, Diagnostic, StashKey};
 use rustc_lexer::{
     Base, Cursor, DocStyle, FrontmatterAllowed, LiteralKind, RawStrError, is_horizontal_whitespace,
 };
-use rustc_literal_escaper::{EscapeError, Mode, check_for_errors};
-use rustc_session::lint::builtin::{
+use rustc_lint_defs::builtin::{
     RUST_2021_PREFIXES_INCOMPATIBLE_SYNTAX, RUST_2024_GUARDED_STRING_INCOMPATIBLE_SYNTAX,
     TEXT_DIRECTION_CODEPOINT_IN_COMMENT, TEXT_DIRECTION_CODEPOINT_IN_LITERAL,
 };
+use rustc_literal_escaper::{EscapeError, Mode, check_for_errors};
 use rustc_session::parse::ParseSess;
+use rustc_span::edition::Edition;
 use rustc_span::{BytePos, Pos, Span, Symbol, sym};
+use rustc_unicode::unicode_properties::emoji::UnicodeEmoji;
 use tracing::debug;
 
 use crate::lexer::diagnostics::TokenTreeDiagInfo;
@@ -237,7 +238,34 @@ impl<'psess, 'src> Lexer<'psess, 'src> {
                         self.dcx().emit_err(crate::diagnostics::CannotBeRawIdent { span, ident: sym });
                     }
                     self.psess.raw_identifier_spans.push(span);
-                    token::Ident(sym, IdentIsRaw::Yes)
+                    token::Ident(sym, IdentKind::Raw)
+                }
+                rustc_lexer::TokenKind::ForcedKeywordIdent => {
+                    let span = self.mk_sp(start, self.pos);
+
+                    if span.edition().at_least_rust_2021() {
+                        let sym = nfc_normalize(self.str_from(start + BytePos(2)));
+                        self.psess.symbol_gallery.insert(sym, span);
+                        self.psess.gated_spans.gate(sym::forced_keywords, span);
+                        token::Ident(sym, IdentKind::ForcedKeyword)
+                    } else {
+                        // Reset the state so that only the `k` was consumed.
+                        self.pos = start + BytePos(1);
+                        self.cursor = Cursor::new(&str_before[1..], FrontmatterAllowed::No);
+
+                        self.psess.buffer_lint(
+                            RUST_2021_PREFIXES_INCOMPATIBLE_SYNTAX,
+                            span,
+                            ast::CRATE_NODE_ID,
+                            crate::diagnostics::ReservedPrefixLint {
+                                subject: "this".into(),
+                                kind: "forced keyword",
+                                edition: Edition::Edition2021,
+                                sugg: self.mk_sp(start, self.pos).shrink_to_hi(),
+                            }
+                        );
+                        self.ident(start)
+                    }
                 }
                 rustc_lexer::TokenKind::UnknownPrefix => {
                     self.report_unknown_prefix(start);
@@ -251,7 +279,7 @@ impl<'psess, 'src> Lexer<'psess, 'src> {
                     let lifetime_name = self.str_from(start);
                     self.last_lifetime = Some(self.mk_sp(start, start + BytePos(1)));
                     let ident = Symbol::intern(lifetime_name);
-                    token::Lifetime(ident, IdentIsRaw::No)
+                    token::Lifetime(ident, IdentKind::Normal)
                 }
                 rustc_lexer::TokenKind::InvalidIdent
                     // Do not recover an identifier with emoji if the codepoint is a confusable
@@ -269,28 +297,37 @@ impl<'psess, 'src> Lexer<'psess, 'src> {
                         .entry(sym)
                         .or_default()
                         .push(span);
-                    token::Ident(sym, IdentIsRaw::No)
+                    token::Ident(sym, IdentKind::Normal)
                 }
                 // split up (raw) c string literals to an ident and a string literal when edition <
                 // 2021.
                 rustc_lexer::TokenKind::Literal {
                     kind: kind @ (LiteralKind::CStr { .. } | LiteralKind::RawCStr { .. }),
                     suffix_start: _,
-                } if !self.mk_sp(start, self.pos).edition().at_least_rust_2021() => {
-                    let prefix_len = match kind {
-                        LiteralKind::CStr { .. } => 1,
-                        LiteralKind::RawCStr { .. } => 2,
+                } if let span = self.mk_sp(start, self.pos) && !span.edition().at_least_rust_2021() => {
+                    let (prefix_len, kind) = match kind {
+                        LiteralKind::CStr { .. } => (1, "C string literal"),
+                        LiteralKind::RawCStr { .. } => (2, "raw C string literal"),
                         _ => unreachable!(),
                     };
 
-                    // reset the state so that only the prefix ("c" or "cr")
-                    // was consumed.
-                    let lit_start = start + BytePos(prefix_len);
-                    self.pos = lit_start;
+                    // reset the state so that only the prefix ("c" or "cr") was consumed.
+                    self.pos = start + BytePos(prefix_len);
                     self.cursor = Cursor::new(&str_before[prefix_len as usize..], FrontmatterAllowed::No);
-                    self.report_unknown_prefix(start);
-                    let prefix_span = self.mk_sp(start, lit_start);
-                    return (Token::new(self.ident(start), prefix_span), preceded_by_whitespace);
+
+                    self.psess.buffer_lint(
+                        RUST_2021_PREFIXES_INCOMPATIBLE_SYNTAX,
+                        span,
+                        ast::CRATE_NODE_ID,
+                        crate::diagnostics::ReservedPrefixLint {
+                            subject: "this".into(),
+                            kind,
+                            edition: Edition::Edition2021,
+                            sugg: self.mk_sp(start, self.pos).shrink_to_hi(),
+                        },
+                    );
+
+                    self.ident(start)
                 }
                 rustc_lexer::TokenKind::GuardedStrPrefix => {
                     self.maybe_report_guarded_str(start, str_before)
@@ -320,22 +357,44 @@ impl<'psess, 'src> Lexer<'psess, 'src> {
                     // this is necessary.
                     let lifetime_name = nfc_normalize(self.str_from(start));
                     self.last_lifetime = Some(self.mk_sp(start, start + BytePos(1)));
+                    let span = self.mk_sp(start, self.pos);
                     if starts_with_number {
-                        let span = self.mk_sp(start, self.pos);
-                        self.dcx()
-                            .struct_err("lifetimes cannot start with a number")
-                            .with_span(span)
-                            .stash(span, StashKey::LifetimeIsChar);
+                        let name = lifetime_name.as_str();
+                        // skip(1) to skip the `'`
+                        let starts_with_number = matches!(
+                            name.chars().skip(1).next(),
+                            Some(c) if c.is_ascii_digit()
+                        );
+                        if name.chars().any(|c| !c.is_ascii() && c.is_emoji_char()) {
+                            self.psess
+                                .bad_unicode_identifiers
+                                .borrow_mut()
+                                .entry(lifetime_name)
+                                .or_default()
+                                .push(span);
+                        }
+                        if starts_with_number {
+                            let mut err = self.dcx()
+                                .struct_err(format!(
+                                    "lifetimes cannot start with a number: `{name}`"
+                                ))
+                                .with_span(span);
+                            if name.len() > 2 {
+                                // Point at the first lifetime name character.
+                                let start_span = self.mk_sp(start + BytePos(1), start + BytePos(2));
+                                err.span(start_span);
+                                err.span_label(span, "");
+                            }
+                            err.stash(span, StashKey::LifetimeIsChar);
+                        }
                     }
-                    token::Lifetime(lifetime_name, IdentIsRaw::No)
+                    token::Lifetime(lifetime_name, IdentKind::Normal)
                 }
                 rustc_lexer::TokenKind::RawLifetime => {
                     self.last_lifetime = Some(self.mk_sp(start, start + BytePos(1)));
 
                     let ident_start = start + BytePos(3);
-                    let prefix_span = self.mk_sp(start, ident_start);
-
-                    if prefix_span.at_least_rust_2021() {
+                    if self.mk_sp(start, ident_start).at_least_rust_2021() {
                         // If the raw lifetime is followed by \' then treat it a normal
                         // lifetime followed by a \', which is to interpret it as a character
                         // literal. In this case, it's always an invalid character literal
@@ -379,26 +438,27 @@ impl<'psess, 'src> Lexer<'psess, 'src> {
                         // Make sure we mark this as a raw identifier.
                         self.psess.raw_identifier_spans.push(span);
 
-                        token::Lifetime(sym, IdentIsRaw::Yes)
+                        token::Lifetime(sym, IdentKind::Raw)
                     } else {
-                        // Otherwise, this should be parsed like `'r`. Warn about it though.
+                        // Reset the state so we just lex the `'r`.
+                        self.pos = start + BytePos(2);
+                        self.cursor = Cursor::new(&str_before[2 as usize..], FrontmatterAllowed::No);
+
+                        let prefix_span = self.mk_sp(start, self.pos);
                         self.psess.buffer_lint(
                             RUST_2021_PREFIXES_INCOMPATIBLE_SYNTAX,
                             prefix_span,
                             ast::CRATE_NODE_ID,
-                            crate::diagnostics::RawPrefix {
-                                label: prefix_span,
-                                suggestion: prefix_span.shrink_to_hi()
-                            },
+                            crate::diagnostics::ReservedPrefixLint {
+                                subject: "`r`".into(),
+                                kind: "prefix",
+                                edition: Edition::Edition2021,
+                                sugg: prefix_span.shrink_to_hi(),
+                            }
                         );
 
-                        // Reset the state so we just lex the `'r`.
-                        let lt_start = start + BytePos(2);
-                        self.pos = lt_start;
-                        self.cursor = Cursor::new(&str_before[2 as usize..], FrontmatterAllowed::No);
-
                         let lifetime_name = nfc_normalize(self.str_from(start));
-                        token::Lifetime(lifetime_name, IdentIsRaw::No)
+                        token::Lifetime(lifetime_name, IdentKind::Normal)
                     }
                 }
                 rustc_lexer::TokenKind::Semi => token::Semi,
@@ -488,7 +548,7 @@ impl<'psess, 'src> Lexer<'psess, 'src> {
         let sym = nfc_normalize(self.str_from(start));
         let span = self.mk_sp(start, self.pos);
         self.psess.symbol_gallery.insert(sym, span);
-        token::Ident(sym, IdentIsRaw::No)
+        token::Ident(sym, IdentKind::Normal)
     }
 
     /// Detect usages of Unicode codepoints changing the direction of the text on screen and loudly
@@ -961,7 +1021,7 @@ impl<'psess, 'src> Lexer<'psess, 'src> {
                     escaped_char(bad_char)
                 ),
             )
-            .emit()
+            .emit_fatal()
     }
 
     fn report_unterminated_raw_string(
@@ -995,10 +1055,10 @@ impl<'psess, 'src> Lexer<'psess, 'src> {
             );
         }
 
-        err.emit()
+        err.emit_fatal()
     }
 
-    fn report_unterminated_block_comment(&self, start: BytePos, doc_style: Option<DocStyle>) {
+    fn report_unterminated_block_comment(&self, start: BytePos, doc_style: Option<DocStyle>) -> ! {
         let msg = match doc_style {
             Some(_) => "unterminated block doc-comment",
             None => "unterminated block comment",
@@ -1041,7 +1101,7 @@ impl<'psess, 'src> Lexer<'psess, 'src> {
                 );
         }
 
-        err.emit();
+        err.emit_fatal();
     }
 
     // RFC 3101 introduced the idea of (reserved) prefixes. As of Rust 2021,
@@ -1089,10 +1149,11 @@ impl<'psess, 'src> Lexer<'psess, 'src> {
                 RUST_2021_PREFIXES_INCOMPATIBLE_SYNTAX,
                 prefix_span,
                 ast::CRATE_NODE_ID,
-                crate::diagnostics::ReservedPrefix {
-                    label: prefix_span,
-                    suggestion: prefix_span.shrink_to_hi(),
-                    prefix: prefix.to_string(),
+                crate::diagnostics::ReservedPrefixLint {
+                    subject: format!("`{prefix}`"),
+                    kind: "prefix",
+                    edition: Edition::Edition2021,
+                    sugg: prefix_span.shrink_to_hi(),
                 },
             );
         }
@@ -1167,18 +1228,15 @@ impl<'psess, 'src> Lexer<'psess, 'src> {
             })
         } else {
             // Before Rust 2024, only emit a lint for migration.
-            self.psess.dyn_buffer_lint(
+            self.psess.buffer_lint(
                 RUST_2024_GUARDED_STRING_INCOMPATIBLE_SYNTAX,
                 span,
                 ast::CRATE_NODE_ID,
-                move |dcx, level| {
-                    if is_string {
-                        crate::diagnostics::ReservedStringLint { suggestion: space_span }
-                            .into_diag(dcx, level)
-                    } else {
-                        crate::diagnostics::ReservedMultihashLint { suggestion: space_span }
-                            .into_diag(dcx, level)
-                    }
+                crate::diagnostics::ReservedPrefixLint {
+                    subject: "this".into(),
+                    kind: if is_string { "guarded string literal" } else { "reserved token" },
+                    edition: Edition::Edition2024,
+                    sugg: space_span,
                 },
             );
 
@@ -1242,12 +1300,48 @@ impl<'psess, 'src> Lexer<'psess, 'src> {
 }
 
 pub fn nfc_normalize(string: &str) -> Symbol {
-    use unicode_normalization::{IsNormalized, UnicodeNormalization, is_nfc_quick};
+    use rustc_unicode::unicode_normalization::{IsNormalized, UnicodeNormalization, is_nfc_quick};
     match is_nfc_quick(string.chars()) {
         IsNormalized::Yes => Symbol::intern(string),
         _ => {
             let normalized_str: String = string.chars().nfc().collect();
             Symbol::intern(&normalized_str)
+        }
+    }
+}
+
+const TEXT_FLOW_CONTROL_CHARS: &[char] = &[
+    '\u{202A}', '\u{202B}', '\u{202D}', '\u{202E}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{202C}',
+    '\u{2069}',
+];
+
+#[inline]
+fn contains_text_flow_control_chars(s: &str) -> bool {
+    // Char   - UTF-8
+    // U+202A - E2 80 AA
+    // U+202B - E2 80 AB
+    // U+202C - E2 80 AC
+    // U+202D - E2 80 AD
+    // U+202E - E2 80 AE
+    // U+2066 - E2 81 A6
+    // U+2067 - E2 81 A7
+    // U+2068 - E2 81 A8
+    // U+2069 - E2 81 A9
+    let mut bytes = s.as_bytes();
+    loop {
+        match memchr::memchr(0xE2, bytes) {
+            Some(idx) => {
+                // bytes are valid UTF-8 -> E2 must be followed by two bytes
+                let ch = &bytes[idx..idx + 3];
+                match ch {
+                    [_, 0x80, 0xAA..=0xAE] | [_, 0x81, 0xA6..=0xA9] => break true,
+                    _ => {}
+                }
+                bytes = &bytes[idx + 3..];
+            }
+            None => {
+                break false;
+            }
         }
     }
 }

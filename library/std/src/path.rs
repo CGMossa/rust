@@ -83,6 +83,7 @@
 
 use core::clone::CloneToUninit;
 
+use crate::alloc::Allocator;
 use crate::borrow::{Borrow, Cow};
 use crate::collections::TryReserveError;
 use crate::error::Error;
@@ -1343,23 +1344,26 @@ impl PathBuf {
         let buf = self.inner.as_encoded_bytes();
         let mut need_sep = buf.last().map(|c| !is_sep_byte(*c)).unwrap_or(false);
 
-        // in the special case of `C:` on Windows, do *not* add a separator
-        let comps = self.components();
+        let self_comps = self.components();
+        let self_prefix_len = self_comps.prefix_len();
 
-        if comps.prefix_len() > 0
-            && comps.prefix_len() == comps.path.len()
-            && comps.prefix.unwrap().is_drive()
+        // in the special case of `C:` on Windows, do *not* add a separator
+        if self_prefix_len > 0
+            && self_prefix_len == self_comps.path.len()
+            && self_comps.prefix.unwrap().is_drive()
         {
             need_sep = false
         }
 
-        let need_clear = if cfg!(target_os = "cygwin") {
-            // If path is absolute and its prefix is none, it is like `/foo`,
-            // and will be handled below.
-            path.prefix().is_some()
+        let path_comps = path.components();
+
+        let need_clear = if cfg!(any(target_os = "windows", target_os = "cygwin")) {
+            // Windows/Cygwin: If path is absolute and its prefix is none, it is like `\foo`
+            // (Windows) or `/foo` (Cygwin), and will be handled below.
+            path_comps.prefix.is_some()
         } else {
             // On Unix: prefix is always None.
-            path.is_absolute() || path.prefix().is_some()
+            path.is_absolute() || path_comps.prefix.is_some()
         };
 
         // absolute `path` replaces `self`
@@ -1367,9 +1371,9 @@ impl PathBuf {
             self.inner.clear();
 
         // verbatim paths need . and .. removed
-        } else if comps.prefix_verbatim() && !path.inner.is_empty() {
-            let mut buf: Vec<_> = comps.collect();
-            for c in path.components() {
+        } else if self_comps.prefix_verbatim() && !path.inner.is_empty() {
+            let mut buf: Vec<_> = self_comps.collect();
+            for c in path_comps {
                 match c {
                     Component::RootDir => {
                         buf.truncate(1);
@@ -1393,23 +1397,15 @@ impl PathBuf {
                     res.push(MAIN_SEPARATOR_STR);
                 }
                 res.push(c.as_os_str());
-
-                need_sep = match c {
-                    Component::RootDir => false,
-                    Component::Prefix(prefix) => {
-                        !prefix.parsed.is_drive() && prefix.parsed.len() > 0
-                    }
-                    _ => true,
-                }
+                need_sep = c != Component::RootDir;
             }
 
             self.inner = res;
             return;
 
         // `path` has a root but no prefix, e.g., `\windows` (Windows only)
-        } else if path.has_root() {
-            let prefix_len = self.components().prefix_remaining();
-            self.inner.truncate(prefix_len);
+        } else if path_comps.has_root() {
+            self.inner.truncate(self_prefix_len);
 
         // `path` is a pure relative path
         } else if need_sep {
@@ -1972,10 +1968,10 @@ impl From<PathBuf> for Box<Path> {
 }
 
 #[stable(feature = "more_box_slice_clone", since = "1.29.0")]
-impl Clone for Box<Path> {
+impl<A: Allocator + Clone> Clone for Box<Path, A> {
     #[inline]
     fn clone(&self) -> Self {
-        self.to_path_buf().into_boxed_path()
+        Box::clone_from_ref_in(&**self, Self::allocator(self).clone())
     }
 }
 
@@ -2025,10 +2021,10 @@ impl From<String> for PathBuf {
 
 #[stable(feature = "path_from_str", since = "1.32.0")]
 impl FromStr for PathBuf {
-    type Err = core::convert::Infallible;
+    type Err = !;
 
     #[inline]
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
+    fn from_str(s: &str) -> Result<Self, !> {
         Ok(PathBuf::from(s))
     }
 }
@@ -2377,7 +2373,7 @@ pub struct NormalizeError;
 impl Path {
     // The following (private!) function allows construction of a path from a u8
     // slice, which is only safe when it is known to follow the OsStr encoding.
-    unsafe fn from_u8_slice(s: &[u8]) -> &Path {
+    pub(crate) unsafe fn from_u8_slice(s: &[u8]) -> &Path {
         unsafe { Path::new(OsStr::from_encoded_bytes_unchecked(s)) }
     }
     // The following (private!) function reveals the byte encoding used for OsStr.
@@ -2487,7 +2483,7 @@ impl Path {
     /// Any non-UTF-8 sequences are replaced with
     /// [`U+FFFD REPLACEMENT CHARACTER`][U+FFFD].
     ///
-    /// [U+FFFD]: super::char::REPLACEMENT_CHARACTER
+    /// [U+FFFD]: char::REPLACEMENT_CHARACTER
     ///
     /// # Examples
     ///
@@ -2574,6 +2570,7 @@ impl Path {
         !self.is_absolute()
     }
 
+    #[cfg(not(target_os = "uefi"))]
     pub(crate) fn prefix(&self) -> Option<Prefix<'_>> {
         self.components().prefix
     }
@@ -2673,7 +2670,7 @@ impl Path {
     #[stable(feature = "path_ancestors", since = "1.28.0")]
     #[inline]
     pub fn ancestors(&self) -> Ancestors<'_> {
-        Ancestors { next: Some(&self) }
+        Ancestors { next: Some(self) }
     }
 
     /// Returns the final component of the `Path`, if there is one.
@@ -2752,7 +2749,6 @@ impl Path {
     /// # Examples
     ///
     /// ```
-    /// #![feature(trim_prefix_suffix)]
     /// use std::path::Path;
     ///
     /// let path = Path::new("/test/haha/foo.txt");
@@ -2770,7 +2766,7 @@ impl Path {
     /// assert_eq!(path.trim_prefix("/haha"), path);
     /// ```
     #[must_use = "this returns the remaining path as a new path, without modifying the original"]
-    #[unstable(feature = "trim_prefix_suffix", issue = "142312")]
+    #[stable(feature = "trim_prefix_suffix", since = "1.100.0")]
     pub fn trim_prefix<P>(&self, base: P) -> &Path
     where
         P: AsRef<Path>,
@@ -2933,7 +2929,7 @@ impl Path {
     #[stable(feature = "path_file_prefix", since = "1.91.0")]
     #[must_use]
     pub fn file_prefix(&self) -> Option<&OsStr> {
-        self.file_name().map(split_file_at_dot).and_then(|(before, _after)| Some(before))
+        self.file_name().map(split_file_at_dot).map(|(before, _after)| before)
     }
 
     /// Extracts the extension (without the leading dot) of [`self.file_name`], if possible.
@@ -2983,7 +2979,8 @@ impl Path {
     #[must_use]
     #[inline]
     pub fn has_trailing_sep(&self) -> bool {
-        self.as_os_str().as_encoded_bytes().last().copied().is_some_and(is_sep_byte)
+        let comps = self.components();
+        self.as_os_str().as_encoded_bytes().last().copied().is_some_and(|b| comps.is_sep_byte(b))
     }
 
     /// Ensures that a path has a trailing [separator](MAIN_SEPARATOR),
@@ -3034,10 +3031,11 @@ impl Path {
     #[must_use]
     #[inline]
     pub fn trim_trailing_sep(&self) -> &Path {
+        let comps = self.components();
         if self.has_trailing_sep() && (!self.has_root() || self.parent().is_some()) {
             let mut bytes = self.inner.as_encoded_bytes();
             while let Some((last, init)) = bytes.split_last()
-                && is_sep_byte(*last)
+                && comps.is_sep_byte(*last)
             {
                 bytes = init;
             }
@@ -3329,7 +3327,7 @@ impl Path {
     /// use std::path::Path;
     ///
     /// let path = Path::new("/Minas/tirith");
-    /// let metadata = path.metadata().expect("metadata call failed");
+    /// let metadata = path.metadata().expect("the path should point to an existing file or directory");
     /// println!("{:?}", metadata.file_type());
     /// ```
     #[stable(feature = "path_ext", since = "1.5.0")]
@@ -3348,7 +3346,7 @@ impl Path {
     /// use std::path::Path;
     ///
     /// let path = Path::new("/Minas/tirith");
-    /// let metadata = path.symlink_metadata().expect("symlink_metadata call failed");
+    /// let metadata = path.symlink_metadata().expect("the path should exist");
     /// println!("{:?}", metadata.file_type());
     /// ```
     #[stable(feature = "path_ext", since = "1.5.0")]
@@ -3424,6 +3422,8 @@ impl Path {
     ///
     /// </div>
     ///
+    /// On Windows this will convert all `/` to `\` unless a [verbatim](Prefix::is_verbatim()) path is given.
+    ///
     /// [`path::absolute`](absolute) is an alternative that preserves `..`.
     /// Or [`Path::canonicalize`] can be used to resolve any `..` by querying the filesystem.
     #[unstable(feature = "normalize_lexically", issue = "134694")]
@@ -3483,7 +3483,7 @@ impl Path {
     /// use std::path::Path;
     ///
     /// let path = Path::new("/laputa/sky_castle.rs");
-    /// let path_link = path.read_link().expect("read_link call failed");
+    /// let path_link = path.read_link().expect("the path should be an existing symbolic link");
     /// ```
     #[stable(feature = "path_ext", since = "1.5.0")]
     #[inline]
@@ -3504,7 +3504,7 @@ impl Path {
     /// use std::path::Path;
     ///
     /// let path = Path::new("/laputa");
-    /// for entry in path.read_dir().expect("read_dir call failed") {
+    /// for entry in path.read_dir().expect("the path should point to an existing directory") {
     ///     if let Ok(entry) = entry {
     ///         println!("{:?}", entry.path());
     ///     }
@@ -3569,7 +3569,7 @@ impl Path {
     ///
     /// ```no_run
     /// use std::path::Path;
-    /// assert!(!Path::new("does_not_exist.txt").try_exists().expect("Can't check existence of file does_not_exist.txt"));
+    /// assert!(!Path::new("does_not_exist.txt").try_exists().expect("the path's existence should be verifiable"));
     /// assert!(Path::new("/root/secret_file.txt").try_exists().is_err());
     /// ```
     ///
@@ -3805,18 +3805,15 @@ impl Hash for Path {
         let bytes = &bytes[prefix_len..];
 
         let mut component_start = 0;
-        // track some extra state to avoid prefix collisions.
-        // ["foo", "bar"] and ["foobar"], will have the same payload bytes
-        // but result in different chunk_bits
-        let mut chunk_bits: usize = 0;
 
         for i in 0..bytes.len() {
             let is_sep = if verbatim { is_verbatim_sep(bytes[i]) } else { is_sep_byte(bytes[i]) };
             if is_sep {
                 if i > component_start {
                     let to_hash = &bytes[component_start..i];
-                    chunk_bits = chunk_bits.wrapping_add(to_hash.len());
-                    chunk_bits = chunk_bits.rotate_right(2);
+                    // for each path segment, include the length of the segment in the hash
+                    // this avoids cases where the path "foo/bar" is equivalent to "foobar"
+                    h.write_length_prefix(to_hash.len());
                     h.write(to_hash);
                 }
 
@@ -3838,12 +3835,9 @@ impl Hash for Path {
 
         if component_start < bytes.len() {
             let to_hash = &bytes[component_start..];
-            chunk_bits = chunk_bits.wrapping_add(to_hash.len());
-            chunk_bits = chunk_bits.rotate_right(2);
+            h.write_length_prefix(to_hash.len());
             h.write(to_hash);
         }
-
-        h.write_usize(chunk_bits);
     }
 }
 

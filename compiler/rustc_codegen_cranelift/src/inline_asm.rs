@@ -5,8 +5,9 @@ use std::fmt::Write;
 use cranelift_codegen::isa::CallConv;
 use rustc_abi::CanonAbi;
 use rustc_ast::ast::{InlineAsmOptions, InlineAsmTemplatePiece};
-use rustc_hir::LangItem;
-use rustc_middle::ty::layout::FnAbiOf;
+use rustc_attr_ir::lang_items::LangItem;
+use rustc_middle::mir::interpret::{GlobalAlloc, PointerArithmetic, Scalar as ConstScalar};
+use rustc_middle::ty::layout::{FnAbiOf, HasTypingEnv as _};
 use rustc_span::sym;
 use rustc_target::asm::*;
 use rustc_target::spec::Arch;
@@ -74,24 +75,47 @@ pub(crate) fn codegen_inline_asm_terminator<'tcx>(
         return;
     }
 
+    // If any input operand is `!`, then  we don't need to generate the asm terminator,
+    // but we still need to evaluate the operands.
+    // We do this in codegen instead of MIR building so that it doesn't affect borrowck.
+    // Fixes an ICE with `!` inline asm inputs (#154904).
+    let mut any_input_uninhabited = false;
+
+    // Using filter_map instead of short-circuiting on a `!` input so we don't skip evaluating
+    // anything important from later operands (e.g. the `cfg!(not(feature = "inline_asm_sym"))` check).
+    // The `rustc_codegen_ssa` version of this code does the `load_scalar` equivalent in a later loop,
+    // so it doesn't need this.
     let operands = operands
         .iter()
-        .map(|operand| match *operand {
-            InlineAsmOperand::In { reg, ref value } => CInlineAsmOperand::In {
-                reg,
-                value: crate::base::codegen_operand(fx, value).load_scalar(fx),
-            },
-            InlineAsmOperand::Out { reg, late, ref place } => CInlineAsmOperand::Out {
+        .filter_map(|operand| match *operand {
+            InlineAsmOperand::In { reg, ref value } => {
+                let value = crate::base::codegen_operand(fx, value);
+                if value.layout().uninhabited {
+                    any_input_uninhabited = true;
+                    None
+                } else {
+                    let value = value.load_scalar(fx);
+                    Some(CInlineAsmOperand::In { reg, value })
+                }
+            }
+            InlineAsmOperand::Out { reg, late, ref place } => Some(CInlineAsmOperand::Out {
                 reg,
                 late,
                 place: place.map(|place| crate::base::codegen_place(fx, place)),
-            },
+            }),
             InlineAsmOperand::InOut { reg, late, ref in_value, ref out_place } => {
-                CInlineAsmOperand::InOut {
-                    reg,
-                    _late: late,
-                    in_value: crate::base::codegen_operand(fx, in_value).load_scalar(fx),
-                    out_place: out_place.map(|place| crate::base::codegen_place(fx, place)),
+                let in_value = crate::base::codegen_operand(fx, in_value);
+                if in_value.layout().uninhabited {
+                    any_input_uninhabited = true;
+                    None
+                } else {
+                    let in_value = in_value.load_scalar(fx);
+                    Some(CInlineAsmOperand::InOut {
+                        reg,
+                        _late: late,
+                        in_value,
+                        out_place: out_place.map(|place| crate::base::codegen_place(fx, place)),
+                    })
                 }
             }
             InlineAsmOperand::Const { ref value } => {
@@ -104,13 +128,63 @@ pub(crate) fn codegen_inline_asm_terminator<'tcx>(
                     )
                 };
 
-                let value = rustc_codegen_ssa::common::asm_const_to_str(
-                    fx.tcx,
-                    span,
-                    scalar.assert_scalar_int(),
-                    fx.layout_of(ty),
-                );
-                CInlineAsmOperand::Const { value }
+                match scalar {
+                    ConstScalar::Int(int) => {
+                        let value = rustc_codegen_ssa::common::asm_const_to_str(
+                            span,
+                            int,
+                            fx.layout_of(ty),
+                        );
+                        Some(CInlineAsmOperand::Const { value })
+                    }
+                    ConstScalar::Ptr(ptr, _) => {
+                        if cfg!(not(feature = "inline_asm_sym")) {
+                            fx.tcx.dcx().span_err(
+                                span,
+                                "asm! and global_asm! sym operands are not yet supported",
+                            );
+                        }
+
+                        let (prov, offset) = ptr.prov_and_relative_offset();
+
+                        let alloc_id = prov.alloc_id();
+
+                        let mut symbol = match fx.tcx.global_alloc(alloc_id) {
+                            GlobalAlloc::Function { instance, .. } => {
+                                fx.tcx.symbol_name(instance).name.to_owned()
+                            }
+                            GlobalAlloc::Static(def_id) => {
+                                fx.tcx.symbol_name(Instance::mono(fx.tcx, def_id)).name.to_owned()
+                            }
+                            GlobalAlloc::Memory(alloc) => {
+                                let data_id = crate::constant::data_id_for_alloc_id(
+                                    &mut fx.constants_cx,
+                                    fx.module,
+                                    alloc_id,
+                                    alloc.inner().mutability,
+                                );
+                                fx.module
+                                    .declarations()
+                                    .get_data_decl(data_id)
+                                    .linkage_name(data_id)
+                                    .into_owned()
+                            }
+                            GlobalAlloc::VTable(..) | GlobalAlloc::TypeId { .. } => {
+                                span_bug!(
+                                    span,
+                                    "unsupported allocation for inline asm const pointer"
+                                )
+                            }
+                        };
+
+                        if offset != Size::ZERO {
+                            let offset = fx.tcx.sign_extend_to_target_isize(offset.bytes());
+                            write!(symbol, "{offset:+}").unwrap();
+                        }
+
+                        Some(CInlineAsmOperand::Symbol { symbol })
+                    }
+                }
             }
             InlineAsmOperand::SymFn { ref value } => {
                 if cfg!(not(feature = "inline_asm_sym")) {
@@ -120,10 +194,10 @@ pub(crate) fn codegen_inline_asm_terminator<'tcx>(
                 }
 
                 let const_ = fx.monomorphize(value.const_);
-                if let ty::FnDef(def_id, args) = *const_.ty().kind() {
+                if let ty::FnDef(def_id, args) = const_.ty().kind() {
                     let instance = ty::Instance::resolve_for_fn_ptr(
                         fx.tcx,
-                        ty::TypingEnv::fully_monomorphized(),
+                        fx.typing_env(),
                         def_id,
                         args.no_bound_vars().unwrap(),
                     )
@@ -136,7 +210,7 @@ pub(crate) fn codegen_inline_asm_terminator<'tcx>(
                         == CanonAbi::Custom
                     {
                         // We can't create a wrapper for custom ABI functions.
-                        CInlineAsmOperand::Symbol { symbol: symbol.name.to_owned() }
+                        Some(CInlineAsmOperand::Symbol { symbol: symbol.name.to_owned() })
                     } else {
                         // Pass a wrapper rather than the function itself as the function itself may not
                         // be exported from the main codegen unit and may thus be unreachable from the
@@ -152,7 +226,7 @@ pub(crate) fn codegen_inline_asm_terminator<'tcx>(
                             get_function_sig(fx.tcx, fx.target_config.default_call_conv, instance);
                         create_wrapper_function(fx.module, sig, &wrapper_name, symbol.name);
 
-                        CInlineAsmOperand::Symbol { symbol: wrapper_name }
+                        Some(CInlineAsmOperand::Symbol { symbol: wrapper_name })
                     }
                 } else {
                     span_bug!(span, "invalid type for asm sym (fn)");
@@ -161,7 +235,9 @@ pub(crate) fn codegen_inline_asm_terminator<'tcx>(
             InlineAsmOperand::SymStatic { def_id } => {
                 assert!(fx.tcx.is_static(def_id));
                 let instance = Instance::mono(fx.tcx, def_id);
-                CInlineAsmOperand::Symbol { symbol: fx.tcx.symbol_name(instance).name.to_owned() }
+                Some(CInlineAsmOperand::Symbol {
+                    symbol: fx.tcx.symbol_name(instance).name.to_owned(),
+                })
             }
             InlineAsmOperand::Label { .. } => {
                 span_bug!(span, "asm! label operands are not yet supported");
@@ -169,15 +245,19 @@ pub(crate) fn codegen_inline_asm_terminator<'tcx>(
         })
         .collect::<Vec<_>>();
 
-    codegen_inline_asm_inner(fx, template, &operands, options);
+    if any_input_uninhabited {
+        fx.bcx.ins().trap(TrapCode::user(1 /* unreachable */).unwrap());
+    } else {
+        codegen_inline_asm_inner(fx, template, &operands, options);
 
-    match destination {
-        Some(destination) => {
-            let destination_block = fx.get_block(destination);
-            fx.bcx.ins().jump(destination_block, &[]);
-        }
-        None => {
-            fx.bcx.ins().trap(TrapCode::user(1 /* unreachable */).unwrap());
+        match destination {
+            Some(destination) => {
+                let destination_block = fx.get_block(destination);
+                fx.bcx.ins().jump(destination_block, &[]);
+            }
+            None => {
+                fx.bcx.ins().trap(TrapCode::user(1 /* unreachable */).unwrap());
+            }
         }
     }
 }
@@ -391,11 +471,12 @@ impl<'tcx> InlineAssemblyGenerator<'_, 'tcx> {
                 .supported_types(self.arch, true)
                 .iter()
                 .map(|(ty, _)| ty.size())
+                .filter_map(InlineAsmSize::fixed_size_bytes)
                 .max()
-                .unwrap();
-            let align = rustc_abi::Align::from_bytes(reg_size.bytes()).unwrap();
+                .expect("expected fixed-size type");
+            let align = rustc_abi::Align::from_bytes(reg_size).unwrap();
             let offset = slot_size.align_to(align);
-            *slot_size = offset + reg_size;
+            *slot_size = offset + rustc_abi::Size::from_bytes(reg_size);
             offset
         };
         let mut new_slot = |x| new_slot_fn(&mut slot_size, x);
@@ -404,7 +485,7 @@ impl<'tcx> InlineAssemblyGenerator<'_, 'tcx> {
         let abi_clobber = InlineAsmClobberAbi::parse(
             self.arch,
             &self.tcx.sess.target,
-            &self.tcx.sess.unstable_target_features,
+            &self.tcx.sess.rust_target_features,
             sym::C,
         )
         .unwrap()
@@ -475,7 +556,7 @@ impl<'tcx> InlineAssemblyGenerator<'_, 'tcx> {
     }
 
     fn generate_asm_wrapper(&self, asm_name: &str) -> String {
-        let binary_format = crate::target_triple(self.tcx.sess).binary_format;
+        let binary_format = crate::target_tuple(self.tcx.sess).binary_format;
 
         let mut generated_asm = String::new();
         match binary_format {

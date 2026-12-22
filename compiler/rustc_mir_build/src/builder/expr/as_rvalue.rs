@@ -2,7 +2,6 @@
 
 use rustc_abi::FieldIdx;
 use rustc_index::{Idx, IndexVec};
-use rustc_middle::bug;
 use rustc_middle::middle::region::{self, TempLifetime};
 use rustc_middle::mir::interpret::Scalar;
 use rustc_middle::mir::*;
@@ -11,7 +10,7 @@ use rustc_middle::ty::adjustment::PointerCoercion;
 use rustc_middle::ty::cast::{CastTy, mir_cast_kind};
 use rustc_middle::ty::util::IntTypeExt;
 use rustc_middle::ty::{self, Ty, UpvarArgs};
-use rustc_span::{DUMMY_SP, Span, Spanned};
+use rustc_span::{DUMMY_SP, Span, Spanned, bug};
 use tracing::debug;
 
 use crate::builder::expr::as_place::PlaceBase;
@@ -31,12 +30,7 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
         block: BasicBlock,
         expr_id: ExprId,
     ) -> BlockAnd<Rvalue<'tcx>> {
-        let local_scope = self.local_scope();
-        self.as_rvalue(
-            block,
-            TempLifetime { temp_lifetime: Some(local_scope), backwards_incompatible: None },
-            expr_id,
-        )
+        self.as_rvalue(block, self.local_temp_lifetime(), expr_id)
     }
 
     /// Compile `expr`, yielding an rvalue.
@@ -58,6 +52,7 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
             ExprKind::Scope { region_scope, hir_id, value } => {
                 let region_scope = (region_scope, source_info);
                 this.in_scope(region_scope, LintLevel::Explicit(hir_id), |this| {
+                    this.push_coverage_point_for_expr(block, source_info, hir_id);
                     this.as_rvalue(block, scope, value)
                 })
             }
@@ -99,7 +94,7 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
                         this.as_operand(block, scope, arg, LocalInfo::Boring, NeedsTemporary::No)
                 );
                 // Check for -MIN on signed integers
-                if this.check_overflow && op == UnOp::Neg && expr.ty.is_signed() {
+                if this.check_overflow && op == UnOp::Neg && expr.ty.signedness().is_signed() {
                     let bool_ty = this.tcx.types.bool;
 
                     let minval = this.minval_literal(expr_span, expr.ty);
@@ -347,11 +342,7 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
             ExprKind::Assign { .. } | ExprKind::AssignOp { .. } => {
                 block = this.stmt_expr(block, expr_id, None).into_block();
                 block.and(Rvalue::Use(
-                    Operand::Constant(Box::new(ConstOperand {
-                        span: expr_span,
-                        user_ty: None,
-                        const_: Const::zero_sized(this.tcx.types.unit),
-                    })),
+                    Operand::zero_sized_constant(this.tcx.types.unit, expr_span),
                     WithRetag::Yes,
                 ))
             }
@@ -385,7 +376,7 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
             | ExprKind::Match { .. }
             | ExprKind::If { .. }
             | ExprKind::NeverToAny { .. }
-            | ExprKind::Use { .. }
+            | ExprKind::ValueExpr { .. }
             | ExprKind::Borrow { .. }
             | ExprKind::RawBorrow { .. }
             | ExprKind::Adt { .. }
@@ -438,6 +429,9 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
                 let temp = unpack!(block = this.as_temp(block, scope, source, mutability));
                 block.and(Rvalue::Reborrow(target, mutability, temp.into()))
             }
+
+            // FIXME(scrabsha):
+            ExprKind::ViewProjection { .. } => unimplemented!(),
         }
     }
 
@@ -484,10 +478,10 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
                 // A negative value will be *at least* 128 after the cast (that's i8::MIN),
                 // and 128 is an overflowing shift amount for all our currently existing types,
                 // so this cast can never make us miss an overflow.
-                let (lhs_size, _) = ty.int_size_and_signed(self.tcx);
+                let (lhs_size, _) = ty.int_size_and_signedness(self.tcx);
                 assert!(lhs_size.bits() <= 128);
                 let rhs_ty = rhs.ty(&self.local_decls, self.tcx);
-                let (rhs_size, _) = rhs_ty.int_size_and_signed(self.tcx);
+                let (rhs_size, _) = rhs_ty.int_size_and_signedness(self.tcx);
 
                 let (unsigned_rhs, unsigned_ty) = match rhs_ty.kind() {
                     ty::Uint(_) => (rhs.to_copy(), rhs_ty),
@@ -551,7 +545,7 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
 
                 // We only need to check for the overflow in one case:
                 // MIN / -1, and only for signed values.
-                if ty.is_signed() {
+                if ty.signedness().is_signed() {
                     let neg_1 = self.neg_1_literal(span, ty);
                     let min = self.minval_literal(span, ty);
 
@@ -600,7 +594,7 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
             debug!(?kind, "check_constness");
             match kind {
                 &ExprKind::ValueTypeAscription { source: eid, user_ty: _, user_ty_span: _ }
-                | &ExprKind::Use { source: eid }
+                | &ExprKind::ValueExpr { source: eid }
                 | &ExprKind::PointerCoercion {
                     cast: PointerCoercion::Unsize,
                     source: eid,
@@ -735,7 +729,7 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
 
     // Helper to get a `-1` value of the appropriate type
     fn neg_1_literal(&mut self, span: Span, ty: Ty<'tcx>) -> Operand<'tcx> {
-        let typing_env = ty::TypingEnv::fully_monomorphized();
+        let typing_env = self.typing_env();
         let size = self.tcx.layout_of(typing_env.as_query_input(ty)).unwrap().size;
         let literal = Const::from_bits(self.tcx, size.unsigned_int_max(), typing_env, ty);
 
@@ -744,8 +738,8 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
 
     // Helper to get the minimum value of the appropriate type
     fn minval_literal(&mut self, span: Span, ty: Ty<'tcx>) -> Operand<'tcx> {
-        assert!(ty.is_signed());
-        let typing_env = ty::TypingEnv::fully_monomorphized();
+        assert!(ty.signedness().is_signed());
+        let typing_env = self.typing_env();
         let bits = self.tcx.layout_of(typing_env.as_query_input(ty)).unwrap().size.bits();
         let n = 1 << (bits - 1);
         let literal = Const::from_bits(self.tcx, n, typing_env, ty);

@@ -56,6 +56,7 @@ use crate::ops::Try;
 /// ```
 #[inline]
 #[stable(feature = "iter_repeat_n", since = "1.82.0")]
+#[rustc_diagnostic_item = "iter_repeat_n"]
 pub fn repeat_n<T: Clone>(element: T, count: usize) -> RepeatN<T> {
     RepeatN { inner: RepeatNInner::new(element, count) }
 }
@@ -127,7 +128,7 @@ impl<A: Clone> Iterator for RepeatN<A> {
             return Some(tmp);
         }
 
-        return self.take_element();
+        self.take_element()
     }
 
     #[inline]
@@ -150,7 +151,7 @@ impl<A: Clone> Iterator for RepeatN<A> {
         }
 
         self.inner = None;
-        return NonZero::<usize>::new(skip - len).map(Err).unwrap_or(Ok(()));
+        NonZero::<usize>::new(skip - len).map(Err).unwrap_or(Ok(()))
     }
 
     #[inline]

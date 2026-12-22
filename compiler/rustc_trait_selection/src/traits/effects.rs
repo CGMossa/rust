@@ -1,20 +1,21 @@
-use rustc_hir::{self as hir, LangItem};
+use rustc_attr_ir::lang_items::LangItem;
+use rustc_hir as hir;
 use rustc_infer::infer::{BoundRegionConversionTime, DefineOpaqueTypes};
 use rustc_infer::traits::{
     ImplDerivedHostCause, ImplSource, Obligation, ObligationCause, ObligationCauseCode,
     PredicateObligation,
 };
-use rustc_middle::span_bug;
 use rustc_middle::traits::query::NoSolution;
 use rustc_middle::ty::elaborate::elaborate;
 use rustc_middle::ty::fast_reject::DeepRejectCtxt;
-use rustc_middle::ty::{self, Ty, Unnormalized};
+use rustc_middle::ty::{self, CallerBoundsIterator, Ty, Unnormalized};
+use rustc_span::span_bug;
 use thin_vec::{ThinVec, thin_vec};
 
 use super::SelectionContext;
 use super::normalize::normalize_with_depth_to;
 
-pub type HostEffectObligation<'tcx> = Obligation<'tcx, ty::HostEffectPredicate<'tcx>>;
+pub type HostEffectObligation<'tcx> = Obligation<'tcx, ty::HostEffectClause<'tcx>>;
 
 pub enum EvaluationFailure {
     Ambiguous,
@@ -32,7 +33,7 @@ pub fn evaluate_host_effect_obligation<'tcx>(
         );
     }
 
-    let ref obligation = selcx.infcx.resolve_vars_if_possible(obligation.clone());
+    let ref obligation = selcx.infcx.deeply_resolve_ignoring_regions(obligation.clone());
 
     // Force ambiguity for infer self ty.
     if obligation.predicate.self_ty().is_ty_var() {
@@ -81,7 +82,7 @@ pub fn evaluate_host_effect_obligation<'tcx>(
 fn match_candidate<'tcx>(
     selcx: &mut SelectionContext<'_, 'tcx>,
     obligation: &HostEffectObligation<'tcx>,
-    candidate: ty::Binder<'tcx, ty::HostEffectPredicate<'tcx>>,
+    candidate: ty::Binder<'tcx, ty::HostEffectClause<'tcx>>,
     candidate_is_unnormalized: bool,
     more_nested: impl FnOnce(&mut SelectionContext<'_, 'tcx>, &mut ThinVec<PredicateObligation<'tcx>>),
 ) -> Result<ThinVec<PredicateObligation<'tcx>>, NoSolution> {
@@ -112,8 +113,13 @@ fn match_candidate<'tcx>(
     nested.extend(
         selcx
             .infcx
-            .at(&obligation.cause, obligation.param_env)
-            .eq(DefineOpaqueTypes::Yes, obligation.predicate.trait_ref, candidate.trait_ref)?
+            .eq_raw(
+                &obligation.cause,
+                obligation.param_env,
+                DefineOpaqueTypes::Yes,
+                obligation.predicate.trait_ref,
+                candidate.trait_ref,
+            )?
             .into_obligations(),
     );
 
@@ -130,7 +136,7 @@ fn evaluate_host_effect_from_bounds<'tcx>(
     let drcx = DeepRejectCtxt::relate_rigid_rigid(selcx.tcx());
     let mut candidate = None;
 
-    for clause in obligation.param_env.caller_bounds() {
+    for clause in obligation.param_env.caller_bounds().non_trait_clauses().iter() {
         let bound_clause = clause.kind();
         let ty::ClauseKind::HostEffect(data) = bound_clause.skip_binder() else {
             continue;
@@ -184,7 +190,7 @@ fn evaluate_host_effect_from_conditionally_const_item_bounds<'tcx>(
             kind: kind @ (ty::Projection { def_id } | ty::Opaque { def_id }),
             ..
         },
-    ) = *consider_ty.kind()
+    ) = consider_ty.kind()
     {
         if tcx.is_conditionally_const(def_id) {
             for clause in elaborate(
@@ -280,7 +286,7 @@ fn evaluate_host_effect_from_item_bounds<'tcx>(
             kind: kind @ (ty::Projection { def_id } | ty::Opaque { def_id }),
             ..
         },
-    ) = *consider_ty.kind()
+    ) = consider_ty.kind()
     {
         for clause in tcx
             .item_bounds(def_id)
@@ -352,7 +358,7 @@ fn evaluate_host_effect_for_copy_clone_goal<'tcx>(
 ) -> Result<ThinVec<PredicateObligation<'tcx>>, EvaluationFailure> {
     let tcx = selcx.tcx();
     let self_ty = obligation.predicate.self_ty();
-    let constituent_tys = match *self_ty.kind() {
+    let constituent_tys = match self_ty.kind() {
         // impl Copy/Clone for FnDef, FnPtr
         ty::FnDef(..) | ty::FnPtr(..) | ty::Error(_) => Ok(ty::Binder::dummy(vec![])),
 
@@ -427,6 +433,9 @@ fn evaluate_host_effect_for_copy_clone_goal<'tcx>(
             .instantiate(tcx, args)
             .skip_norm_wip()
             .map_bound(|bound| bound.types.to_vec())),
+
+        // FIXME(scrabsha)
+        ty::View(..) => unimplemented!(),
     }?;
 
     Ok(constituent_tys
@@ -450,7 +459,7 @@ fn evaluate_host_effect_for_destruct_goal<'tcx>(
     let destruct_def_id = tcx.require_lang_item(LangItem::Destruct, obligation.cause.span);
     let self_ty = obligation.predicate.self_ty();
 
-    let const_conditions = match *self_ty.kind() {
+    let const_conditions = match self_ty.kind() {
         // `ManuallyDrop` is trivially `[const] Destruct` as we do not run any drop glue on it.
         ty::Adt(adt_def, _) if adt_def.is_manually_drop() => thin_vec![],
 
@@ -526,6 +535,9 @@ fn evaluate_host_effect_for_destruct_goal<'tcx>(
         | ty::Infer(ty::TyVar(_) | ty::FreshTy(_) | ty::FreshIntTy(_) | ty::FreshFloatTy(_)) => {
             panic!("unexpected type `{self_ty:?}`")
         }
+
+        // FIXME(scrabsha)
+        ty::View(..) => unimplemented!(),
     };
 
     Ok(const_conditions
@@ -548,7 +560,7 @@ fn evaluate_host_effect_for_fn_goal<'tcx>(
     let tcx = selcx.tcx();
     let self_ty = obligation.predicate.self_ty();
 
-    let (def, args) = match *self_ty.kind() {
+    let (def, args) = match self_ty.kind() {
         ty::FnDef(def, args) => (def, args),
 
         // We may support function pointers at some point in the future

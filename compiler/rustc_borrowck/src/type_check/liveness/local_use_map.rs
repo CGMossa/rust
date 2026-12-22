@@ -1,4 +1,5 @@
 use rustc_index::IndexVec;
+use rustc_index::bit_set::DenseBitSet;
 use rustc_middle::mir::visit::{PlaceContext, Visitor};
 use rustc_middle::mir::{Body, Local, Location};
 use rustc_mir_dataflow::points::{DenseLocationMap, PointIndex};
@@ -51,37 +52,11 @@ rustc_index::newtype_index! {
     pub struct AppearanceIndex {}
 }
 
-fn appearances_iter(
-    first: Option<AppearanceIndex>,
-    appearances: &Appearances,
-) -> impl Iterator<Item = AppearanceIndex> {
-    AppearancesIter { appearances, current: first }
-}
-
-// Iterates over `Appearances` by following `next` fields.
-struct AppearancesIter<'a> {
-    appearances: &'a Appearances,
-    current: Option<AppearanceIndex>,
-}
-
-impl<'a> Iterator for AppearancesIter<'a> {
-    type Item = AppearanceIndex;
-
-    fn next(&mut self) -> Option<AppearanceIndex> {
-        if let Some(c) = self.current {
-            self.current = self.appearances[c].next;
-            Some(c)
-        } else {
-            None
-        }
-    }
-}
-
 //-----------------------------------------------------------------------------
 
 impl LocalUseMap {
     pub(crate) fn build(
-        live_locals: &[Local],
+        mut live_locals: impl Iterator<Item = Local>,
         location_map: &DenseLocationMap,
         body: &Body<'_>,
     ) -> Self {
@@ -93,13 +68,13 @@ impl LocalUseMap {
             appearances: IndexVec::new(),
         };
 
-        if live_locals.is_empty() {
-            return local_use_map;
-        }
+        let Some(head) = live_locals.next() else { return local_use_map };
 
-        let mut locals_with_use_data: IndexVec<Local, bool> =
-            IndexVec::from_elem(false, &body.local_decls);
-        live_locals.iter().for_each(|&local| locals_with_use_data[local] = true);
+        let mut locals_with_use_data = DenseBitSet::new_empty(body.local_decls.len());
+        locals_with_use_data.insert(head);
+        live_locals.for_each(|local| {
+            locals_with_use_data.insert(local);
+        });
 
         LocalUseMapBuild { local_use_map: &mut local_use_map, location_map, locals_with_use_data }
             .visit_body(body);
@@ -107,19 +82,21 @@ impl LocalUseMap {
         local_use_map
     }
 
+    fn points(&self, first: Option<AppearanceIndex>) -> impl Iterator<Item = PointIndex> {
+        std::iter::successors(first, |&index| self.appearances[index].next)
+            .map(|index| self.appearances[index].point_index)
+    }
+
     pub(crate) fn defs(&self, local: Local) -> impl Iterator<Item = PointIndex> {
-        appearances_iter(self.first_def_at[local], &self.appearances)
-            .map(move |aa| self.appearances[aa].point_index)
+        self.points(self.first_def_at[local])
     }
 
     pub(crate) fn uses(&self, local: Local) -> impl Iterator<Item = PointIndex> {
-        appearances_iter(self.first_use_at[local], &self.appearances)
-            .map(move |aa| self.appearances[aa].point_index)
+        self.points(self.first_use_at[local])
     }
 
     pub(crate) fn drops(&self, local: Local) -> impl Iterator<Item = PointIndex> {
-        appearances_iter(self.first_drop_at[local], &self.appearances)
-            .map(move |aa| self.appearances[aa].point_index)
+        self.points(self.first_drop_at[local])
     }
 }
 
@@ -134,12 +111,12 @@ struct LocalUseMapBuild<'me> {
     // obtained the same information from `live_locals` but we want to
     // avoid repeatedly calling `Vec::contains()` (see `LocalUseMap` for
     // the rationale on the time-memory trade-off we're favoring here).
-    locals_with_use_data: IndexVec<Local, bool>,
+    locals_with_use_data: DenseBitSet<Local>,
 }
 
 impl Visitor<'_> for LocalUseMapBuild<'_> {
     fn visit_local(&mut self, local: Local, context: PlaceContext, location: Location) {
-        if self.locals_with_use_data[local]
+        if self.locals_with_use_data.contains(local)
             && let Some(def_use) = def_use::categorize(context)
         {
             let first_appearance = match def_use {

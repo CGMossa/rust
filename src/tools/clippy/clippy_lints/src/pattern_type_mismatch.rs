@@ -2,9 +2,8 @@ use clippy_utils::diagnostics::span_lint_and_then;
 use rustc_hir::{
     Body, Expr, ExprKind, FnDecl, LetExpr, LocalSource, Mutability, Pat, PatKind, Stmt, StmtKind, intravisit,
 };
-use rustc_lint::{LateContext, LateLintPass, LintContext};
+use rustc_lint::{LateContext, LateLintPass, LintContext as _, declare_lint_pass};
 use rustc_middle::ty;
-use rustc_session::declare_lint_pass;
 use rustc_span::Span;
 use rustc_span::def_id::LocalDefId;
 
@@ -185,7 +184,7 @@ fn find_first_mismatch(cx: &LateContext<'_>, pat: &Pat<'_>) -> Option<(Span, Mut
         };
         if let Some(adjustments) = cx.typeck_results().pat_adjustments().get(adjust_pat.hir_id)
             && let [first, ..] = **adjustments
-            && let ty::Ref(.., mutability) = *first.source.kind()
+            && let ty::Ref(.., mutability) = first.source.kind()
         {
             let level = if p.hir_id == pat.hir_id {
                 Level::Top

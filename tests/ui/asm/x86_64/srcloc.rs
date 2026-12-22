@@ -1,6 +1,6 @@
 //@ add-minicore
 //@ build-fail
-//@ compile-flags: --target x86_64-unknown-linux-gnu -Ccodegen-units=1
+//@ compile-flags: --target x86_64-unknown-linux-gnu -Ccodegen-units=1 -Cembed-bitcode=false -Clto=no
 //@ needs-llvm-components: x86
 //@ ignore-backends: gcc
 #![crate_type = "lib"]
@@ -137,3 +137,6 @@ fn main() {
         //~^^ ERROR: invalid instruction mnemonic 'invalid_instruction'
     }
 }
+
+//@ reference: asm.ts-args.one-or-more
+//@ reference: asm.validity.non-exhaustive

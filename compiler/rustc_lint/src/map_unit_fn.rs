@@ -1,9 +1,9 @@
 use rustc_hir::{Expr, ExprKind, Stmt, StmtKind};
+use rustc_lint_defs::{declare_lint, declare_lint_pass};
 use rustc_middle::ty;
-use rustc_session::{declare_lint, declare_lint_pass};
 use rustc_span::sym;
 
-use crate::lints::MappingToUnit;
+use crate::diagnostics::MappingToUnit;
 use crate::{LateContext, LateLintPass, LintContext};
 
 declare_lint! {
@@ -33,7 +33,7 @@ declare_lint! {
     /// Mapping to `()` is almost always a mistake.
     pub MAP_UNIT_FN,
     Warn,
-    "`Iterator::map` call that discard the iterator's values"
+    "`Iterator::map` call that discards the iterator's values",
 }
 
 declare_lint_pass!(MapUnitFn => [MAP_UNIT_FN]);
@@ -58,7 +58,7 @@ impl<'tcx> LateLintPass<'tcx> for MapUnitFn {
         {
             return;
         }
-        let (id, sig) = match *cx.typeck_results().expr_ty(arg).kind() {
+        let (id, sig) = match cx.typeck_results().expr_ty(arg).kind() {
             ty::Closure(id, subs) => (id, subs.as_closure().sig()),
             ty::FnDef(id, _) => (id, cx.tcx.fn_sig(id).skip_binder()),
             _ => return,

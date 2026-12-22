@@ -103,8 +103,11 @@
 # Whether to build Enzyme as AutoDiff backend.
 #llvm.enzyme = false
 
-# Whether to build LLVM with support for it's gpu offload runtime.
+# Whether to build LLVM with support for its gpu offload runtime.
 #llvm.offload = false
+
+# Whether to build TPDE as an experimental alternative LLVM backend.
+#llvm.tpde = false
 
 # Absolute path to the directory containing ClangConfig.cmake
 #llvm.offload-clang-dir = ""
@@ -182,7 +185,7 @@
 # Whether to enable llvm compilation warnings.
 #llvm.enable-warnings = false
 
-# Custom CMake defines to set when building LLVM.
+# Custom CMake defines to set when building LLVM and LLD.
 #llvm.build-config = {}
 
 # =============================================================================
@@ -431,7 +434,7 @@
 #    "rust-analyzer",
 #    "rust-analyzer-proc-macro-srv",
 #    "analysis",
-#    "src",
+#    "rust-src",
 #    "wasm-component-ld",
 #    "miri", "cargo-miri" # for dev/nightly channels
 #]
@@ -471,9 +474,13 @@
 # linked or not.
 #build.cargo-native-static = false
 
-# Run the build with low priority, by setting the process group's "nice" value
-# to +10 on Unix platforms, and by using a "low priority" job object on Windows.
-#build.low-priority = false
+# Run the build with low priority, by setting the process's "nice" value to +10
+# on Unix platforms, and by using a "low priority" job object on Windows.
+# This will improve the responsiveness of foreground tasks and will not slow the
+# build down unless there are competing CPU-saturating jobs, so there is
+# typically no reason to opt out of this behavior. See the discussion in
+# https://github.com/rust-lang/rust/pull/165707 for more details.
+#build.low-priority = true
 
 # Arguments passed to the `./configure` script, used during distcheck. You
 # probably won't fill this in but rather it's filled in by the `./configure`
@@ -782,8 +789,7 @@
 # Indicates whether stack protectors should be used
 # via the unstable option `-Zstack-protector`.
 #
-# Valid options are : `none`(default),`basic`,`strong`, or `all`.
-# `strong` and `basic` options may be buggy and are not recommended, see rust-lang/rust#114903.
+# Valid options are : `none`(default), `strong`, or `all`.
 #rust.stack-protector = "none"
 
 # Prints each test name as it is executed, to help debug issues in the test harness itself.
@@ -842,7 +848,7 @@
 # sysroot.
 #rust.llvm-tools = true
 
-# Indicates whether the `self-contained` llvm-bitcode-linker, will be made available
+# Indicates whether the `self-contained` llvm-bitcode-linker will be made available
 # in the sysroot. It is required for running nvptx tests.
 #rust.llvm-bitcode-linker = false
 
@@ -922,7 +928,7 @@
 #
 # Since libstd also builds libcore and liballoc as dependencies and all their features are mirrored
 # as libstd features, this option can also be used to configure features such as optimize_for_size.
-#rust.std-features = ["panic_unwind"]
+#rust.std-features = ["panic-unwind"]
 
 # Trigger a `DebugBreak` after an internal compiler error during bootstrap on Windows
 #rust.break-on-ice = true
@@ -934,6 +940,33 @@
 # N - Number of threads used for compilation of Rust code
 #
 #rust.parallel-frontend-threads = 1
+
+# Baseline commit SHA for comparing semver breakages in the Rust standard library.
+# The in-tree stdlib API will be evaluated for semver breakages against this commit.
+# Used for the `./x test std-semver-check` command.
+# If unset, the first upstream parent commit will be used.
+#
+# The SHA must point to a merge commit merged into the mainline rust-lang/rust `main` branch,
+# because bootstrap will attempt to download the JSON docs data for this commit from its CI.
+#rust.stdlib-semver-baseline = "<commit-sha>"
+
+# Enables building a wasm proc macro compatible toolchain.
+#
+# This requires building an additional standard library for a different target and adding it
+# to the sysroot before running tests, and so needs special handling in bootstrap. Currently
+# off by default.
+#
+# This currently opts compiletest into running/building proc-macro tests via wasm.
+#
+# The implementation for this has not finished landing, so you probably don't
+# want to enable this right now.
+#rust.wasm-proc-macros = false
+
+# Enables wasm targets to be built with `-Cpanic=unwind` by default instead of
+# the current `-Cpanic=abort`. This is currently used in testing the Rust
+# compiler itself and is only intended for local development/testing at this
+# time.
+#rust.wasm-panic-unwind-default = false
 
 # =============================================================================
 # Distribution options
@@ -1007,11 +1040,38 @@
 # Instrument cargo, so that when executed, it will gather profiles
 # to this path.
 #pgo.cargo.generate = "/tmp/profiles/foo.profraw"
+# Use the following profile to PGO optimize clippy.
+#pgo.clippy.use = "/tmp/profiles/foo.profraw"
+# Instrument clippy, so that when executed, it will gather profiles
+# to this path.
+#pgo.clippy.generate = "/tmp/profiles/foo.profraw"
 # Use the following profile to PGO optimize LLVM.
 #pgo.llvm.use = "/tmp/profiles/foo.profraw"
 # Instrument LLVM, so that when executed, it will gather profiles
 # Note: for LLVM specifically, this should be a directory, not a file path.
 #pgo.llvm.generate = "/tmp/profiles"
+# Use the following profile to PGO optimize the Cranelift codegen backend.
+#pgo.cranelift.use = "/tmp/profiles/foo.profraw"
+# Instrument the Cranelift codegen backend, so that when executed, it will gather profiles
+# to this path.
+#pgo.cranelift.generate = "/tmp/profiles/foo.profraw"
+
+# =============================================================================
+# Rustc-perf options
+#
+# Configure how rustc-perf, accessible through `./x perf`, behaves
+# =============================================================================
+
+# Use a local checkout of `rustc-perf` at the specified path, rather than the submodule in `src/tools/rustc-perf`
+# perf.rustc-perf-path = "/path/to/local/rustc-perf"
+# The number of jobs to use to prepare benchmarks.
+# Setting this to higher than 1 makes all preparation happen at the start, rather than just before the benchmark.
+# This causes a few gigabytes of higher peak memory usage.
+# perf.prepare-jobs = 1
+# The number of jobs to use to run benchmarks.
+# Setting this to higher than 1 will make all metrics other than `instructions` seriously noisy.
+# Depending on your system, it may also introduce some additional noise even to the `instructions` metric.
+# perf.benchmark-jobs = 1
 
 # =============================================================================
 # Options for specific targets
@@ -1141,6 +1201,11 @@
 # section and move this field there (or equivalent for the target being built).
 #wasi-root = <none> (path)
 
+# This path points to the directory holding QTEE's self-contained linker inputs,
+# which are shipped out of tree. Required as they specify QTEE's runtime / startup
+# procedures, along with a common lib available to all QTEE TA's.
+#qtee-libdir = <none> (path)
+
 # Used in testing for configuring where the QEMU images are located, you
 # probably don't want to use this.
 #qemu-rootfs = <none> (path)
@@ -1195,4 +1260,5 @@
 # Currently, the following targets automatically opt into the self-contained LLD linker, unless you
 # pass `off`:
 # - x86_64-unknown-linux-gnu
+# - loongarch64-unknown-linux-gnu
 #default-linker-linux-override = "off" (for most targets)

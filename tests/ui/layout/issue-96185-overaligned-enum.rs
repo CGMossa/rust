@@ -1,4 +1,3 @@
-//@ normalize-stderr: "pref: Align\([1-8] bytes\)" -> "pref: $$PREF_ALIGN"
 //@ normalize-stderr: "randomization_seed: \d+" -> "randomization_seed: $$SEED"
 #![crate_type = "lib"]
 #![feature(rustc_attrs)]
@@ -18,3 +17,5 @@ pub enum Aligned2 { //~ ERROR: layout_of
     Zero = 0,
     One = 1,
 }
+
+//@ reference: layout.repr.alignment.enum

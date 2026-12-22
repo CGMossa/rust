@@ -1,12 +1,12 @@
 //! Checks validity of naked functions.
 
+use rustc_attr_ir::find_attr;
 use rustc_hir as hir;
 use rustc_hir::def_id::LocalDefId;
 use rustc_hir::intravisit::Visitor;
-use rustc_hir::{ExprKind, HirIdSet, StmtKind, find_attr};
-use rustc_middle::span_bug;
+use rustc_hir::{ExprKind, HirIdSet, StmtKind};
 use rustc_middle::ty::TyCtxt;
-use rustc_span::Span;
+use rustc_span::{Span, span_bug};
 
 use crate::diagnostics::{
     NakedFunctionsAsmBlock, NakedFunctionsMustNakedAsm, NoPatterns, ParamsNotAllowed,
@@ -157,6 +157,7 @@ impl CheckInlineAssembly {
             | ExprKind::Continue(..)
             | ExprKind::Ret(..)
             | ExprKind::OffsetOf(..)
+            | ExprKind::RawHandle(..)
             | ExprKind::Become(..)
             | ExprKind::Struct(..)
             | ExprKind::Repeat(..)
@@ -183,6 +184,9 @@ impl CheckInlineAssembly {
             ExprKind::Err(_) => {
                 self.items.push((ItemKind::Err, span));
             }
+
+            // FIXME(scrabsha):
+            hir::ExprKind::ViewProjection(..) => unimplemented!(),
         }
     }
 }

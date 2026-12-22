@@ -1,33 +1,38 @@
 use std::cell::{Cell, RefCell};
 use std::cmp::max;
-use std::debug_assert_matches;
 use std::ops::Deref;
+use std::{assert_matches, debug_assert_matches};
 
+use rustc_attr_ir::find_attr;
+use rustc_attr_ir::lang_items::LangItem;
 use rustc_data_structures::fx::FxHashSet;
 use rustc_data_structures::sso::SsoHashSet;
 use rustc_errors::{Applicability, Diag, DiagCtxtHandle, Diagnostic, Level};
 use rustc_hir::def::DefKind;
-use rustc_hir::{self as hir, ExprKind, HirId, Node, find_attr};
+use rustc_hir::def_id::{CRATE_DEF_ID, ModId};
+use rustc_hir::{self as hir, ExprKind, HirId, Node};
 use rustc_hir_analysis::autoderef::{self, Autoderef};
 use rustc_infer::infer::canonical::{Canonical, OriginalQueryValues, QueryResponse};
-use rustc_infer::infer::{BoundRegionConversionTime, DefineOpaqueTypes, InferOk, TyCtxtInferExt};
+use rustc_infer::infer::{
+    BoundRegionConversionTime, DefineOpaqueTypes, InferCtxt, InferOk, InferResult, TyCtxtInferExt,
+};
 use rustc_infer::traits::{ObligationCauseCode, PredicateObligation, query};
-use rustc_lint::builtin::METHOD_CALL_ON_DIVERGING_INFER_VAR;
+use rustc_lint_defs::builtin::{
+    METHOD_CALL_ON_DIVERGING_INFER_VAR, TYVAR_BEHIND_RAW_POINTER, UNSTABLE_NAME_COLLISIONS,
+};
 use rustc_macros::Diagnostic;
 use rustc_middle::middle::stability;
 use rustc_middle::ty::elaborate::supertrait_def_ids;
 use rustc_middle::ty::fast_reject::{DeepRejectCtxt, TreatParams, simplify_type};
 use rustc_middle::ty::{
-    self, AssocContainer, AssocItem, GenericArgs, GenericArgsRef, GenericParamDefKind, ParamEnvAnd,
-    Ty, TyCtxt, TypeVisitableExt, Unnormalized, Upcast,
+    self, AssocContainer, AssocItem, CallerBoundsIterator, GenericArgs, GenericParamDefKind,
+    ParamEnv, ParamEnvAnd, Ty, TyCtxt, TypeVisitableExt, Unnormalized, Upcast,
 };
-use rustc_middle::{bug, span_bug};
-use rustc_session::lint;
 use rustc_span::def_id::{DefId, LocalDefId};
 use rustc_span::edit_distance::{
     edit_distance_with_substrings, find_best_match_for_name_with_substrings,
 };
-use rustc_span::{DUMMY_SP, Ident, Span, Symbol};
+use rustc_span::{DUMMY_SP, Ident, Span, Symbol, bug, span_bug};
 use rustc_trait_selection::error_reporting::infer::need_type_info::TypeAnnotationNeeded;
 use rustc_trait_selection::infer::InferCtxtExt as _;
 use rustc_trait_selection::solve::Goal;
@@ -48,10 +53,10 @@ use crate::FnCtxt;
 /// Boolean flag used to indicate if this search is for a suggestion
 /// or not. If true, we can allow ambiguity and so forth.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct IsSuggestion(pub bool);
+pub struct IsSuggestion(pub bool);
 
-pub(crate) struct ProbeContext<'a, 'tcx> {
-    fcx: &'a FnCtxt<'a, 'tcx>,
+pub struct ProbeContext<'a, 'tcx> {
+    infcx: &'a InferCtxt<'tcx>,
     span: Span,
     mode: Mode,
     method_name: Option<Ident>,
@@ -62,8 +67,8 @@ pub(crate) struct ProbeContext<'a, 'tcx> {
     orig_steps_var_values: &'a OriginalQueryValues<'tcx>,
     steps: &'tcx [CandidateStep<'tcx>],
 
-    inherent_candidates: Vec<Candidate<'tcx>>,
-    extension_candidates: Vec<Candidate<'tcx>>,
+    pub inherent_candidates: Vec<Candidate<'tcx>>,
+    pub extension_candidates: Vec<Candidate<'tcx>>,
     impl_dups: FxHashSet<DefId>,
 
     /// When probing for names, include names that are close to the
@@ -96,27 +101,31 @@ pub(crate) struct ProbeContext<'a, 'tcx> {
     /// if we do so we will be able to find wanted adjustments given only two
     /// types without reusing the whole method probing routine
     self_ty_override: Option<Ty<'tcx>>,
+
+    param_env: ParamEnv<'tcx>,
+    mod_id: ModId,
+    body_def_id: DefId,
 }
 
 impl<'a, 'tcx> Deref for ProbeContext<'a, 'tcx> {
-    type Target = FnCtxt<'a, 'tcx>;
+    type Target = InferCtxt<'tcx>;
     fn deref(&self) -> &Self::Target {
-        self.fcx
+        self.infcx
     }
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct Candidate<'tcx> {
-    pub(crate) item: ty::AssocItem,
-    pub(crate) kind: CandidateKind<'tcx>,
-    pub(crate) import_ids: &'tcx [LocalDefId],
+pub struct Candidate<'tcx> {
+    pub item: ty::AssocItem,
+    pub kind: CandidateKind<'tcx>,
+    pub import_ids: &'tcx [LocalDefId],
 }
 
 #[derive(Debug, Clone)]
-pub(crate) enum CandidateKind<'tcx> {
+pub enum CandidateKind<'tcx> {
     InherentImplCandidate { impl_def_id: DefId, receiver_steps: usize },
     ObjectCandidate(ty::PolyTraitRef<'tcx>),
-    TraitCandidate(ty::PolyTraitRef<'tcx>, bool /* lint_ambiguous */),
+    TraitCandidate { trait_ref: ty::PolyTraitRef<'tcx>, is_ambiguously_imported: bool },
     WhereClauseCandidate(ty::PolyTraitRef<'tcx>),
 }
 
@@ -140,7 +149,7 @@ enum ProbeResult {
 /// (at most) one of these. Either the receiver has type `T` and we convert it to `&T` (or with
 /// `mut`), or it has type `*mut T` and we convert it to `*const T`.
 #[derive(Debug, PartialEq, Copy, Clone)]
-pub(crate) enum AutorefOrPtrAdjustment {
+pub enum AutorefOrPtrAdjustment {
     /// Receiver has type `T`, add `&` or `&mut` (if `T` is `mut`), and maybe also "unsize" it.
     /// Unsizing is used to convert a `[T; N]` to `[T]`, which only makes sense when autorefing.
     Autoref {
@@ -213,7 +222,7 @@ impl PickConstraintsForShadowed {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct Pick<'tcx> {
+pub struct Pick<'tcx> {
     pub item: ty::AssocItem,
     pub kind: PickKind<'tcx>,
     pub import_ids: &'tcx [LocalDefId],
@@ -230,25 +239,24 @@ pub(crate) struct Pick<'tcx> {
     pub self_ty: Ty<'tcx>,
 
     /// Unstable candidates alongside the stable ones.
-    unstable_candidates: Vec<(Candidate<'tcx>, Symbol)>,
+    pub unstable_candidates: Vec<(Candidate<'tcx>, Symbol)>,
 
     /// Number of jumps along the `Receiver::Target` chain we followed
     /// to identify this method. Used only for deshadowing errors.
     /// Only applies for inherent impls.
     pub receiver_steps: Option<usize>,
 
-    /// Candidates that were shadowed by supertraits.
+    /// Candidates that were shadowed by subtraits.
     pub shadowed_candidates: Vec<ty::AssocItem>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum PickKind<'tcx> {
+pub enum PickKind<'tcx> {
     InherentImplPick,
     ObjectPick,
-    TraitPick(
-        // Is Ambiguously Imported
-        bool,
-    ),
+    TraitPick {
+        is_ambiguously_imported: bool,
+    },
     WhereClausePick(
         // Trait
         ty::PolyTraitRef<'tcx>,
@@ -258,7 +266,7 @@ pub(crate) enum PickKind<'tcx> {
 pub(crate) type PickResult<'tcx> = Result<Pick<'tcx>, MethodError<'tcx>>;
 
 #[derive(PartialEq, Eq, Copy, Clone, Debug)]
-pub(crate) enum Mode {
+pub enum Mode {
     // An expression of the form `receiver.method_name(...)`.
     // Autoderefs are performed on `receiver`, lookup is done based on the
     // `self` argument of the method, and static methods aren't considered.
@@ -270,7 +278,7 @@ pub(crate) enum Mode {
 }
 
 #[derive(PartialEq, Eq, Debug)]
-pub(crate) enum ProbeScope<'tcx> {
+pub enum ProbeScope<'tcx> {
     // Single candidate coming from pre-resolved delegation method.
     Single(DefId, Option<Ty<'tcx>> /* self_ty override */),
 
@@ -501,7 +509,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                 // so we do a future-compat lint here for the 2015 edition
                 // (see https://github.com/rust-lang/rust/issues/46906)
                 self.tcx.emit_node_span_lint(
-                    lint::builtin::TYVAR_BEHIND_RAW_POINTER,
+                    TYVAR_BEHIND_RAW_POINTER,
                     scope_expr_id,
                     span,
                     MissingTypeAnnot,
@@ -509,7 +517,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
             // If `ty` is an inference variable that was created by being adjusted from the never type,
             // We demand the type to be equal to the never type, so we can probe the never type for methods
             // (see https://github.com/rust-lang/rust/issues/143349)
-            } else if let ty::Infer(ty::TyVar(ty_id)) = *ty.kind()
+            } else if let ty::Infer(ty::TyVar(ty_id)) = ty.kind()
                 && let ty_id = self.sub_unification_table_root_var(ty_id)
                 && self
                     .diverging_type_vars
@@ -523,39 +531,58 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                     span,
                     MethodCallOnDivergingInferenceVariable,
                 );
-                let root_ty = Ty::new_var(self.tcx, ty_id);
-                self.demand_eqtype(span, root_ty, self.tcx.types.never);
+                self.demand_eqtype(span, ty, self.tcx.types.never);
             } else {
-                let guar = match *ty.kind() {
+                let guar = match ty.kind() {
                     _ if let Some(guar) = self.tainted_by_errors() => guar,
                     ty::Infer(ty::TyVar(_)) => {
-                        // We want to get the variable name that the method
-                        // is being called on. If it is a method call.
-                        let err_span = match (mode, self.tcx.hir_node(scope_expr_id)) {
+                        // Keep the method receiver so its span remains available when the
+                        // index-specific diagnostic does not apply.
+                        let receiver = match (mode, self.tcx.hir_node(scope_expr_id)) {
                             (
                                 Mode::MethodCall,
                                 Node::Expr(hir::Expr {
                                     kind: ExprKind::MethodCall(_, recv, ..),
                                     ..
                                 }),
-                            ) => recv.span,
-                            _ => span,
+                            ) => Some(recv),
+                            _ => None,
+                        };
+
+                        // A known index can still yield an unknown element type. Only redirect
+                        // the diagnostic when both the indexing result and the index are unknown.
+                        let (err_span, diagnostic_ty) = if let Some(recv) = receiver
+                            && let ExprKind::Index(_, idx, _) = recv.kind
+                            && self.shallow_resolve(self.node_ty(recv.hir_id)).is_ty_var()
+                            && let index_ty = self.shallow_resolve(self.node_ty(idx.hir_id))
+                            && index_ty.is_ty_var()
+                        {
+                            (idx.span, index_ty)
+                        } else {
+                            (receiver.map_or(span, |recv| recv.span), ty)
                         };
 
                         let raw_ptr_call = bad_ty.reached_raw_pointer
                             && !self.tcx.features().arbitrary_self_types();
 
+                        // Suppress the generic secondary label when the pointer-specific label
+                        // below will explain the failure.
                         let mut err = self.err_ctxt().emit_inference_failure_err(
                             self.body_def_id,
                             err_span,
-                            ty.into(),
+                            diagnostic_ty.into(),
                             TypeAnnotationNeeded::E0282,
                             !raw_ptr_call,
                         );
+
                         if raw_ptr_call {
-                            err.span_label(span, "cannot call a method on a raw pointer with an unknown pointee type");
+                            err.span_label(
+                                span,
+                                "cannot call a method on a raw pointer with an unknown pointee type",
+                            );
                         }
-                        err.emit()
+
+                        err.emit_err()
                     }
                     ty::Error(guar) => guar,
                     _ => bug!("unexpected bad final type in method autoderef"),
@@ -580,6 +607,9 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                 steps.steps,
                 scope_expr_id,
                 is_suggestion,
+                self.mod_id.into(),
+                self.param_env,
+                self.body_def_id.into(),
             );
 
             match scope {
@@ -593,8 +623,10 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                 }
                 ProbeScope::Single(def_id, self_ty_override) => {
                     let item = self.tcx.associated_item(def_id);
-                    // FIXME(fn_delegation): Delegation to inherent methods is not yet supported.
-                    assert_eq!(item.container, AssocContainer::Trait);
+                    assert_matches!(
+                        item.container,
+                        AssocContainer::Trait | AssocContainer::InherentImpl
+                    );
 
                     let trait_def_id = self.tcx.parent(def_id);
                     let trait_span = self.tcx.def_span(trait_def_id);
@@ -606,10 +638,19 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                     probe_cx.push_candidate(
                         Candidate {
                             item,
-                            kind: CandidateKind::TraitCandidate(
-                                ty::Binder::dummy(trait_ref),
-                                false,
-                            ),
+                            kind: match item.container {
+                                AssocContainer::Trait => CandidateKind::TraitCandidate {
+                                    trait_ref: ty::Binder::dummy(trait_ref),
+                                    is_ambiguously_imported: false,
+                                },
+                                AssocContainer::InherentImpl => {
+                                    CandidateKind::InherentImplCandidate {
+                                        impl_def_id: self.tcx.parent(def_id),
+                                        receiver_steps: 0,
+                                    }
+                                }
+                                _ => unreachable!(),
+                            },
                             import_ids: &[],
                         },
                         false,
@@ -656,7 +697,7 @@ pub(crate) fn method_autoderef_steps<'tcx>(
     // chain to support recursive calls. We do error if the final
     // infer var is not an opaque.
     let self_ty_is_opaque = |ty: Ty<'_>| {
-        if let &ty::Infer(ty::TyVar(vid)) = ty.kind() {
+        if let ty::Infer(ty::TyVar(vid)) = ty.kind() {
             infcx.has_opaques_with_sub_unified_hidden_type(vid)
         } else {
             false
@@ -761,7 +802,7 @@ pub(crate) fn method_autoderef_steps<'tcx>(
             steps.push(CandidateStep {
                 self_ty: infcx.make_query_response_ignoring_pending_obligations(
                     inference_vars,
-                    Ty::new_slice(infcx.tcx, *elem_ty),
+                    Ty::new_slice(infcx.tcx, elem_ty),
                     prev_opaque_entries,
                 ),
                 self_ty_is_opaque: false,
@@ -791,7 +832,7 @@ pub(crate) fn method_autoderef_steps<'tcx>(
 
 impl<'a, 'tcx> ProbeContext<'a, 'tcx> {
     fn new(
-        fcx: &'a FnCtxt<'a, 'tcx>,
+        infcx: &'a InferCtxt<'tcx>,
         span: Span,
         mode: Mode,
         method_name: Option<Ident>,
@@ -800,9 +841,12 @@ impl<'a, 'tcx> ProbeContext<'a, 'tcx> {
         steps: &'tcx [CandidateStep<'tcx>],
         scope_expr_id: HirId,
         is_suggestion: IsSuggestion,
+        mod_id: ModId,
+        param_env: ParamEnv<'tcx>,
+        body_def_id: DefId,
     ) -> ProbeContext<'a, 'tcx> {
         ProbeContext {
-            fcx,
+            infcx,
             span,
             mode,
             method_name,
@@ -819,6 +863,9 @@ impl<'a, 'tcx> ProbeContext<'a, 'tcx> {
             scope_expr_id,
             is_suggestion,
             self_ty_override: None,
+            mod_id,
+            param_env,
+            body_def_id,
         }
     }
 
@@ -848,8 +895,7 @@ impl<'a, 'tcx> ProbeContext<'a, 'tcx> {
         let is_accessible = if let Some(name) = self.method_name {
             let item = candidate.item;
             let container_id = item.container_id(self.tcx);
-            let def_scope =
-                self.tcx.adjust_ident_and_get_scope(name, container_id, self.body_def_id).1;
+            let def_scope = self.tcx.adjust_ident_and_get_scope(name, container_id, self.mod_id).1;
             item.visibility(self.tcx).is_accessible_from(def_scope, self.tcx)
         } else {
             true
@@ -878,7 +924,7 @@ impl<'a, 'tcx> ProbeContext<'a, 'tcx> {
         receiver_steps: usize,
     ) {
         let raw_self_ty = self_ty.value.value;
-        match *raw_self_ty.kind() {
+        match raw_self_ty.kind() {
             ty::Dynamic(data, ..) if let Some(p) = data.principal() => {
                 // Subtle: we can't use `instantiate_query_response` here: using it will
                 // commit to all of the type equalities assumed by inference going through
@@ -898,7 +944,7 @@ impl<'a, 'tcx> ProbeContext<'a, 'tcx> {
                 // will still match the original object type, but it won't pollute our
                 // type variables in any form, so just do that!
                 let (QueryResponse { value: generalized_self_ty, .. }, _ignored_var_values) =
-                    self.fcx.instantiate_canonical(self.span, self_ty);
+                    self.infcx.instantiate_canonical(self.span, self_ty);
 
                 self.assemble_inherent_candidates_from_object(generalized_self_ty);
                 self.assemble_inherent_impl_candidates_for_type(p.def_id(), receiver_steps);
@@ -943,7 +989,8 @@ impl<'a, 'tcx> ProbeContext<'a, 'tcx> {
             | ty::Infer(..)
             | ty::Pat(..)
             | ty::Placeholder(..)
-            | ty::UnsafeBinder(..) => {}
+            | ty::UnsafeBinder(..)
+            | ty::View(..) => {}
         }
     }
 
@@ -1013,7 +1060,7 @@ impl<'a, 'tcx> ProbeContext<'a, 'tcx> {
         // a `&self` method will wind up with an argument type like `&dyn Trait`.
         let trait_ref = principal.with_self_ty(self.tcx, self_ty);
         self.assemble_candidates_for_bounds(
-            traits::supertraits(self.tcx, trait_ref),
+            traits::supertraits(self.tcx, trait_ref).map(Unnormalized::skip_norm_wip),
             |this, new_trait_ref, item| {
                 this.push_candidate(
                     Candidate { item, kind: ObjectCandidate(new_trait_ref), import_ids: &[] },
@@ -1032,22 +1079,14 @@ impl<'a, 'tcx> ProbeContext<'a, 'tcx> {
         // We use `DeepRejectCtxt` here which may return false positive on where clauses
         // with alias self types. We need to later on reject these as inherent candidates
         // in `consider_probe`.
-        let bounds = self.param_env.caller_bounds().iter().filter_map(|clause| {
-            let bound_clause = clause.kind();
-            match bound_clause.skip_binder() {
-                ty::ClauseKind::Trait(trait_predicate) => DeepRejectCtxt::relate_rigid_rigid(tcx)
-                    .types_may_unify(param_ty, trait_predicate.trait_ref.self_ty())
-                    .then(|| bound_clause.rebind(trait_predicate.trait_ref)),
-                ty::ClauseKind::RegionOutlives(_)
-                | ty::ClauseKind::TypeOutlives(_)
-                | ty::ClauseKind::Projection(_)
-                | ty::ClauseKind::ConstArgHasType(_, _)
-                | ty::ClauseKind::WellFormed(_)
-                | ty::ClauseKind::ConstEvaluatable(_)
-                | ty::ClauseKind::UnstableFeature(_)
-                | ty::ClauseKind::HostEffect(..) => None,
-            }
-        });
+        let bounds = self.param_env.caller_bounds().trait_clauses(tcx).iter().filter_map(
+            |bound_trait_clause| {
+                let trait_clause = bound_trait_clause.skip_binder();
+                DeepRejectCtxt::relate_rigid_rigid(tcx)
+                    .types_may_unify(param_ty, trait_clause.trait_ref.self_ty())
+                    .then(|| bound_trait_clause.rebind(trait_clause.trait_ref))
+            },
+        );
 
         self.assemble_candidates_for_bounds(bounds, |this, poly_trait_ref, item| {
             this.push_candidate(
@@ -1085,7 +1124,9 @@ impl<'a, 'tcx> ProbeContext<'a, 'tcx> {
         if let Some(applicable_traits) = opt_applicable_traits {
             for trait_candidate in applicable_traits.iter() {
                 let trait_did = trait_candidate.def_id;
-                if duplicates.insert(trait_did) {
+                // If we have the same trait in scope but one of them is ambiguous and the other
+                // is not, we should treat them differently and then handle them later on.
+                if duplicates.insert((trait_did, trait_candidate.lint_ambiguous)) {
                     self.assemble_extension_candidates_for_trait(
                         &trait_candidate.import_ids,
                         trait_did,
@@ -1128,7 +1169,7 @@ impl<'a, 'tcx> ProbeContext<'a, 'tcx> {
         &mut self,
         import_ids: &'tcx [LocalDefId],
         trait_def_id: DefId,
-        lint_ambiguous: bool,
+        is_ambiguously_imported: bool,
     ) {
         let trait_args = self.fresh_args_for_item(self.span, trait_def_id);
         let trait_ref = ty::TraitRef::new_from_args(self.tcx, trait_def_id, trait_args);
@@ -1138,7 +1179,7 @@ impl<'a, 'tcx> ProbeContext<'a, 'tcx> {
             for (bound_trait_pred, _) in
                 traits::expand_trait_aliases(self.tcx, [(trait_ref.upcast(self.tcx), self.span)]).0
             {
-                assert_eq!(bound_trait_pred.polarity(), ty::PredicatePolarity::Positive);
+                assert_eq!(bound_trait_pred.polarity(), ty::ClausePolarity::Positive);
                 let bound_trait_ref = bound_trait_pred.map_bound(|pred| pred.trait_ref);
                 for item in self.impl_or_trait_item(bound_trait_ref.def_id()) {
                     if !self.has_applicable_self(&item) {
@@ -1150,7 +1191,10 @@ impl<'a, 'tcx> ProbeContext<'a, 'tcx> {
                             Candidate {
                                 item,
                                 import_ids,
-                                kind: TraitCandidate(bound_trait_ref, lint_ambiguous),
+                                kind: TraitCandidate {
+                                    trait_ref: bound_trait_ref,
+                                    is_ambiguously_imported,
+                                },
                             },
                             false,
                         );
@@ -1173,7 +1217,10 @@ impl<'a, 'tcx> ProbeContext<'a, 'tcx> {
                     Candidate {
                         item,
                         import_ids,
-                        kind: TraitCandidate(ty::Binder::dummy(trait_ref), lint_ambiguous),
+                        kind: TraitCandidate {
+                            trait_ref: ty::Binder::dummy(trait_ref),
+                            is_ambiguously_imported,
+                        },
                     },
                     false,
                 );
@@ -1272,7 +1319,7 @@ impl<'a, 'tcx> ProbeContext<'a, 'tcx> {
         if let Some((kind, def_id)) = private_candidate {
             return Err(MethodError::PrivateMatch(kind, def_id, out_of_scope_traits));
         }
-        let similar_candidate = self.probe_for_similar_candidate()?;
+        let similar_candidate = self.probe_for_similar_candidate(&out_of_scope_traits)?;
 
         Err(MethodError::NoMatch(NoMatchData {
             static_candidates,
@@ -1329,7 +1376,6 @@ impl<'a, 'tcx> ProbeContext<'a, 'tcx> {
             })
             .find_map(|step| {
                 let InferOk { value: self_ty, obligations: instantiate_self_ty_obligations } = self
-                    .fcx
                     .probe_instantiate_query_response(
                         self.span,
                         self.orig_steps_var_values,
@@ -1568,7 +1614,7 @@ impl<'a, 'tcx> ProbeContext<'a, 'tcx> {
             r.map(|mut pick| {
                 pick.autoderefs = step.autoderefs;
 
-                match *step.self_ty.value.value.kind() {
+                match step.self_ty.value.value.kind() {
                     // Insert a `&*` or `&mut *` if this is a reference type:
                     ty::Ref(_, _, mutbl) => {
                         pick.autoderefs += 1;
@@ -1580,12 +1626,12 @@ impl<'a, 'tcx> ProbeContext<'a, 'tcx> {
 
                     ty::Adt(def, args)
                         if self.tcx.features().pin_ergonomics()
-                            && self.tcx.is_lang_item(def.did(), hir::LangItem::Pin) =>
+                            && self.tcx.is_lang_item(def.did(), LangItem::Pin) =>
                     {
                         // make sure this is a pinned reference (and not a `Pin<Box>` or something)
                         if let ty::Ref(_, _, mutbl) = args[0].expect_ty().kind() {
                             pick.autoref_or_ptr_adjustment =
-                                Some(AutorefOrPtrAdjustment::ReborrowPin(*mutbl));
+                                Some(AutorefOrPtrAdjustment::ReborrowPin(mutbl));
                         }
                     }
 
@@ -1649,9 +1695,9 @@ impl<'a, 'tcx> ProbeContext<'a, 'tcx> {
 
         // make sure self is a Pin<&mut T>
         let inner_ty = match self_ty.kind() {
-            ty::Adt(def, args) if self.tcx.is_lang_item(def.did(), hir::LangItem::Pin) => {
+            ty::Adt(def, args) if self.tcx.is_lang_item(def.did(), LangItem::Pin) => {
                 match args[0].expect_ty().kind() {
-                    ty::Ref(_, ty, hir::Mutability::Mut) => *ty,
+                    ty::Ref(_, ty, hir::Mutability::Mut) => ty,
                     _ => {
                         return None;
                     }
@@ -1689,7 +1735,7 @@ impl<'a, 'tcx> ProbeContext<'a, 'tcx> {
             return None;
         }
 
-        let &ty::RawPtr(ty, hir::Mutability::Mut) = self_ty.kind() else {
+        let ty::RawPtr(ty, hir::Mutability::Mut) = self_ty.kind() else {
             return None;
         };
 
@@ -1858,8 +1904,8 @@ impl<'tcx> Pick<'tcx> {
             span: Span,
         }
 
-        impl<'a, 'b, 'tcx> Diagnostic<'a, ()> for ItemMaybeBeAddedToStd<'b, 'tcx> {
-            fn into_diag(self, dcx: DiagCtxtHandle<'a>, level: Level) -> Diag<'a, ()> {
+        impl<'a, 'b, 'tcx> Diagnostic<'a> for ItemMaybeBeAddedToStd<'b, 'tcx> {
+            fn into_diag(self, dcx: DiagCtxtHandle<'a>, level: Level) -> Diag<'a> {
                 let Self { this, tcx, span } = self;
                 let def_kind = this.item.as_def_kind();
                 let mut lint = Diag::new(
@@ -1880,13 +1926,16 @@ impl<'tcx> Pick<'tcx> {
                         // the code from `report_method_error()`.
                         lint.help(format!(
                             "call with fully qualified syntax `{}(...)` to keep using the current \
-                                 method",
+                             method",
                             tcx.def_path_str(this.item.def_id),
                         ));
                     }
-                    (ty::AssocKind::Const { name, .. }, ty::AssocContainer::Trait) => {
+                    (
+                        ty::AssocKind::Const { data: ty::AssocConstData::Named(name) },
+                        ty::AssocContainer::Trait,
+                    ) => {
                         let def_id = this.item.container_id(tcx);
-                        lint.span_suggestion(
+                        lint.span_suggestion_verbose(
                             span,
                             "use the fully qualified path to the associated const",
                             format!("<{} as {}>::{}", this.self_ty, tcx.def_path_str(def_id), name),
@@ -1909,7 +1958,7 @@ impl<'tcx> Pick<'tcx> {
             return;
         }
         tcx.emit_node_span_lint(
-            lint::builtin::UNSTABLE_NAME_COLLISIONS,
+            UNSTABLE_NAME_COLLISIONS,
             scope_expr_id,
             span,
             ItemMaybeBeAddedToStd { this: self, tcx, span },
@@ -1918,6 +1967,34 @@ impl<'tcx> Pick<'tcx> {
 }
 
 impl<'a, 'tcx> ProbeContext<'a, 'tcx> {
+    pub(crate) fn cause(
+        &self,
+        span: Span,
+        code: ObligationCauseCode<'tcx>,
+    ) -> ObligationCause<'tcx> {
+        ObligationCause::new(span, self.body_def_id.as_local().unwrap_or(CRATE_DEF_ID), code)
+    }
+
+    pub(crate) fn misc(&self, span: Span) -> ObligationCause<'tcx> {
+        self.cause(span, ObligationCauseCode::Misc)
+    }
+
+    /// Instantiate a QueryResponse in a probe context, without a
+    /// good ObligationCause.
+    pub(crate) fn probe_instantiate_query_response(
+        &self,
+        span: Span,
+        original_values: &OriginalQueryValues<'tcx>,
+        query_result: &Canonical<'tcx, QueryResponse<'tcx, Ty<'tcx>>>,
+    ) -> InferResult<'tcx, Ty<'tcx>> {
+        self.instantiate_query_response_and_region_obligations(
+            &self.misc(span),
+            self.param_env,
+            original_values,
+            query_result,
+        )
+    }
+
     fn select_trait_candidate_for_diagnostics(
         &self,
         trait_ref: ty::TraitRef<'tcx>,
@@ -1943,7 +2020,7 @@ impl<'a, 'tcx> ProbeContext<'a, 'tcx> {
             ObjectCandidate(_) | WhereClauseCandidate(_) => {
                 CandidateSource::Trait(candidate.item.container_id(self.tcx))
             }
-            TraitCandidate(trait_ref, _) => self.probe(|_| {
+            TraitCandidate { trait_ref, is_ambiguously_imported: _ } => self.probe(|_| {
                 let trait_ref = self.instantiate_binder_with_fresh_vars(
                     self.span,
                     BoundRegionConversionTime::FnCall,
@@ -1953,7 +2030,9 @@ impl<'a, 'tcx> ProbeContext<'a, 'tcx> {
                     self.xform_self_ty(candidate.item, trait_ref.self_ty(), trait_ref.args);
                 // Guide the trait selection to show impls that have methods whose type matches
                 // up with the `self` parameter of the method.
-                let _ = self.at(&ObligationCause::dummy(), self.param_env).sup(
+                let _ = self.sup_raw(
+                    &ObligationCause::dummy(),
+                    self.param_env,
                     DefineOpaqueTypes::Yes,
                     xform_self_ty,
                     self_ty,
@@ -1973,7 +2052,7 @@ impl<'a, 'tcx> ProbeContext<'a, 'tcx> {
     fn candidate_source_from_pick(&self, pick: &Pick<'tcx>) -> CandidateSource {
         match pick.kind {
             InherentImplPick => CandidateSource::Impl(pick.item.container_id(self.tcx)),
-            ObjectPick | WhereClausePick(_) | TraitPick(_) => {
+            ObjectPick | WhereClausePick(_) | TraitPick { .. } => {
                 CandidateSource::Trait(pick.item.container_id(self.tcx))
             }
         }
@@ -2003,7 +2082,7 @@ impl<'a, 'tcx> ProbeContext<'a, 'tcx> {
             if self.next_trait_solver() {
                 ocx.register_obligations(instantiate_self_ty_obligations.iter().cloned());
                 let errors = ocx.try_evaluate_obligations();
-                if !errors.is_empty() {
+                if !errors.no_errors() {
                     unreachable!("unexpected autoderef error {errors:?}");
                 }
             }
@@ -2054,7 +2133,7 @@ impl<'a, 'tcx> ProbeContext<'a, 'tcx> {
                         impl_bounds,
                     ));
                 }
-                TraitCandidate(poly_trait_ref, _) => {
+                TraitCandidate { trait_ref: poly_trait_ref, is_ambiguously_imported: _ } => {
                     // Some trait methods are excluded for arrays before 2021.
                     // (`array.into_iter()` wants a slice iterator for compatibility.)
                     if let Some(method_name) = self.method_name {
@@ -2092,7 +2171,7 @@ impl<'a, 'tcx> ProbeContext<'a, 'tcx> {
                         // HACK: opaque types will match anything for which their bounds hold.
                         // Thus we need to prevent them from trying to match the `&_` autoref
                         // candidates that get created for `&self` trait methods.
-                        &ty::Alias(_, ty::AliasTy { kind: ty::Opaque { def_id }, .. })
+                        ty::Alias(_, ty::AliasTy { kind: ty::Opaque { def_id }, .. })
                             if !self.next_trait_solver()
                                 && self.infcx.can_define_opaque_ty(def_id)
                                 && !xform_self_ty.is_ty_var() =>
@@ -2132,8 +2211,14 @@ impl<'a, 'tcx> ProbeContext<'a, 'tcx> {
                             for nested_obligation in candidate.nested_obligations() {
                                 if !self.infcx.predicate_may_hold(&nested_obligation) {
                                     possibly_unsatisfied_predicates.push((
-                                        self.resolve_vars_if_possible(nested_obligation.predicate),
-                                        Some(self.resolve_vars_if_possible(obligation.predicate)),
+                                        self.deeply_resolve_ignoring_regions(
+                                            nested_obligation.predicate,
+                                        ),
+                                        Some(
+                                            self.deeply_resolve_ignoring_regions(
+                                                obligation.predicate,
+                                            ),
+                                        ),
                                         Some(nested_obligation.cause),
                                     ));
                                 }
@@ -2180,34 +2265,13 @@ impl<'a, 'tcx> ProbeContext<'a, 'tcx> {
                 }
             }
 
-            // See <https://github.com/rust-lang/trait-system-refactor-initiative/issues/134>.
-            //
-            // In the new solver, check the well-formedness of the return type.
-            // This emulates, in a way, the predicates that fall out of
-            // normalizing the return type in the old solver.
-            //
-            // FIXME(-Znext-solver): We alternatively could check the predicates of
-            // the method itself hold, but we intentionally do not do this in the old
-            // solver b/c of cycles, and doing it in the new solver would be stronger.
-            // This should be fixed in the future, since it likely leads to much better
-            // method winnowing.
-            if let Some(xform_ret_ty) = xform_ret_ty
-                && self.infcx.next_trait_solver()
-            {
-                ocx.register_obligation(traits::Obligation::new(
-                    self.tcx,
-                    cause.clone(),
-                    self.param_env,
-                    ty::ClauseKind::WellFormed(xform_ret_ty.into()),
-                ));
-            }
-
             // Evaluate those obligations to see if they might possibly hold.
             for error in ocx.try_evaluate_obligations() {
                 result = ProbeResult::NoMatch;
-                let nested_predicate = self.resolve_vars_if_possible(error.obligation.predicate);
+                let nested_predicate =
+                    self.deeply_resolve_ignoring_regions(error.obligation.predicate);
                 if let Some(trait_predicate) = trait_predicate
-                    && nested_predicate == self.resolve_vars_if_possible(trait_predicate)
+                    && nested_predicate == self.deeply_resolve_ignoring_regions(trait_predicate)
                 {
                     // Don't report possibly unsatisfied predicates if the root
                     // trait obligation from a `TraitCandidate` is unsatisfied.
@@ -2215,7 +2279,7 @@ impl<'a, 'tcx> ProbeContext<'a, 'tcx> {
                 } else {
                     possibly_unsatisfied_predicates.push((
                         nested_predicate,
-                        Some(self.resolve_vars_if_possible(error.root_obligation.predicate))
+                        Some(self.deeply_resolve_ignoring_regions(error.root_obligation.predicate))
                             .filter(|root_predicate| *root_predicate != nested_predicate),
                         Some(error.obligation.cause),
                     ));
@@ -2321,7 +2385,7 @@ impl<'a, 'tcx> ProbeContext<'a, 'tcx> {
                     // step, this part of the deref-chain is no longer
                     // reachable. In this case we don't care about opaque
                     // types there.
-                    let Ok(ok) = self.fcx.probe_instantiate_query_response(
+                    let Ok(ok) = self.probe_instantiate_query_response(
                         self.span,
                         self.orig_steps_var_values,
                         &step.self_ty,
@@ -2331,12 +2395,12 @@ impl<'a, 'tcx> ProbeContext<'a, 'tcx> {
                     };
                     let ocx = ObligationCtxt::new(self);
                     let self_ty = ocx.register_infer_ok_obligations(ok);
-                    if !ocx.try_evaluate_obligations().is_empty() {
+                    if !ocx.try_evaluate_obligations().no_errors() {
                         debug!("failed to prove instantiate self_ty obligations");
                         return false;
                     }
 
-                    !self.resolve_vars_if_possible(self_ty).is_ty_var()
+                    !self.deeply_resolve_ignoring_regions(self_ty).is_ty_var()
                 });
                 if constrained_opaque {
                     debug!("opaque type has been constrained");
@@ -2379,17 +2443,22 @@ impl<'a, 'tcx> ProbeContext<'a, 'tcx> {
             }
         }
 
-        let lint_ambiguous = match probes[0].0.kind {
-            TraitCandidate(_, lint) => lint,
-            _ => false,
-        };
+        // We try and find the ambiguous candidate in order to report the pick as ambiguous.
+        let ambiguous_candidate = probes.iter().find_map(|(p, _)| match p.kind {
+            TraitCandidate { is_ambiguously_imported: true, .. } => Some(p),
+            _ => None,
+        });
+
+        // If there isn't any, then we just use the first probe.
+        let (is_ambiguously_imported, candidate) =
+            ambiguous_candidate.map(|c| (true, *c)).unwrap_or_else(|| (false, probes[0].0));
 
         // FIXME: check the return type here somehow.
         // If so, just use this trait and call it a day.
         Some(Pick {
-            item: probes[0].0.item,
-            kind: TraitPick(lint_ambiguous),
-            import_ids: probes[0].0.import_ids,
+            item: candidate.item,
+            kind: TraitPick { is_ambiguously_imported },
+            import_ids: candidate.import_ids,
             autoderefs: 0,
             autoref_or_ptr_adjustment: None,
             self_ty,
@@ -2463,14 +2532,14 @@ impl<'a, 'tcx> ProbeContext<'a, 'tcx> {
             }
         }
 
-        let lint_ambiguous = match probes[0].0.kind {
-            TraitCandidate(_, lint) => lint,
+        let is_ambiguously_imported = match child_candidate.kind {
+            TraitCandidate { is_ambiguously_imported, .. } => is_ambiguously_imported,
             _ => false,
         };
 
         Some(Pick {
             item: child_candidate.item,
-            kind: TraitPick(lint_ambiguous),
+            kind: TraitPick { is_ambiguously_imported },
             import_ids: child_candidate.import_ids,
             autoderefs: 0,
             autoref_or_ptr_adjustment: None,
@@ -2491,12 +2560,13 @@ impl<'a, 'tcx> ProbeContext<'a, 'tcx> {
     #[instrument(level = "debug", skip(self))]
     pub(crate) fn probe_for_similar_candidate(
         &mut self,
+        out_of_scope_traits: &[DefId],
     ) -> Result<Option<ty::AssocItem>, MethodError<'tcx>> {
         debug!("probing for method names similar to {:?}", self.method_name);
 
         self.probe(|_| {
             let mut pcx = ProbeContext::new(
-                self.fcx,
+                self.infcx,
                 self.span,
                 self.mode,
                 self.method_name,
@@ -2505,6 +2575,9 @@ impl<'a, 'tcx> ProbeContext<'a, 'tcx> {
                 self.steps,
                 self.scope_expr_id,
                 IsSuggestion(true),
+                self.mod_id,
+                self.param_env,
+                self.body_def_id,
             );
             pcx.allow_similar_names = true;
             pcx.assemble_inherent_candidates();
@@ -2519,6 +2592,11 @@ impl<'a, 'tcx> ProbeContext<'a, 'tcx> {
                     pcx.method_name = Some(method_name);
                     pcx.assemble_inherent_candidates();
                     pcx.assemble_extension_candidates_for_all_traits();
+                    // Methods of out-of-scope traits can't be called here. Drop them before
+                    // picking, or they could win over (or be ambiguous with) one that can.
+                    pcx.extension_candidates.retain(|candidate| {
+                        !out_of_scope_traits.contains(&candidate.item.container_id(self.tcx))
+                    });
                     pcx.pick_core(&mut Vec::new()).and_then(|pick| pick.ok()).map(|pick| pick.item)
                 })
                 .collect();
@@ -2582,7 +2660,7 @@ impl<'a, 'tcx> ProbeContext<'a, 'tcx> {
         &self,
         item: ty::AssocItem,
         impl_ty: Ty<'tcx>,
-        args: GenericArgsRef<'tcx>,
+        args: GenericArgs<'tcx>,
     ) -> (Ty<'tcx>, Option<Ty<'tcx>>) {
         if item.is_fn() && self.mode == Mode::MethodCall {
             let sig = self.xform_method_sig(item.def_id, args);
@@ -2593,7 +2671,7 @@ impl<'a, 'tcx> ProbeContext<'a, 'tcx> {
     }
 
     #[instrument(level = "debug", skip(self))]
-    fn xform_method_sig(&self, method: DefId, args: GenericArgsRef<'tcx>) -> ty::FnSig<'tcx> {
+    fn xform_method_sig(&self, method: DefId, args: GenericArgs<'tcx>) -> ty::FnSig<'tcx> {
         let fn_sig = self.tcx.fn_sig(method);
         debug!(?fn_sig);
 
@@ -2660,7 +2738,6 @@ impl<'a, 'tcx> ProbeContext<'a, 'tcx> {
         {
             return true;
         }
-
         false
     }
 
@@ -2674,7 +2751,7 @@ impl<'a, 'tcx> ProbeContext<'a, 'tcx> {
                 let max_dist = max(name.as_str().len(), 3) / 3;
                 self.tcx
                     .associated_items(def_id)
-                    .in_definition_order()
+                    .named_items_in_definition_order()
                     .filter(|x| {
                         if !self.is_relevant_kind_for_mode(x.kind) {
                             return false;
@@ -2691,7 +2768,7 @@ impl<'a, 'tcx> ProbeContext<'a, 'tcx> {
                     .copied()
                     .collect()
             } else {
-                self.fcx
+                self.infcx
                     .associated_value(def_id, name)
                     .filter(|x| self.is_relevant_kind_for_mode(x.kind))
                     .map_or_else(SmallVec::new, |x| SmallVec::from_buf([x]))
@@ -2718,7 +2795,9 @@ impl<'tcx> Candidate<'tcx> {
             kind: match self.kind {
                 InherentImplCandidate { .. } => InherentImplPick,
                 ObjectCandidate(_) => ObjectPick,
-                TraitCandidate(_, lint_ambiguous) => TraitPick(lint_ambiguous),
+                TraitCandidate { is_ambiguously_imported, .. } => {
+                    TraitPick { is_ambiguously_imported }
+                }
                 WhereClauseCandidate(trait_ref) => {
                     // Only trait derived from where-clauses should
                     // appear here, so they should not contain any

@@ -102,8 +102,14 @@ use crate::{hint, mem, ptr};
 /// }
 /// ```
 ///
+/// Note that this does *not* mean you can deallocate allocations from [`Global`]
+/// with [`System`] (or vice-versa), as the [`Global`] allocator is special in
+/// the compiler. For more details, see the relevant docs about
+/// [`#[global_allocator]`][global_allocator].
+///
 /// You can also define your own wrapper around `System` if you'd like, such as
-/// keeping track of the number of all bytes allocated:
+/// keeping track of the number of all bytes allocated (note that due to
+/// optimizations, this may not be accurate):
 ///
 /// ```rust
 /// use std::alloc::{System, GlobalAlloc, Layout};
@@ -140,10 +146,18 @@ use crate::{hint, mem, ptr};
 /// global allocator has been selected for a Rust program. For example if a Rust
 /// program opts in to using jemalloc as the global allocator, `System` will
 /// still allocate memory using `malloc` and `HeapAlloc`.
+///
+/// [global_allocator]: GlobalAlloc#the-global_allocator-attribute
 #[stable(feature = "alloc_system_type", since = "1.28.0")]
 #[derive(Copy, Debug)]
 #[derive_const(Clone, Default)]
 pub struct System;
+
+#[unstable(feature = "allocator_ext", issue = "163177", implied_by = "allocator_api")]
+unsafe impl core::alloc::AllocatorClone for System {}
+
+#[unstable(feature = "allocator_ext", issue = "163177", implied_by = "allocator_api")]
+unsafe impl core::alloc::StaticAllocator for System {}
 
 impl System {
     #[inline]
@@ -210,7 +224,7 @@ impl System {
 
 // The Allocator impl checks the layout size to be non-zero and forwards to the
 // platform functions in `std::sys::*::alloc`.
-#[unstable(feature = "allocator_api", issue = "32838")]
+#[stable(feature = "allocator_api", since = "1.100.0")]
 unsafe impl Allocator for System {
     #[inline]
     fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
@@ -297,7 +311,7 @@ unsafe impl Allocator for System {
     }
 }
 
-#[unstable(feature = "allocator_api", issue = "32838")]
+#[unstable(feature = "allocator_ext", issue = "163177", implied_by = "allocator_api")]
 unsafe impl GlobalAllocator for System {}
 
 static HOOK: AtomicPtr<()> = AtomicPtr::new(ptr::null_mut());
@@ -336,7 +350,11 @@ static HOOK: AtomicPtr<()> = AtomicPtr::new(ptr::null_mut());
 /// use std::alloc::{Layout, set_alloc_error_hook};
 ///
 /// fn custom_alloc_error_hook(layout: Layout) {
-///    panic!("memory allocation of {} bytes failed", layout.size());
+///     let size = layout.size();
+///     let align = layout.align();
+///     let size_s = if size == 1 { "" } else { "s" };
+///     let align_s = if align == 1 { "" } else { "s" };
+///     panic!("memory allocation of {size} byte{size_s} (aligned to {align} byte{align_s}) failed");
 /// }
 ///
 /// set_alloc_error_hook(custom_alloc_error_hook);
@@ -372,17 +390,25 @@ fn default_alloc_error_hook(layout: Layout) {
     // user-defined code.
 
     static PREV_ALLOC_FAILURE: AtomicBool = AtomicBool::new(false);
-    if PREV_ALLOC_FAILURE.swap(true, Ordering::Relaxed) {
-        // Don't try to print a backtrace if a previous alloc error happened. This likely means
-        // there is not enough memory to print a backtrace, although it could also mean that two
-        // threads concurrently run out of memory.
-        rtprintpanic!(
-            "memory allocation of {} bytes failed\nskipping backtrace printing to avoid potential recursion\n",
-            layout.size()
-        );
-        return;
+    // Don't try to print a backtrace if a previous alloc error happened. This likely means
+    // there is not enough memory to print a backtrace, although it could also mean that two
+    // threads concurrently run out of memory.
+    let skip_backtrace = PREV_ALLOC_FAILURE.swap(true, Ordering::Relaxed);
+    let size = layout.size();
+    let align = layout.align();
+    let size_s = if size == 1 { "" } else { "s" };
+    let align_s = if align == 1 { "" } else { "s" };
+    let skip_backtrace_message = if skip_backtrace {
+        "skipping backtrace printing to avoid potential recursion\n"
     } else {
-        rtprintpanic!("memory allocation of {} bytes failed\n", layout.size());
+        ""
+    };
+    rtprintpanic!(
+        "memory allocation of {size} byte{size_s} (aligned to {align} byte{align_s}) failed\n\
+        {skip_backtrace_message}"
+    );
+    if skip_backtrace {
+        return;
     }
 
     let Some(mut out) = crate::sys::stdio::panic_output() else {
@@ -438,7 +464,6 @@ pub fn rust_oom(layout: Layout) -> ! {
 
 #[cfg(not(test))]
 #[doc(hidden)]
-#[allow(unused_attributes)]
 #[unstable(feature = "alloc_internals", issue = "none")]
 pub mod __default_lib_allocator {
     use super::Layout;
@@ -499,3 +524,8 @@ pub mod __default_lib_allocator {
         }
     }
 }
+
+/// This trait impl is unstable and only usable on nightly with `feature(allocator_ext)`.
+#[unstable(feature = "allocator_ext", issue = "163177", implied_by = "allocator_api")]
+#[unstable_feature_bound(allocator_ext)]
+impl AllocatorNightly for System {}

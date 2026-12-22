@@ -63,18 +63,18 @@ macro_rules! global_asm {() => {}}
 #[rustc_builtin_macro]
 macro_rules! naked_asm {() => {}}
 
-builtin #global_asm ("")
+k#global_asm ("")
 
 #[unsafe(naked)]
 extern "C" fn foo() {
-    builtin #naked_asm ("");
+    k#naked_asm ("");
 }
 
 fn main() {
     let i: u64 = 3;
     let o: u64;
     unsafe {
-        builtin #asm ("mov {0}, {1}", "add {0}, 5", out (reg)o, in (reg)i, );
+        k#asm ("mov {0}, {1}", "add {0}, 5", out (reg)o, in (reg)i, );
     }
 }
 "##]],
@@ -132,13 +132,23 @@ fn test_env_expand() {
 #[rustc_builtin_macro]
 macro_rules! env {() => {}}
 
-fn main() { env!("TEST_ENV_VAR"); }
+fn main() {
+    env!("TEST_ENV_VAR");
+    env!("TEST_ENV_VAR",);
+    env!("TEST_ENV_VAR", "error");
+    env!("TEST_ENV_VAR", "error",);
+}
 "#,
         expect![[r##"
 #[rustc_builtin_macro]
 macro_rules! env {() => {}}
 
-fn main() { "UNRESOLVED_ENV_VAR"; }
+fn main() {
+    "UNRESOLVED_ENV_VAR";
+    "UNRESOLVED_ENV_VAR";
+    "UNRESOLVED_ENV_VAR";
+    "UNRESOLVED_ENV_VAR";
+}
 "##]],
     );
 }
@@ -150,13 +160,21 @@ fn test_option_env_expand() {
 #[rustc_builtin_macro]
 macro_rules! option_env {() => {}}
 
-fn main() { option_env!("TEST_ENV_VAR"); }
+fn main() {
+    option_env!("TEST_ENV_VAR");
+    option_env!("TEST_ENV_VAR",);
+    option_env!("TEST_ENV_VAR", "invalid");
+}
 "#,
         expect![[r#"
 #[rustc_builtin_macro]
 macro_rules! option_env {() => {}}
 
-fn main() { $crate::option::Option::None:: < &str>; }
+fn main() {
+    $crate::option::Option::None:: < &str>;
+    $crate::option::Option::None:: < &str>;
+    /* error: unexpected input */;
+}
 "#]],
     );
 }
@@ -272,7 +290,7 @@ macro_rules! format_args {
 }
 
 fn main() {
-    builtin #format_args ("{} {:?}", arg1(a, b, c), arg2);
+    k#format_args ("{} {:?}", arg1(a, b, c), arg2);
 }
 "##]],
     );
@@ -305,17 +323,17 @@ macro_rules! format_args {
 }
 
 fn main() {
-    builtin #format_args (x = 2);
+    k#format_args (x = 2);
     /* parse error: expected expression */
-builtin #format_args (x = );
+k#format_args (x = );
     /* parse error: expected expression */
-builtin #format_args (x = , x = 2);
+k#format_args (x = , x = 2);
     /* parse error: expected expression */
-builtin #format_args ("{}", x = );
+k#format_args ("{}", x = );
     /* parse error: expected expression */
 /* parse error: expected expression */
-builtin #format_args ( = , "{}", x = );
-    builtin #format_args (x = 2, "{}", 5);
+k#format_args ( = , "{}", x = );
+    k#format_args (x = 2, "{}", 5);
 }
 "##]],
     );
@@ -343,7 +361,7 @@ macro_rules! format_args {
 }
 
 fn main() {
-    builtin #format_args ("{} {:?}", a::<A, B>(), b);
+    k#format_args ("{} {:?}", a::<A, B>(), b);
 }
 "##]],
     );
@@ -376,7 +394,7 @@ macro_rules! format_args {
 }
 
 fn main() {
-    builtin #format_args (r#"{},mismatch,"{}","{}""#, location_csv_pat(db, &analysis, vfs, &sm, pat_id), mismatch.expected.display(db), mismatch.actual.display(db));
+    k#format_args (r#"{},mismatch,"{}","{}""#, location_csv_pat(db, &analysis, vfs, &sm, pat_id), mismatch.expected.display(db), mismatch.actual.display(db));
 }
 "##]],
     );
@@ -410,7 +428,7 @@ macro_rules! format_args {
 }
 
 fn main() {
-    builtin #format_args (concat!("xxx{}y", "{:?}zzz"), 2, b);
+    k#format_args (concat!("xxx{}y", "{:?}zzz"), 2, b);
 }
 "##]],
     );
@@ -441,7 +459,7 @@ macro_rules! format_args {
 fn main() {
     let _ =
         /* parse error: expected field name or number */
-builtin #format_args ("{} {:?}", a.);
+k#format_args ("{} {:?}", a.);
 }
 "##]],
     );
@@ -607,6 +625,37 @@ const _: bool = foo::<(), fn() -> Foo<i32, i64>>(1, );
 
 /* error: expected a token tree after `=>` */
 
+    "#]],
+    );
+}
+
+#[test]
+fn eager_recursion_limit() {
+    check(
+        r#"
+//- minicore: concat
+
+macro_rules! concat_separator {
+    () => {
+        concat!("", concat_separator!())
+    };
+}
+
+fn main() {
+    concat_separator!()
+}
+    "#,
+        expect![[r#"
+
+macro_rules! concat_separator {
+    () => {
+        concat!("", concat_separator!())
+    };
+}
+
+fn main() {
+    concat!("", concat_separator!())
+}
     "#]],
     );
 }

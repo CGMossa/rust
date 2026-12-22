@@ -1,11 +1,11 @@
 use std::iter;
 
-use rustc_middle::bug;
 use rustc_middle::mir::interpret::Scalar;
 use rustc_middle::mir::{
     BasicBlock, BinOp, Body, Operand, Place, Rvalue, StatementKind, SwitchTargets, TerminatorKind,
 };
 use rustc_middle::ty::{Ty, TyCtxt};
+use rustc_span::bug;
 use tracing::trace;
 
 use crate::PassPolicy;
@@ -27,8 +27,8 @@ use crate::ssa::SsaLocals;
 pub(super) struct SimplifyComparisonIntegral;
 
 impl<'tcx> crate::MirPass<'tcx> for SimplifyComparisonIntegral {
-    fn policy(&self, sess: &rustc_session::Session) -> PassPolicy {
-        PassPolicy::optimization(sess.mir_opt_level() > 1)
+    fn policy(&self, ctx: &crate::PassCtx<'_>) -> PassPolicy {
+        PassPolicy::optional(ctx.mir_opt_level() >= 2)
     }
 
     fn run_pass(&self, tcx: TyCtxt<'tcx>, body: &mut Body<'tcx>) {
@@ -100,7 +100,7 @@ impl<'tcx> crate::MirPass<'tcx> for SimplifyComparisonIntegral {
 
             let targets = SwitchTargets::new(iter::once((new_value, bb_cond)), bb_otherwise);
 
-            let terminator = bb.terminator_mut();
+            let terminator = &mut bb.terminator;
             terminator.kind =
                 TerminatorKind::SwitchInt { discr: Operand::Copy(opt.to_switch_on), targets };
         }
@@ -118,7 +118,7 @@ impl<'tcx> OptimizationFinder<'_, 'tcx> {
             .iter_enumerated()
             .filter_map(|(bb_idx, bb)| {
                 // find switch
-                let (discr, targets) = bb.terminator().kind.as_switch()?;
+                let (discr, targets) = bb.terminator.kind.as_switch()?;
                 let place_switched_on = discr.place()?;
                 // Make sure that the place is not modified.
                 if !ssa.is_ssa(place_switched_on.local) || !place_switched_on.is_stable_offset() {

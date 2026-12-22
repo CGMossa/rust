@@ -19,10 +19,11 @@
 
 use derive_where::derive_where;
 use rustc_type_ir_macros::{GenericTypeVisitable, TypeFoldable_Generic, TypeVisitable_Generic};
-use thin_vec::ThinVec;
 
+use crate::predicates::Predicate;
+use crate::search_graph::RequiredDepth;
 use crate::solve::{CandidateSource, Certainty, Goal, GoalSource, QueryResult};
-use crate::{Canonical, CanonicalVarValues, Interner};
+use crate::{Canonical, Interner};
 
 /// Some `data` together with information about how they relate to the input
 /// of the canonical query.
@@ -34,7 +35,7 @@ use crate::{Canonical, CanonicalVarValues, Interner};
 #[derive_where(Copy; I: Interner, T: Copy)]
 #[derive(TypeVisitable_Generic, GenericTypeVisitable, TypeFoldable_Generic)]
 pub struct State<I: Interner, T> {
-    pub var_values: CanonicalVarValues<I>,
+    pub var_values: I::GenericArgs,
     pub data: T,
 }
 
@@ -48,10 +49,11 @@ pub type CanonicalState<I, T> = Canonical<I, State<I, T>>;
 /// of the solver query to the `InferCtxt` of the caller.
 #[derive_where(PartialEq, Eq, Hash; I: Interner)]
 pub struct GoalEvaluation<I: Interner> {
-    pub uncanonicalized_goal: Goal<I, I::Predicate>,
-    pub orig_values: ThinVec<I::GenericArg>,
+    pub uncanonicalized_goal: Goal<I, Predicate<I>>,
+    pub orig_values: Vec<I::GenericArg>,
     pub final_revision: I::Probe,
     pub result: QueryResult<I>,
+    pub required_depth: RequiredDepth,
 }
 
 /// A self-contained computation during trait solving. This either
@@ -69,7 +71,7 @@ pub struct Probe<I: Interner> {
 pub enum ProbeStep<I: Interner> {
     /// We added a goal to the `EvalCtxt` which will get proven
     /// the next time `EvalCtxt::try_evaluate_added_goals` is called.
-    AddGoal(GoalSource, CanonicalState<I, Goal<I, I::Predicate>>),
+    AddGoal(GoalSource, CanonicalState<I, Goal<I, Predicate<I>>>),
     /// A call to `probe` while proving the current goal. This is
     /// used whenever there are multiple candidates to prove the
     /// current goal.

@@ -1,3 +1,5 @@
+//! Test that CoerceShared cannot be used to swap 'static and 'a lifetimes around.
+
 #![feature(reborrow)]
 
 use std::marker::{CoerceShared, Reborrow};
@@ -13,9 +15,9 @@ impl Reborrow for MyMut<'_> {}
 struct MyRef<'a> {
     x: &'a (),
     y: &'static (),
+    //~^ ERROR
 }
 
-impl<'a> CoerceShared<MyRef<'a>> for MyMut<'a> {}
-//~^ ERROR
+impl<'a: 'b, 'b> CoerceShared<MyRef<'b>> for MyMut<'a> {}
 
 fn main() {}

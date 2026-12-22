@@ -68,12 +68,10 @@
 use rustc_data_structures::fx::FxHashSet;
 use rustc_hir::def_id::{DefId, LocalDefId};
 use rustc_infer::infer::TyCtxtInferExt;
-use rustc_infer::traits::ObligationCause;
 use rustc_infer::traits::specialization_graph::Node;
+use rustc_infer::traits::{ObligationCause, TraitErrors};
 use rustc_middle::ty::trait_def::TraitSpecializationKind;
-use rustc_middle::ty::{
-    self, GenericArg, GenericArgs, GenericArgsRef, TyCtxt, TypeVisitableExt, TypingMode,
-};
+use rustc_middle::ty::{self, GenericArg, GenericArgs, TyCtxt, TypeVisitableExt, TypingMode};
 use rustc_span::{ErrorGuaranteed, Span};
 use rustc_trait_selection::error_reporting::InferCtxtErrorExt;
 use rustc_trait_selection::traits::{self, ObligationCtxt, translate_args_with_cause, wf};
@@ -120,12 +118,12 @@ fn check_always_applicable(
 ) -> Result<(), ErrorGuaranteed> {
     let span = tcx.def_span(impl1_def_id);
 
-    let (impl1_args, impl2_args) = get_impl_args(tcx, impl1_def_id, impl2_node)?;
+    let (impl1_trait_ref, impl1_args, impl2_args) = get_impl_args(tcx, impl1_def_id, impl2_node)?;
     let impl2_def_id = impl2_node.def_id();
     debug!(?impl2_def_id, ?impl2_args);
 
     let parent_args = if impl2_node.is_from_trait() {
-        impl2_args.to_vec()
+        impl2_args.as_slice().to_vec()
     } else {
         unconstrained_parent_impl_args(tcx, impl2_def_id, impl2_args)
     };
@@ -133,7 +131,15 @@ fn check_always_applicable(
     check_has_items(tcx, impl1_def_id, impl2_node, span)
         .and(check_static_lifetimes(tcx, &parent_args, span))
         .and(check_duplicate_params(tcx, impl1_args, parent_args, span))
-        .and(check_predicates(tcx, impl1_def_id, impl1_args, impl2_node, impl2_args, span))
+        .and(check_predicates(
+            tcx,
+            impl1_def_id,
+            impl1_trait_ref,
+            impl1_args,
+            impl2_node,
+            impl2_args,
+            span,
+        ))
 }
 
 fn check_has_items(
@@ -151,8 +157,9 @@ fn check_has_items(
     Ok(())
 }
 
-/// Given a specializing impl `impl1`, and the base impl `impl2`, returns two
-/// generic parameters `(S1, S2)` that equate their trait references.
+/// Given a specializing impl `impl1`, and the base impl `impl2`, returns the
+/// normalized trait reference of `impl1` and two generic parameters `(S1, S2)`
+/// that equate their trait references.
 /// The returned types are expressed in terms of the generics of `impl1`.
 ///
 /// Example
@@ -167,11 +174,20 @@ fn get_impl_args(
     tcx: TyCtxt<'_>,
     impl1_def_id: LocalDefId,
     impl2_node: Node,
-) -> Result<(GenericArgsRef<'_>, GenericArgsRef<'_>), ErrorGuaranteed> {
+) -> Result<(ty::TraitRef<'_>, GenericArgs<'_>, GenericArgs<'_>), ErrorGuaranteed> {
     let infcx = &tcx.infer_ctxt().build(TypingMode::non_body_analysis());
     let ocx = ObligationCtxt::new_with_diagnostics(infcx);
     let param_env = tcx.param_env(impl1_def_id);
     let impl1_span = tcx.def_span(impl1_def_id);
+    let cause = ObligationCause::misc(impl1_span, impl1_def_id);
+
+    let impl1_trait_ref = ocx
+        .deeply_normalize(
+            &cause,
+            param_env,
+            tcx.impl_trait_ref(impl1_def_id).instantiate_identity(),
+        )
+        .map_err(|errors| infcx.err_ctxt().report_fulfillment_errors(errors))?;
 
     let impl1_args = GenericArgs::identity_for_item(tcx, impl1_def_id);
     let impl2_args = translate_args_with_cause(
@@ -180,23 +196,25 @@ fn get_impl_args(
         impl1_def_id.to_def_id(),
         impl1_args,
         impl2_node,
-        &ObligationCause::misc(impl1_span, impl1_def_id),
+        &cause,
     );
 
     let errors = ocx.evaluate_obligations_error_on_ambiguity();
-    if !errors.is_empty() {
+    if let TraitErrors::HasErrors(errors) = errors {
         let guar = ocx.infcx.err_ctxt().report_fulfillment_errors(errors);
         return Err(guar);
     }
 
     let assumed_wf_types = ocx.assumed_wf_types_and_report_errors(param_env, impl1_def_id)?;
     ocx.resolve_regions_and_report_errors(impl1_def_id, param_env, assumed_wf_types)?;
-    let Ok(impl2_args) = infcx.fully_resolve(impl2_args) else {
+    let Ok((impl1_trait_ref, impl2_args)) =
+        infcx.deeply_resolve_via_region_graph((impl1_trait_ref, impl2_args))
+    else {
         let span = tcx.def_span(impl1_def_id);
         let guar = tcx.dcx().emit_err(GenericArgsOnOverriddenImpl { span });
         return Err(guar);
     };
-    Ok((impl1_args, impl2_args))
+    Ok((impl1_trait_ref, impl1_args, impl2_args))
 }
 
 /// Returns a list of all of the unconstrained generic parameters of the given impl.
@@ -210,7 +228,7 @@ fn get_impl_args(
 fn unconstrained_parent_impl_args<'tcx>(
     tcx: TyCtxt<'tcx>,
     impl_def_id: DefId,
-    impl_args: GenericArgsRef<'tcx>,
+    impl_args: GenericArgs<'tcx>,
 ) -> Vec<GenericArg<'tcx>> {
     let impl_generic_clauses = tcx.clauses_of(impl_def_id);
     let mut unconstrained_parameters = FxHashSet::default();
@@ -270,7 +288,7 @@ fn unconstrained_parent_impl_args<'tcx>(
 /// `[Vec<T>]`. This means we allow this impl.
 fn check_duplicate_params<'tcx>(
     tcx: TyCtxt<'tcx>,
-    impl1_args: GenericArgsRef<'tcx>,
+    impl1_args: GenericArgs<'tcx>,
     parent_args: Vec<GenericArg<'tcx>>,
     span: Span,
 ) -> Result<(), ErrorGuaranteed> {
@@ -281,7 +299,7 @@ fn check_duplicate_params<'tcx>(
         return Err(tcx
             .dcx()
             .struct_span_err(span, format!("specializing impl repeats parameter `{param}`"))
-            .emit());
+            .emit_err());
     }
     Ok(())
 }
@@ -319,9 +337,10 @@ fn check_static_lifetimes<'tcx>(
 fn check_predicates<'tcx>(
     tcx: TyCtxt<'tcx>,
     impl1_def_id: LocalDefId,
-    impl1_args: GenericArgsRef<'tcx>,
+    impl1_trait_ref: ty::TraitRef<'tcx>,
+    impl1_args: GenericArgs<'tcx>,
     impl2_node: Node,
-    impl2_args: GenericArgsRef<'tcx>,
+    impl2_args: GenericArgs<'tcx>,
     span: Span,
 ) -> Result<(), ErrorGuaranteed> {
     let impl1_clauses: Vec<(ty::Clause<'_>, _)> = traits::elaborate(
@@ -376,7 +395,8 @@ fn check_predicates<'tcx>(
         .map(|(c, _span)| c);
 
     // Include the well-formed predicates of the type parameters of the impl.
-    for arg in tcx.impl_trait_ref(impl1_def_id).instantiate_identity().skip_norm_wip().args {
+    // Only the normalized trait ref is known to be well-formed when the impl applies.
+    for arg in impl1_trait_ref.args {
         let Some(term) = arg.as_term() else {
             continue;
         };
@@ -414,7 +434,7 @@ fn check_specialization_on<'tcx>(
         _ if clause.is_global() => Ok(()),
         // We allow specializing on explicitly marked traits with no associated
         // items.
-        ty::ClauseKind::Trait(ty::TraitPredicate { trait_ref, polarity: _ }) => {
+        ty::ClauseKind::Trait(ty::TraitClause { trait_ref, polarity: _ }) => {
             if matches!(
                 trait_specialization_kind(tcx, clause),
                 Some(TraitSpecializationKind::Marker)
@@ -430,16 +450,16 @@ fn check_specialization_on<'tcx>(
                             tcx.def_path_str(trait_ref.def_id),
                         ),
                     )
-                    .emit())
+                    .emit_err())
             }
         }
-        ty::ClauseKind::Projection(ty::ProjectionPredicate { projection_term, term }) => Err(tcx
+        ty::ClauseKind::Projection(ty::ProjectionClause { projection_term, term }) => Err(tcx
             .dcx()
             .struct_span_err(
                 span,
                 format!("cannot specialize on associated type `{projection_term} == {term}`",),
             )
-            .emit()),
+            .emit_err()),
         ty::ClauseKind::ConstArgHasType(..) => {
             // FIXME(min_specialization), FIXME(const_generics):
             // It probably isn't right to allow _every_ `ConstArgHasType` but I am somewhat unsure
@@ -454,7 +474,7 @@ fn check_specialization_on<'tcx>(
         _ => Err(tcx
             .dcx()
             .struct_span_err(span, format!("cannot specialize on predicate `{clause}`"))
-            .emit()),
+            .emit_err()),
     }
 }
 
@@ -463,7 +483,7 @@ fn trait_specialization_kind<'tcx>(
     clause: ty::Clause<'tcx>,
 ) -> Option<TraitSpecializationKind> {
     match clause.kind().skip_binder() {
-        ty::ClauseKind::Trait(ty::TraitPredicate { trait_ref, polarity: _ }) => {
+        ty::ClauseKind::Trait(ty::TraitClause { trait_ref, polarity: _ }) => {
             Some(tcx.trait_def(trait_ref.def_id).specialization_kind)
         }
         ty::ClauseKind::RegionOutlives(_)
@@ -474,5 +494,6 @@ fn trait_specialization_kind<'tcx>(
         | ty::ClauseKind::ConstEvaluatable(..)
         | ty::ClauseKind::UnstableFeature(_)
         | ty::ClauseKind::HostEffect(..) => None,
+        ty::ClauseKind::CompressedTrait(..) => unreachable!(),
     }
 }

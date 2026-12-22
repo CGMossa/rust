@@ -2,23 +2,20 @@
 
 use std::ops::ControlFlow;
 
+use rustc_attr_ir::lang_items::LangItem;
 use rustc_data_structures::sso::SsoHashSet;
-use rustc_data_structures::stack::ensure_sufficient_stack;
 use rustc_errors::ErrorGuaranteed;
 use rustc_hir::def_id::DefId;
-use rustc_hir::lang_items::LangItem;
 use rustc_infer::infer::DefineOpaqueTypes;
-use rustc_infer::infer::resolve::OpportunisticRegionResolver;
 use rustc_infer::traits::{ObligationCauseCode, PredicateObligations};
 use rustc_middle::traits::select::OverflowError;
 use rustc_middle::traits::{BuiltinImplSource, ImplSource, ImplSourceUserDefinedData};
 use rustc_middle::ty::fast_reject::DeepRejectCtxt;
 use rustc_middle::ty::{
-    self, FieldInfo, Term, Ty, TyCtxt, TypeFoldable, TypeVisitableExt, TypingMode, Unnormalized,
-    Upcast,
+    self, CallerBoundsIterator, FieldInfo, Term, Ty, TyCtxt, TypeVisitableExt, TypingMode,
+    Unnormalized, Upcast,
 };
-use rustc_middle::{bug, span_bug};
-use rustc_span::sym;
+use rustc_span::{bug, span_bug, sym};
 use tracing::{debug, instrument};
 
 use super::{
@@ -27,14 +24,15 @@ use super::{
     SelectionError, specialization_graph, translate_args, util,
 };
 use crate::diagnostics::InherentProjectionNormalizationOverflow;
+use crate::error_reporting::traits::report_dyn_incompatibility;
 use crate::infer::{BoundRegionConversionTime, InferOk};
 use crate::traits::normalize::{normalize_with_depth, normalize_with_depth_to};
 use crate::traits::query::evaluate_obligation::InferCtxtExt as _;
 use crate::traits::select::ProjectionMatchesProjection;
 
-pub type PolyProjectionObligation<'tcx> = Obligation<'tcx, ty::PolyProjectionPredicate<'tcx>>;
+pub type PolyProjectionObligation<'tcx> = Obligation<'tcx, ty::PolyProjectionClause<'tcx>>;
 
-pub type ProjectionObligation<'tcx> = Obligation<'tcx, ty::ProjectionPredicate<'tcx>>;
+pub type ProjectionObligation<'tcx> = Obligation<'tcx, ty::ProjectionClause<'tcx>>;
 
 pub type ProjectionTermObligation<'tcx> = Obligation<'tcx, ty::AliasTerm<'tcx>>;
 
@@ -53,14 +51,14 @@ pub enum ProjectionError<'tcx> {
 #[derive(PartialEq, Eq, Debug)]
 enum ProjectionCandidate<'tcx> {
     /// From a where-clause in the env or object type
-    ParamEnv(ty::PolyProjectionPredicate<'tcx>),
+    ParamEnv(ty::PolyProjectionClause<'tcx>),
 
     /// From the definition of `Trait` when you have something like
     /// `<<A as Trait>::B as Trait2>::C`.
-    TraitDef(ty::PolyProjectionPredicate<'tcx>),
+    TraitDef(ty::PolyProjectionClause<'tcx>),
 
     /// Bounds specified on an object type
-    Object(ty::PolyProjectionPredicate<'tcx>),
+    Object(ty::PolyProjectionClause<'tcx>),
 
     /// From an "impl" (or a "pseudo-impl" returned by select)
     Select(Selection<'tcx>),
@@ -238,7 +236,9 @@ fn project_and_unify_term<'cx, 'tcx>(
     obligations.extend(new);
 
     // Need to define opaque types to support nested opaque types like `impl Fn() -> impl Trait`
-    match infcx.at(&obligation.cause, obligation.param_env).eq(
+    match infcx.eq_raw(
+        &obligation.cause,
+        obligation.param_env,
         DefineOpaqueTypes::Yes,
         normalized,
         actual,
@@ -309,7 +309,7 @@ pub(super) fn opt_normalize_projection_term<'a, 'b, 'tcx>(
 ) -> Result<Option<Term<'tcx>>, InProgress> {
     let infcx = selcx.infcx;
     debug_assert!(!selcx.infcx.next_trait_solver());
-    let projection_term = infcx.resolve_vars_if_possible(projection_term);
+    let projection_term = infcx.deeply_resolve_ignoring_regions(projection_term);
     let cache_key = ProjectionCacheKey::new(projection_term, param_env);
 
     // FIXME(#20304) For now, I am caching here, which is good, but it
@@ -388,7 +388,7 @@ pub(super) fn opt_normalize_projection_term<'a, 'b, 'tcx>(
             // an impl, where-clause etc) and hence we must
             // re-normalize it
 
-            let projected_term = selcx.infcx.resolve_vars_if_possible(projected_term);
+            let projected_term = selcx.infcx.deeply_resolve_ignoring_regions(projected_term);
 
             let mut result = if projected_term.has_aliases() {
                 let normalized_ty = normalize_with_depth_to(
@@ -470,18 +470,7 @@ fn normalize_to_error<'a, 'tcx>(
     depth: usize,
 ) -> NormalizedTerm<'tcx> {
     let trait_ref = ty::Binder::dummy(projection_term.trait_ref(selcx.tcx()));
-    let new_value = match projection_term.kind {
-        ty::AliasTermKind::ProjectionTy { .. }
-        | ty::AliasTermKind::InherentTy { .. }
-        | ty::AliasTermKind::OpaqueTy { .. }
-        | ty::AliasTermKind::FreeTy { .. } => selcx.infcx.next_ty_var(cause.span).into(),
-        ty::AliasTermKind::FreeConst { .. }
-        | ty::AliasTermKind::InherentConst { .. }
-        | ty::AliasTermKind::AnonConst { .. }
-        | ty::AliasTermKind::ProjectionConst { .. } => {
-            selcx.infcx.next_const_var(cause.span).into()
-        }
-    };
+    let new_value = selcx.infcx.next_term_var_of_alias_kind(projection_term, cause.span);
     let mut obligations = PredicateObligations::new();
     obligations.push(Obligation {
         cause,
@@ -502,7 +491,7 @@ fn push_const_arg_has_type_obligation<'tcx>(
     param_env: ty::ParamEnv<'tcx>,
     term: Term<'tcx>,
     def_id: DefId,
-    args: ty::GenericArgsRef<'tcx>,
+    args: ty::GenericArgs<'tcx>,
 ) {
     if let Some(ct) = term.as_const() {
         let expected_ty = tcx.type_of(def_id).instantiate(tcx, args).skip_norm_wip();
@@ -514,6 +503,22 @@ fn push_const_arg_has_type_obligation<'tcx>(
             ty::ClauseKind::ConstArgHasType(ct, expected_ty),
         ));
     }
+}
+
+/// The old solver does not support references to non-type-consts.
+/// Emit a delayed bug if there is a type system reference to a non type const, as this should have
+/// already errored elsewhere.
+pub fn const_of_item_or_delayed_bug<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    def_id: DefId,
+) -> ty::EarlyBinder<'tcx, ty::Const<'tcx>> {
+    tcx.const_of_item(def_id).unwrap_or_else(|| {
+        let e = tcx.dcx().span_delayed_bug(
+            tcx.def_span(def_id),
+            "encountered regular consts in the old solver's const normalization",
+        );
+        ty::EarlyBinder::bind(tcx, ty::Const::new_error(tcx, e))
+    })
 }
 
 /// Confirm and normalize the given inherent projection.
@@ -576,10 +581,10 @@ pub fn normalize_inherent_projection<'a, 'b, 'tcx>(
     let term = if alias_term.kind.is_type() {
         tcx.type_of(def_id).instantiate(tcx, args).map(Into::into)
     } else {
-        tcx.const_of_item(def_id).instantiate(tcx, args).map(Into::into)
+        const_of_item_or_delayed_bug(tcx, def_id).instantiate(tcx, args).map(Into::into)
     };
 
-    let term = selcx.infcx.resolve_vars_if_possible(term);
+    let term = selcx.infcx.deeply_resolve_ignoring_regions(term);
     let term =
         normalize_with_depth_to(selcx, param_env, cause.clone(), depth + 1, term, obligations);
 
@@ -605,10 +610,16 @@ pub fn compute_inherent_assoc_term_args<'a, 'b, 'tcx>(
     cause: ObligationCause<'tcx>,
     depth: usize,
     obligations: &mut PredicateObligations<'tcx>,
-) -> ty::GenericArgsRef<'tcx> {
+) -> ty::GenericArgs<'tcx> {
     let tcx = selcx.tcx();
 
-    let alias_def_id = alias_term.expect_inherent_def_id();
+    let alias_def_id = match alias_term.kind {
+        ty::AliasTermKind::InherentTy { def_id } => def_id,
+        ty::AliasTermKind::InherentConstSelf { def_id } => def_id,
+        ty::AliasTermKind::InherentConstImpl { .. } => return alias_term.args,
+        kind => panic!("expected inherent alias, found {kind:?}"),
+    };
+
     let impl_def_id = tcx.parent(alias_def_id);
     let impl_args = selcx.infcx.fresh_args_for_item(cause.span, impl_def_id);
 
@@ -628,7 +639,7 @@ pub fn compute_inherent_assoc_term_args<'a, 'b, 'tcx>(
         self_ty.skip_normalization()
     };
 
-    match selcx.infcx.at(&cause, param_env).eq(DefineOpaqueTypes::Yes, impl_ty, self_ty) {
+    match selcx.infcx.eq_raw(&cause, param_env, DefineOpaqueTypes::Yes, impl_ty, self_ty) {
         Ok(mut ok) => obligations.append(&mut ok.obligations),
         Err(_) => {
             tcx.dcx().span_bug(
@@ -702,6 +713,44 @@ fn project<'cx, 'tcx>(
         )));
     }
 
+    // `<dyn Trait>::Name` is only valid when `Trait` is dyn-compatible.
+    // If it isn't, create an error at the projection site and return a tainted error term.
+    let self_ty = selcx.infcx.shallow_resolve(obligation.predicate.self_ty());
+    if let ty::Dynamic(data, ..) = self_ty.kind() {
+        if let Some(def_id) = data.principal_def_id() {
+            let tcx = selcx.tcx();
+            // Delaying a bug is fine here:
+            // - In case of a dymmy span, we are in a canonical query.
+            // - `CheckAssociatedTypeBounds` means that the trait object is part of the trait's item bounds
+            //   or the impl's associated type; both are checked at their own definition
+            //   where the error is already reported with a better span.
+            if !tcx.is_dyn_compatible(def_id) {
+                let span = obligation.cause.span;
+                let guar = if span.is_dummy()
+                    || matches!(
+                        obligation.cause.code(),
+                        ObligationCauseCode::CheckAssociatedTypeBounds { .. }
+                    ) {
+                    tcx.dcx().span_delayed_bug(
+                        span,
+                        format!(
+                            "projection from non-dyn-compatible trait `{}`",
+                            tcx.def_path_str(def_id)
+                        ),
+                    )
+                } else {
+                    let violations = tcx.dyn_compatibility_violations(def_id);
+                    report_dyn_incompatibility(tcx, span, None, def_id, &violations).emit_err()
+                };
+                return Ok(Projected::Progress(Progress::error_for_term(
+                    tcx,
+                    obligation.predicate,
+                    guar,
+                )));
+            }
+        }
+    }
+
     let mut candidates = ProjectionCandidateSet::None;
 
     // Make sure that the following procedures are kept in order. ParamEnv
@@ -747,12 +796,17 @@ fn assemble_candidates_from_param_env<'cx, 'tcx>(
     obligation: &ProjectionTermObligation<'tcx>,
     candidate_set: &mut ProjectionCandidateSet<'tcx>,
 ) {
-    assemble_candidates_from_clauses(
+    assemble_candidates_from_projection_clauses(
         selcx,
         obligation,
         candidate_set,
         ProjectionCandidate::ParamEnv,
-        obligation.param_env.caller_bounds().iter(),
+        obligation
+            .param_env
+            .caller_bounds()
+            .non_trait_clauses()
+            .iter()
+            .filter_map(|i| i.as_projection_clause()),
         false,
     );
 }
@@ -846,7 +900,13 @@ fn assemble_candidates_from_object_ty<'cx, 'tcx>(
         }
         _ => return,
     };
-    let env_clauses = data
+
+    // Projecting `dyn Trait` is only valid when `Trait` is dyn-compatible.
+    if data.principal_def_id().is_some_and(|def_id| !tcx.is_dyn_compatible(def_id)) {
+        return;
+    }
+
+    let env_predicates = data
         .projection_bounds()
         .filter(|bound| bound.item_def_id() == obligation.predicate.expect_projection_def_id())
         .map(|p| p.with_self_ty(tcx, object_ty).upcast(tcx));
@@ -856,8 +916,26 @@ fn assemble_candidates_from_object_ty<'cx, 'tcx>(
         obligation,
         candidate_set,
         ProjectionCandidate::Object,
-        env_clauses,
+        env_predicates,
         false,
+    );
+}
+
+fn assemble_candidates_from_clauses<'cx, 'tcx>(
+    selcx: &mut SelectionContext<'cx, 'tcx>,
+    obligation: &ProjectionTermObligation<'tcx>,
+    candidate_set: &mut ProjectionCandidateSet<'tcx>,
+    ctor: fn(ty::PolyProjectionClause<'tcx>) -> ProjectionCandidate<'tcx>,
+    env_clauses: impl Iterator<Item = ty::Clause<'tcx>>,
+    potentially_unnormalized_candidates: bool,
+) {
+    assemble_candidates_from_projection_clauses(
+        selcx,
+        obligation,
+        candidate_set,
+        ctor,
+        env_clauses.filter_map(|i| i.as_projection_clause()),
+        potentially_unnormalized_candidates,
     );
 }
 
@@ -865,56 +943,52 @@ fn assemble_candidates_from_object_ty<'cx, 'tcx>(
     level = "debug",
     skip(selcx, candidate_set, ctor, env_clauses, potentially_unnormalized_candidates)
 )]
-fn assemble_candidates_from_clauses<'cx, 'tcx>(
+fn assemble_candidates_from_projection_clauses<'cx, 'tcx>(
     selcx: &mut SelectionContext<'cx, 'tcx>,
     obligation: &ProjectionTermObligation<'tcx>,
     candidate_set: &mut ProjectionCandidateSet<'tcx>,
-    ctor: fn(ty::PolyProjectionPredicate<'tcx>) -> ProjectionCandidate<'tcx>,
-    env_clauses: impl Iterator<Item = ty::Clause<'tcx>>,
+    ctor: fn(ty::PolyProjectionClause<'tcx>) -> ProjectionCandidate<'tcx>,
+    env_clauses: impl Iterator<Item = ty::PolyProjectionClause<'tcx>>,
     potentially_unnormalized_candidates: bool,
 ) {
     let infcx = selcx.infcx;
     let drcx = DeepRejectCtxt::relate_rigid_rigid(selcx.tcx());
     for clause in env_clauses {
-        let bound_clause = clause.kind();
-        if let ty::ClauseKind::Projection(data) = clause.kind().skip_binder() {
-            let data = bound_clause.rebind(data);
-            if data.item_def_id() != obligation.predicate.expect_projection_def_id() {
-                continue;
-            }
+        if clause.item_def_id() != obligation.predicate.expect_projection_def_id() {
+            continue;
+        }
 
-            if !drcx
-                .args_may_unify(obligation.predicate.args, data.skip_binder().projection_term.args)
-            {
-                continue;
-            }
+        if !drcx
+            .args_may_unify(obligation.predicate.args, clause.skip_binder().projection_term.args)
+        {
+            continue;
+        }
 
-            let is_match = infcx.probe(|_| {
-                selcx.match_projection_projections(
-                    obligation,
-                    data,
-                    potentially_unnormalized_candidates,
-                )
-            });
+        let is_match = infcx.probe(|_| {
+            selcx.match_projection_projections(
+                obligation,
+                clause,
+                potentially_unnormalized_candidates,
+            )
+        });
 
-            match is_match {
-                ProjectionMatchesProjection::Yes => {
-                    candidate_set.push_candidate(ctor(data));
+        match is_match {
+            ProjectionMatchesProjection::Yes => {
+                candidate_set.push_candidate(ctor(clause));
 
-                    if potentially_unnormalized_candidates
-                        && !obligation.predicate.has_non_region_infer()
-                    {
-                        // HACK: Pick the first trait def candidate for a fully
-                        // inferred predicate. This is to allow duplicates that
-                        // differ only in normalization.
-                        return;
-                    }
+                if potentially_unnormalized_candidates
+                    && !obligation.predicate.has_non_region_infer()
+                {
+                    // HACK: Pick the first trait def candidate for a fully
+                    // inferred predicate. This is to allow duplicates that
+                    // differ only in normalization.
+                    return;
                 }
-                ProjectionMatchesProjection::Ambiguous => {
-                    candidate_set.mark_ambiguous();
-                }
-                ProjectionMatchesProjection::No => {}
             }
+            ProjectionMatchesProjection::Ambiguous => {
+                candidate_set.mark_ambiguous();
+            }
+            ProjectionMatchesProjection::No => {}
         }
     }
 }
@@ -982,9 +1056,8 @@ fn assemble_candidates_from_impls<'cx, 'tcx>(
                             // transmute checking and polymorphic MIR optimizations could
                             // get a result which isn't correct for all monomorphizations.
                             match selcx.typing_mode() {
-                                TypingMode::Coherence
-                                | TypingMode::Typeck { .. }
-                                | TypingMode::PostTypeckUntilBorrowck { .. }
+                                TypingMode::Typeck { .. }
+                                | TypingMode::PostTypeckThroughBorrowck { .. }
                                 | TypingMode::Reflection
                                 | TypingMode::PostBorrowck { .. } => {
                                     debug!(
@@ -998,8 +1071,11 @@ fn assemble_candidates_from_impls<'cx, 'tcx>(
                                     // NOTE(eddyb) inference variables can resolve to parameters, so
                                     // assume `poly_trait_ref` isn't monomorphic, if it contains any.
                                     let poly_trait_ref =
-                                        selcx.infcx.resolve_vars_if_possible(trait_ref);
+                                        selcx.infcx.deeply_resolve_ignoring_regions(trait_ref);
                                     !poly_trait_ref.still_further_specializable()
+                                }
+                                TypingMode::Coherence => {
+                                    unreachable!("old solver coherence")
                                 }
                             }
                         }
@@ -1027,6 +1103,7 @@ fn assemble_candidates_from_impls<'cx, 'tcx>(
                         | LangItem::Fn
                         | LangItem::FnMut
                         | LangItem::FnOnce
+                        | LangItem::FnStaticTrait
                         | LangItem::AsyncFn
                         | LangItem::AsyncFnMut
                         | LangItem::AsyncFnOnce,
@@ -1086,6 +1163,9 @@ fn assemble_candidates_from_impls<'cx, 'tcx>(
                         | ty::Placeholder(..)
                         | ty::Infer(..)
                         | ty::Error(_) => false,
+
+                        // FIXME(scrabsha)
+                        ty::View(..) => unimplemented!(),
                     },
                     Some(LangItem::PointeeTrait) => {
                         let tail = selcx.tcx().struct_tail_raw(
@@ -1133,6 +1213,8 @@ fn assemble_candidates_from_impls<'cx, 'tcx>(
                             | ty::Adt(..)
                             // If returned by `struct_tail` this is the empty tuple.
                             | ty::Tuple(..)
+                            // FIXME(scrabsha): i guess view types behave like foreign types here?
+                            | ty::View(_, _, _)
                             // Integers and floats are always Sized, and so have unit type metadata.
                             | ty::Infer(ty::InferTy::IntVar(_) | ty::InferTy::FloatVar(..))
                             // This happens if we reach the recursion limit when finding the struct tail.
@@ -1271,7 +1353,7 @@ fn confirm_candidate<'cx, 'tcx>(
     if let Ok(Projected::Progress(progress)) = &mut result
         && progress.term.has_infer_regions()
     {
-        progress.term = progress.term.fold_with(&mut OpportunisticRegionResolver::new(selcx.infcx));
+        progress.term = selcx.infcx.deeply_resolve_via_unification_table(progress.term);
     }
 
     result
@@ -1372,7 +1454,7 @@ fn confirm_coroutine_candidate<'cx, 'tcx>(
         );
     };
 
-    let predicate = ty::ProjectionPredicate {
+    let predicate = ty::ProjectionClause {
         projection_term: obligation.predicate.with_args(tcx, trait_ref.args),
         term: ty.into(),
     };
@@ -1419,7 +1501,7 @@ fn confirm_future_candidate<'cx, 'tcx>(
         sym::Output
     );
 
-    let predicate = ty::ProjectionPredicate {
+    let predicate = ty::ProjectionClause {
         projection_term: obligation.predicate.with_args(tcx, trait_ref.args),
         term: return_ty.into(),
     };
@@ -1464,7 +1546,7 @@ fn confirm_iterator_candidate<'cx, 'tcx>(
         sym::Item
     );
 
-    let predicate = ty::ProjectionPredicate {
+    let predicate = ty::ProjectionClause {
         projection_term: obligation.predicate.with_args(tcx, trait_ref.args),
         term: yield_ty.into(),
     };
@@ -1509,15 +1591,15 @@ fn confirm_async_iterator_candidate<'cx, 'tcx>(
         sym::Item
     );
 
-    let ty::Adt(_poll_adt, args) = *yield_ty.kind() else {
+    let ty::Adt(_poll_adt, args) = yield_ty.kind() else {
         bug!();
     };
-    let ty::Adt(_option_adt, args) = *args.type_at(0).kind() else {
+    let ty::Adt(_option_adt, args) = args.type_at(0).kind() else {
         bug!();
     };
     let item_ty = args.type_at(0);
 
-    let predicate = ty::ProjectionPredicate {
+    let predicate = ty::ProjectionClause {
         projection_term: obligation.predicate.with_args(tcx, trait_ref.args),
         term: item_ty.into(),
     };
@@ -1592,11 +1674,26 @@ fn confirm_builtin_candidate<'cx, 'tcx>(
         } else {
             bug!("unexpected associated type {:?} in `Field`", obligation.predicate);
         }
+    } else if tcx.is_lang_item(trait_def_id, LangItem::FnStaticTrait) {
+        match tcx.as_lang_item(item_def_id) {
+            Some(LangItem::FnStaticFnPtr) => {
+                let sig = match self_ty.kind() {
+                    ty::FnDef(..) => self_ty.fn_sig(tcx),
+                    ty::Closure(_, args) => {
+                        let closure_sig = args.as_closure().sig();
+                        tcx.signature_unclosure(closure_sig, closure_sig.safety())
+                    }
+                    _ => bug!("unexpected self type {:?} in `FnStatic::FnPtr`", self_ty),
+                };
+                (Ty::new_fn_ptr(tcx, sig).into(), PredicateObligations::new())
+            }
+            _ => bug!("unexpected associated type {:?} in `FnStatic`", obligation.predicate),
+        }
     } else {
         bug!("unexpected builtin trait with associated type: {:?}", obligation.predicate);
     };
 
-    let predicate = ty::ProjectionPredicate {
+    let predicate = ty::ProjectionClause {
         projection_term: ty::AliasTerm::new_from_args(
             tcx,
             ty::AliasTermKind::ProjectionTy { def_id: item_def_id },
@@ -1638,7 +1735,7 @@ fn confirm_closure_candidate<'cx, 'tcx>(
 ) -> Progress<'tcx> {
     let tcx = selcx.tcx();
     let self_ty = selcx.infcx.shallow_resolve(obligation.predicate.self_ty());
-    let closure_sig = match *self_ty.kind() {
+    let closure_sig = match self_ty.kind() {
         ty::Closure(_, args) => Unnormalized::new_wip(args.as_closure().sig()),
 
         // Construct a "normal" `FnOnce` signature for coroutine-closure. This is
@@ -1700,7 +1797,7 @@ fn confirm_callable_candidate<'cx, 'tcx>(
         fn_sig,
         flag,
     )
-    .map_bound(|(trait_ref, ret_type)| ty::ProjectionPredicate {
+    .map_bound(|(trait_ref, ret_type)| ty::ProjectionClause {
         projection_term: ty::AliasTerm::new_from_args(
             tcx,
             ty::AliasTermKind::ProjectionTy { def_id: fn_once_output_def_id },
@@ -1728,7 +1825,7 @@ fn confirm_async_closure_candidate<'cx, 'tcx>(
     };
     let item_name = tcx.item_name(obligation.predicate.expect_projection_def_id());
 
-    let poly_cache_entry = match *self_ty.kind() {
+    let poly_cache_entry = match self_ty.kind() {
         ty::CoroutineClosure(def_id, args) => {
             let args = args.as_coroutine_closure();
             let sig = args.coroutine_closure_sig().skip_binder();
@@ -1755,7 +1852,7 @@ fn confirm_async_closure_candidate<'cx, 'tcx>(
             };
 
             args.coroutine_closure_sig()
-                .rebind(ty::ProjectionPredicate { projection_term, term: term.into() })
+                .rebind(ty::ProjectionClause { projection_term, term: term.into() })
         }
         ty::FnDef(..) | ty::FnPtr(..) => {
             let bound_sig = self_ty.fn_sig(tcx);
@@ -1788,7 +1885,7 @@ fn confirm_async_closure_candidate<'cx, 'tcx>(
                 name => bug!("no such associated type: {name}"),
             };
 
-            bound_sig.rebind(ty::ProjectionPredicate { projection_term, term: term.into() })
+            bound_sig.rebind(ty::ProjectionClause { projection_term, term: term.into() })
         }
         ty::Closure(_, args) => {
             let args = args.as_closure();
@@ -1816,7 +1913,7 @@ fn confirm_async_closure_candidate<'cx, 'tcx>(
                 name => bug!("no such associated type: {name}"),
             };
 
-            bound_sig.rebind(ty::ProjectionPredicate { projection_term, term: term.into() })
+            bound_sig.rebind(ty::ProjectionClause { projection_term, term: term.into() })
         }
         _ => bug!("expected callable type for AsyncFn candidate"),
     };
@@ -1904,12 +2001,12 @@ fn confirm_async_fn_kind_helper_candidate<'cx, 'tcx>(
         tupled_inputs_ty,
         tupled_upvars_ty,
         coroutine_captures_by_ref_ty,
-    ] = **obligation.predicate.args
+    ] = *obligation.predicate.args.as_slice()
     else {
         bug!();
     };
 
-    let predicate = ty::ProjectionPredicate {
+    let predicate = ty::ProjectionClause {
         projection_term: obligation.predicate.with_args(selcx.tcx(), obligation.predicate.args),
         term: ty::CoroutineClosureSignature::tupled_upvars_by_closure_kind(
             selcx.tcx(),
@@ -1930,7 +2027,7 @@ fn confirm_async_fn_kind_helper_candidate<'cx, 'tcx>(
 fn confirm_param_env_candidate<'cx, 'tcx>(
     selcx: &mut SelectionContext<'cx, 'tcx>,
     obligation: &ProjectionTermObligation<'tcx>,
-    poly_cache_entry: ty::PolyProjectionPredicate<'tcx>,
+    poly_cache_entry: ty::PolyProjectionClause<'tcx>,
     potentially_unnormalized_candidate: bool,
 ) -> Progress<'tcx> {
     let infcx = selcx.infcx;
@@ -1946,32 +2043,30 @@ fn confirm_param_env_candidate<'cx, 'tcx>(
     let mut cache_projection = cache_entry.projection_term;
     let mut nested_obligations = PredicateObligations::new();
     let obligation_projection = obligation.predicate;
-    let obligation_projection = ensure_sufficient_stack(|| {
-        normalize_with_depth_to(
+    let obligation_projection = normalize_with_depth_to(
+        selcx,
+        obligation.param_env,
+        obligation.cause.clone(),
+        obligation.recursion_depth + 1,
+        ty::Unnormalized::new_wip(obligation_projection),
+        &mut nested_obligations,
+    );
+    if potentially_unnormalized_candidate {
+        cache_projection = normalize_with_depth_to(
             selcx,
             obligation.param_env,
             obligation.cause.clone(),
             obligation.recursion_depth + 1,
-            ty::Unnormalized::new_wip(obligation_projection),
+            ty::Unnormalized::new_wip(cache_projection),
             &mut nested_obligations,
-        )
-    });
-    if potentially_unnormalized_candidate {
-        cache_projection = ensure_sufficient_stack(|| {
-            normalize_with_depth_to(
-                selcx,
-                obligation.param_env,
-                obligation.cause.clone(),
-                obligation.recursion_depth + 1,
-                ty::Unnormalized::new_wip(cache_projection),
-                &mut nested_obligations,
-            )
-        });
+        );
     }
 
     debug!(?cache_projection, ?obligation_projection);
 
-    match infcx.at(cause, param_env).eq(
+    match infcx.eq_raw(
+        cause,
+        param_env,
         DefineOpaqueTypes::Yes,
         cache_projection,
         obligation_projection,
@@ -2061,13 +2156,13 @@ fn confirm_impl_candidate<'cx, 'tcx>(
     let args = obligation.predicate.args.rebase_onto(tcx, trait_def_id, args);
     let args = translate_args(selcx.infcx, param_env, impl_def_id, args, assoc_term.defining_node);
 
-    let term = if obligation.predicate.kind.is_type() {
-        tcx.type_of(assoc_term.item.def_id).map_bound(|ty| ty.into())
+    let term_kind = if obligation.predicate.kind.is_type() {
+        ty::AliasTermKind::ProjectionTy { def_id: assoc_term.item.def_id }
     } else {
-        tcx.const_of_item(assoc_term.item.def_id).map_bound(|ct| ct.into())
+        ty::AliasTermKind::ProjectionConst { def_id: assoc_term.item.def_id }
     };
 
-    let progress = if !tcx.check_args_compatible(assoc_term.item.def_id, args) {
+    let progress = if !tcx.check_alias_term_args_compatible(term_kind, args) {
         let msg = "impl item and trait item have different parameters";
         let span = obligation.cause.span;
         let err = if obligation.predicate.kind.is_type() {
@@ -2077,6 +2172,12 @@ fn confirm_impl_candidate<'cx, 'tcx>(
         };
         Progress { term: ty::Unnormalized::dummy(err), obligations: nested }
     } else {
+        let term = if obligation.predicate.kind.is_type() {
+            tcx.type_of(assoc_term.item.def_id).map_bound(|ty| ty.into())
+        } else {
+            const_of_item_or_delayed_bug(tcx, assoc_term.item.def_id).map_bound(|ct| ct.into())
+        };
+
         assoc_term_own_obligations(selcx, obligation, &mut nested);
         let instantiated_term = term.instantiate(tcx, args);
         let term_for_obligation = instantiated_term.skip_norm_wip();
@@ -2164,7 +2265,7 @@ impl<'cx, 'tcx> ProjectionCacheKeyExt<'cx, 'tcx> for ProjectionCacheKey<'tcx> {
                 // from a specific call to `opt_normalize_projection_type` - if
                 // there's no precise match, the original cache entry is "stranded"
                 // anyway.
-                infcx.resolve_vars_if_possible(predicate.projection_term),
+                infcx.deeply_resolve_ignoring_regions(predicate.projection_term),
                 obligation.param_env,
             )
         })

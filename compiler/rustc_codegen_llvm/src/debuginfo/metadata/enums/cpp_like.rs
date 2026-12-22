@@ -6,9 +6,9 @@ use rustc_codegen_ssa::debuginfo::type_names::compute_debuginfo_type_name;
 use rustc_codegen_ssa::debuginfo::{tag_base_type, wants_c_like_enum_debuginfo};
 use rustc_codegen_ssa::traits::{ConstCodegenMethods, MiscCodegenMethods};
 use rustc_index::IndexVec;
-use rustc_middle::bug;
 use rustc_middle::ty::layout::{LayoutOf, TyAndLayout};
 use rustc_middle::ty::{self, AdtDef, CoroutineArgs, CoroutineArgsExt, Ty};
+use rustc_span::bug;
 use smallvec::smallvec;
 
 use crate::common::CodegenCx;
@@ -184,7 +184,7 @@ pub(super) fn build_enum_type_di_node<'ll, 'tcx>(
     unique_type_id: UniqueTypeId<'tcx>,
 ) -> DINodeCreationResult<'ll> {
     let enum_type = unique_type_id.expect_ty();
-    let &ty::Adt(enum_adt_def, _) = enum_type.kind() else {
+    let ty::Adt(enum_adt_def, _) = enum_type.kind() else {
         bug!("build_enum_type_di_node() called with non-enum type: `{:?}`", enum_type)
     };
 
@@ -213,10 +213,8 @@ pub(super) fn build_enum_type_di_node<'ll, 'tcx>(
         ),
         |cx, enum_type_di_node| {
             match enum_type_and_layout.variants {
-                Variants::Empty => {
-                    // We don't generate any members for uninhabited types.
-                    return smallvec![];
-                }
+                // We don't generate any members for uninhabited types.
+                Variants::Empty => smallvec![],
                 Variants::Single { index: variant_index } => build_single_variant_union_fields(
                     cx,
                     enum_adt_def,
@@ -267,7 +265,7 @@ pub(super) fn build_coroutine_di_node<'ll, 'tcx>(
 ) -> DINodeCreationResult<'ll> {
     let coroutine_type = unique_type_id.expect_ty();
     let def_location = if cx.sess().opts.unstable_opts.debug_info_type_line_numbers {
-        let &ty::Coroutine(coroutine_def_id, _) = coroutine_type.kind() else {
+        let ty::Coroutine(coroutine_def_id, _) = coroutine_type.kind() else {
             bug!("build_coroutine_di_node() called with non-coroutine type: `{:?}`", coroutine_type)
         };
         Some(file_metadata_from_def_id(cx, Some(coroutine_def_id)))
@@ -715,7 +713,7 @@ fn build_union_fields_for_direct_tag_coroutine<'ll, 'tcx>(
     };
 
     let (coroutine_def_id, coroutine_args) = match coroutine_type_and_layout.ty.kind() {
-        &ty::Coroutine(def_id, args) => (def_id, args.as_coroutine()),
+        ty::Coroutine(def_id, args) => (def_id, args.as_coroutine()),
         _ => unreachable!(),
     };
 
@@ -811,7 +809,7 @@ fn build_union_fields_for_direct_tag_enum_or_coroutine<'ll, 'tcx>(
     let mut unions_fields = SmallVec::with_capacity(variant_field_infos.len() + 1);
 
     // We create a field in the union for each variant ...
-    unions_fields.extend(variant_field_infos.into_iter().map(|variant_member_info| {
+    unions_fields.extend(variant_field_infos.iter().map(|variant_member_info| {
         let (file_di_node, line_number) = variant_member_info
             .source_info
             .unwrap_or_else(|| (unknown_file_metadata(cx), UNKNOWN_LINE_NUMBER));
@@ -982,7 +980,7 @@ fn create_static_member_type<'ll>(
     line_number: c_uint,
     ty: &'ll llvm::Metadata,
     flags: DIFlags,
-    value: Option<&'ll llvm::Value>,
+    value: Option<llvm::Value<'ll>>,
     align: Align,
 ) -> &'ll llvm::Metadata {
     unsafe {

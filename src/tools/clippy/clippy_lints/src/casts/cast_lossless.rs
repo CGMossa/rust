@@ -1,7 +1,7 @@
 use clippy_utils::diagnostics::span_lint_and_then;
 use clippy_utils::is_in_const_context;
 use clippy_utils::msrvs::{self, Msrv};
-use clippy_utils::source::SpanExt;
+use clippy_utils::source::SpanExt as _;
 use clippy_utils::sugg::Sugg;
 use clippy_utils::ty::is_isize_or_usize;
 use rustc_errors::Applicability;
@@ -27,7 +27,7 @@ pub(super) fn check(
 
     // If the `as` is from a macro and the casting type is from macro input, whether it is lossless is
     // dependent on the input
-    if expr.span.from_expansion() && !cast_to_hir.span.eq_ctxt(expr.span) {
+    if expr.span.from_expansion() && cast_to_hir.span.ctxt() != expr.span.ctxt() {
         return;
     }
 
@@ -54,7 +54,7 @@ pub(super) fn check(
                 },
                 // Don't suggest `A<_>::B::From(x)` or `macro!()::from(x)`
                 kind if matches!(kind, TyKind::Path(QPath::Resolved(_, path)) if path.segments.iter().any(|s| s.args.is_some()))
-                    || !cast_to_hir.span.eq_ctxt(expr.span) =>
+                    || cast_to_hir.span.ctxt() != expr.span.ctxt() =>
                 {
                     diag.span_suggestion_verbose(
                         expr.span,
@@ -87,7 +87,7 @@ fn should_lint(cx: &LateContext<'_>, cast_from: Ty<'_>, cast_to: Ty<'_>, msrv: M
         utils::int_ty_to_nbits(cx.tcx, cast_to),
     ) {
         (Some(from_nbits), Some(to_nbits)) => {
-            let cast_signed_to_unsigned = cast_from.is_signed() && !cast_to.is_signed();
+            let cast_signed_to_unsigned = cast_from.signedness().is_signed() && cast_to.signedness().is_unsigned();
             !is_isize_or_usize(cast_from)
                 && !is_isize_or_usize(cast_to)
                 && from_nbits < to_nbits

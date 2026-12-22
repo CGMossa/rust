@@ -111,25 +111,24 @@ use rustc_data_structures::hash_table::{Entry, HashTable};
 use rustc_hir::def::DefKind;
 use rustc_index::bit_set::DenseBitSet;
 use rustc_index::{IndexVec, newtype_index};
-use rustc_middle::bug;
 use rustc_middle::mir::interpret::{AllocRange, GlobalAlloc};
 use rustc_middle::mir::visit::*;
 use rustc_middle::mir::*;
 use rustc_middle::ty::layout::HasTypingEnv;
 use rustc_middle::ty::{self, Ty, TyCtxt, TypeVisitableExt, Unnormalized};
 use rustc_mir_dataflow::{Analysis, ResultsCursor};
-use rustc_span::DUMMY_SP;
+use rustc_span::{DUMMY_SP, bug};
 use smallvec::SmallVec;
 use tracing::{debug, instrument, trace};
 
-use crate::PassPolicy;
 use crate::ssa::{MaybeUninitializedLocals, SsaLocals};
+use crate::{PassPolicy, canonicalization};
 
 pub(super) struct GVN;
 
 impl<'tcx> crate::MirPass<'tcx> for GVN {
-    fn policy(&self, sess: &rustc_session::Session) -> PassPolicy {
-        PassPolicy::optimization(sess.mir_opt_level() >= 2)
+    fn policy(&self, ctx: &crate::PassCtx<'_>) -> PassPolicy {
+        PassPolicy::optional(ctx.mir_opt_level() >= 2)
     }
 
     #[instrument(level = "trace", skip(self, tcx, body))]
@@ -138,8 +137,8 @@ impl<'tcx> crate::MirPass<'tcx> for GVN {
 
         let typing_env = body.typing_env(tcx);
         let ssa = SsaLocals::new(tcx, body, typing_env);
-        // Clone dominators because we need them while mutating the body.
-        let dominators = body.basic_blocks.dominators().clone();
+        let cfg_cache = body.basic_blocks.cfg_cache();
+        let dominators = cfg_cache.dominators(&body.basic_blocks);
 
         let arena = DroplessArena::default();
         let mut state =
@@ -150,8 +149,7 @@ impl<'tcx> crate::MirPass<'tcx> for GVN {
             state.assign(local, opaque);
         }
 
-        let reverse_postorder = body.basic_blocks.reverse_postorder().to_vec();
-        for bb in reverse_postorder {
+        for &bb in cfg_cache.reverse_postorder(&body.basic_blocks) {
             let data = &mut body.basic_blocks.as_mut_preserves_cfg()[bb];
             state.visit_basic_block_data(bb, data);
         }
@@ -262,7 +260,7 @@ enum Value<'a, 'tcx> {
         base: AddressBase,
         // We do not use a plain `Place` as we want to be able to reason about indices.
         // This does not contain any `Deref` projection.
-        projection: &'a [ProjectionElem<VnIndex, Ty<'tcx>>],
+        projection: &'a [ProjectionElem<'tcx, VnIndex, Ty<'tcx>>],
         kind: AddressKind,
         /// Give each borrow and pointer a different provenance, so we don't merge them.
         provenance: VnOpaque,
@@ -270,7 +268,7 @@ enum Value<'a, 'tcx> {
 
     // Extractions.
     /// This is the *value* obtained by projecting another value.
-    Projection(VnIndex, ProjectionElem<VnIndex, ()>),
+    Projection(VnIndex, ProjectionElem<'tcx, VnIndex, ()>),
     /// Discriminant of the given value.
     Discriminant(VnIndex),
 
@@ -396,7 +394,7 @@ struct VnState<'body, 'a, 'tcx> {
     /// - `Some(Some(op))` are successful computations.
     evaluated: IndexVec<VnIndex, Option<Option<&'a OpTy<'tcx>>>>,
     ssa: &'body SsaLocals,
-    dominators: Dominators<BasicBlock>,
+    dominators: &'a Dominators<BasicBlock>,
     reused_locals: DenseBitSet<Local>,
     arena: &'a DroplessArena,
 }
@@ -407,7 +405,7 @@ impl<'body, 'a, 'tcx> VnState<'body, 'a, 'tcx> {
         body: &Body<'tcx>,
         typing_env: ty::TypingEnv<'tcx>,
         ssa: &'body SsaLocals,
-        dominators: Dominators<BasicBlock>,
+        dominators: &'a Dominators<BasicBlock>,
         local_decls: &'body LocalDecls<'tcx>,
         arena: &'a DroplessArena,
     ) -> Self {
@@ -725,6 +723,9 @@ impl<'body, 'a, 'tcx> VnState<'body, 'a, 'tcx> {
                 }
                 CastKind::Transmute | CastKind::Subtype => {
                     let value = self.eval_to_const(value)?;
+                    if value.is_immediate_uninit() {
+                        return Some(ImmTy::uninit(ty).into());
+                    }
                     // `offset` for immediates generally only supports projections that match the
                     // type of the immediate. However, as a HACK, we exploit that it can also do
                     // limited transmutes: it only works between types with the same layout, and
@@ -796,7 +797,7 @@ impl<'body, 'a, 'tcx> VnState<'body, 'a, 'tcx> {
     fn dereference_address(
         &mut self,
         base: AddressBase,
-        projection: &[ProjectionElem<VnIndex, Ty<'tcx>>],
+        projection: &[ProjectionElem<'tcx, VnIndex, Ty<'tcx>>],
     ) -> Option<VnIndex> {
         let (mut place_ty, mut value) = match base {
             // The base is a local, so we take the local's value and project from it.
@@ -822,7 +823,7 @@ impl<'body, 'a, 'tcx> VnState<'body, 'a, 'tcx> {
         &mut self,
         place_ty: PlaceTy<'tcx>,
         value: VnIndex,
-        proj: ProjectionElem<VnIndex, Ty<'tcx>>,
+        proj: ProjectionElem<'tcx, VnIndex, Ty<'tcx>>,
     ) -> Option<(PlaceTy<'tcx>, VnIndex)> {
         let projection_ty = place_ty.projection_ty(self.tcx, proj);
         let proj = match proj {
@@ -861,6 +862,7 @@ impl<'body, 'a, 'tcx> VnState<'body, 'a, 'tcx> {
                     return None;
                 }
             }
+            ProjectionElem::PhantomDeref => bug!("PhantomDeref in GVN"),
             ProjectionElem::Downcast(name, index) => ProjectionElem::Downcast(name, index),
             ProjectionElem::Field(f, _) => match self.get(value) {
                 Value::Aggregate(_, fields) => return Some((projection_ty, fields[f.as_usize()])),
@@ -917,6 +919,10 @@ impl<'body, 'a, 'tcx> VnState<'body, 'a, 'tcx> {
             }
             ProjectionElem::OpaqueCast(_) => ProjectionElem::OpaqueCast(()),
             ProjectionElem::UnwrapUnsafeBinder(_) => ProjectionElem::UnwrapUnsafeBinder(()),
+            ProjectionElem::Wrap(kind) => ProjectionElem::Wrap(kind),
+
+            // FIXME(scrabsha):
+            ProjectionElem::View(_) => unimplemented!(),
         };
 
         let value = self.insert(projection_ty.ty, Value::Projection(value, proj));
@@ -1060,7 +1066,6 @@ impl<'body, 'a, 'tcx> VnState<'body, 'a, 'tcx> {
     #[instrument(level = "trace", skip(self), ret)]
     fn simplify_rvalue(
         &mut self,
-        lhs: &Place<'tcx>,
         rvalue: &mut Rvalue<'tcx>,
         location: Location,
     ) -> Option<VnIndex> {
@@ -1106,7 +1111,7 @@ impl<'body, 'a, 'tcx> VnState<'body, 'a, 'tcx> {
             Rvalue::Cast(ref mut kind, ref mut value, to) => {
                 return self.simplify_cast(kind, value, to, location);
             }
-            Rvalue::BinaryOp(op, (ref mut lhs, ref mut rhs)) => {
+            Rvalue::BinaryOp(ref mut op, (ref mut lhs, ref mut rhs)) => {
                 return self.simplify_binary(op, lhs, rhs, location);
             }
             Rvalue::UnaryOp(op, ref mut arg_op) => {
@@ -1145,7 +1150,7 @@ impl<'body, 'a, 'tcx> VnState<'body, 'a, 'tcx> {
     fn try_as_place_elem(
         &mut self,
         ty: Ty<'tcx>,
-        proj: ProjectionElem<VnIndex, ()>,
+        proj: ProjectionElem<'tcx, VnIndex, ()>,
         loc: Location,
     ) -> Option<PlaceElem<'tcx>> {
         proj.try_map(
@@ -1332,7 +1337,7 @@ impl<'body, 'a, 'tcx> VnState<'body, 'a, 'tcx> {
                         && let Some(to) = self.ty(arg_index).builtin_deref(true)
                         && let ty::Slice(..) = to.kind() =>
                     {
-                        return Some(self.insert_constant(Const::Ty(self.tcx.types.usize, *len)));
+                        return Some(self.insert_constant(Const::Ty(self.tcx.types.usize, len)));
                     }
 
                     // `&mut *p`, `&raw *p`, etc don't change metadata.
@@ -1372,7 +1377,7 @@ impl<'body, 'a, 'tcx> VnState<'body, 'a, 'tcx> {
             ) if let ty::Slice(..) = arg_ty.builtin_deref(true).unwrap().kind()
                 && let ty::Array(_, len) = self.ty(inner).builtin_deref(true).unwrap().kind() =>
             {
-                return Some(self.insert_constant(Const::Ty(self.tcx.types.usize, *len)));
+                return Some(self.insert_constant(Const::Ty(self.tcx.types.usize, len)));
             }
             _ => Value::UnaryOp(op, arg_index),
         };
@@ -1382,7 +1387,7 @@ impl<'body, 'a, 'tcx> VnState<'body, 'a, 'tcx> {
     #[instrument(level = "trace", skip(self), ret)]
     fn simplify_binary(
         &mut self,
-        op: BinOp,
+        op: &mut BinOp,
         lhs_operand: &mut Operand<'tcx>,
         rhs_operand: &mut Operand<'tcx>,
         location: Location,
@@ -1390,8 +1395,21 @@ impl<'body, 'a, 'tcx> VnState<'body, 'a, 'tcx> {
         let lhs = self.simplify_operand(lhs_operand, location);
         let rhs = self.simplify_operand(rhs_operand, location);
 
+        let (lhs, rhs) = if canonicalization::canonicalize_binary_operations(
+            self.tcx,
+            self.local_decls,
+            op,
+            lhs_operand,
+            rhs_operand,
+        ) {
+            (rhs, lhs)
+        } else {
+            (lhs, rhs)
+        };
+
         // Only short-circuit options after we called `simplify_operand`
         // on both operands for side effect.
+        let op = *op;
         let mut lhs = lhs?;
         let mut rhs = rhs?;
 
@@ -1714,7 +1732,7 @@ impl<'body, 'a, 'tcx> VnState<'body, 'a, 'tcx> {
                     fields.iter().any(|field| ty_may_have_ref_inner(tcx, field, depth))
                 }
                 ty::Pat(ty, _) | ty::Slice(ty) | ty::Array(ty, _) => {
-                    ty_may_have_ref_inner(tcx, *ty, depth)
+                    ty_may_have_ref_inner(tcx, ty, depth)
                 }
                 ty::Adt(adt_def, args) => {
                     adt_def.has_param()
@@ -1741,6 +1759,9 @@ impl<'body, 'a, 'tcx> VnState<'body, 'a, 'tcx> {
                 | ty::Alias(..)
                 | ty::Param(_)
                 | ty::Placeholder(_) => true,
+
+                // FIXME(scrabsha)
+                ty::View(..) => unimplemented!(),
             }
         }
         ty_may_have_ref_inner(self.tcx, ty, 0)
@@ -1929,19 +1950,15 @@ fn op_to_prop_const<'tcx>(
     // If this constant is already represented as an `Allocation`,
     // try putting it into global memory to return it.
     if let Either::Left(mplace) = op.as_mplace_or_imm() {
-        let (size, _align) = ecx.size_and_align_of_val(&mplace).discard_err()??;
+        let (alloc_id, offset, _) = ecx.ptr_try_get_alloc_id(mplace.ptr()).ok()?;
 
         // Do not try interning a value that contains provenance.
         // Due to https://github.com/rust-lang/rust/issues/128775, doing so could lead to bugs.
         // FIXME: remove this hack once that issue is fixed.
-        let alloc_ref = ecx.get_ptr_alloc(mplace.ptr(), size).discard_err()??;
-        if alloc_ref.has_provenance() {
+        if ecx.has_provenance_in_alloc(alloc_id).discard_err()? {
             return None;
         }
 
-        let pointer = mplace.ptr().into_pointer_or_addr().ok()?;
-        let (prov, offset) = pointer.prov_and_relative_offset();
-        let alloc_id = prov.alloc_id();
         intern_const_alloc_for_constprop(ecx, alloc_id).discard_err()?;
 
         // `alloc_id` may point to a static. Codegen will choke on an `Indirect` with anything
@@ -1950,7 +1967,9 @@ fn op_to_prop_const<'tcx>(
         if let GlobalAlloc::Memory(alloc) = ecx.tcx.global_alloc(alloc_id)
             // Transmuting a constant is just an offset in the allocation. If the alignment of the
             // allocation is not enough, fallback to copying into a properly aligned value.
-            && alloc.inner().align >= op.layout.align.abi
+            && alloc.inner().align >= op.layout.align
+            // If this is a packed field the offset must also be sufficiently aligned.
+            && offset.bytes().is_multiple_of(op.layout.align.bytes())
         {
             return Some(ConstValue::Indirect { alloc_id, offset });
         }
@@ -2003,11 +2022,6 @@ impl<'tcx> VnState<'_, '_, 'tcx> {
 
     fn try_as_evaluated_constant(&mut self, index: VnIndex) -> Option<Const<'tcx>> {
         let op = self.eval_to_const(index)?;
-        if op.layout.is_unsized() {
-            // Do not attempt to propagate unsized locals.
-            return None;
-        }
-
         let value = op_to_prop_const(&mut self.ecx, op)?;
 
         // Check that we do not leak a pointer.
@@ -2099,7 +2113,7 @@ impl<'tcx> MutVisitor<'tcx> for VnState<'_, '_, 'tcx> {
     ) {
         self.simplify_place_projection(lhs, location);
 
-        let value = self.simplify_rvalue(lhs, rvalue, location);
+        let value = self.simplify_rvalue(rvalue, location);
         if let Some(value) = value {
             // FIXME: Is it correct to make these retagging assignments?
             if let Some(const_) = self.try_as_constant(value) {

@@ -8,16 +8,17 @@ extern crate rustc_driver as _;
 extern crate rustc_metadata;
 extern crate rustc_middle;
 extern crate rustc_session;
+extern crate rustc_structures;
 
 use std::any::Any;
 
 use rustc_codegen_ssa::traits::CodegenBackend;
 use rustc_codegen_ssa::{CompiledModules, CrateInfo};
 use rustc_metadata::EncodedMetadata;
-use rustc_middle::dep_graph::WorkProductMap;
+use rustc_middle::dep_graph::IncrCompSession;
 use rustc_middle::ty::TyCtxt;
+use rustc_session::Session;
 use rustc_session::config::OutputFilenames;
-use rustc_session::{IncrCompSession, Session};
 
 struct TheBackend;
 
@@ -38,14 +39,21 @@ impl CodegenBackend for TheBackend {
         &self,
         ongoing_codegen: Box<dyn Any>,
         _sess: &Session,
-        _incr_comp_session: Option<&IncrCompSession>,
-        _outputs: &OutputFilenames,
-        _crate_info: &CrateInfo,
-    ) -> (CompiledModules, WorkProductMap) {
-        let codegen_results = ongoing_codegen
+        _incr_comp_session: Option<&mut IncrCompSession>,
+    ) -> Box<dyn Any> {
+        ongoing_codegen
             .downcast::<CompiledModules>()
-            .expect("in join_codegen: ongoing_codegen is not a CompiledModules");
-        (*codegen_results, WorkProductMap::default())
+            .expect("in join_codegen: ongoing_codegen is not a CompiledModules")
+    }
+
+    fn perform_lto(
+        &self,
+        _pending_lto: Box<dyn Any>,
+        _sess: &Session,
+        _incr_comp_session: Option<&mut IncrCompSession>,
+        _crate_info: &CrateInfo,
+    ) -> CompiledModules {
+        unreachable!()
     }
 
     fn link(
@@ -58,8 +66,9 @@ impl CodegenBackend for TheBackend {
     ) {
         use std::io::Write;
 
-        use rustc_session::config::{CrateType, OutFileName};
+        use rustc_session::config::OutFileName;
         use rustc_session::output::out_filename;
+        use rustc_structures::CrateType;
 
         let crate_name = crate_info.local_crate_name;
         for &crate_type in sess.opts.crate_types.iter() {

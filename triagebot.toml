@@ -26,6 +26,7 @@ allow-unauthenticated = [
     "beta-nominated",
     "CI-spurious-*",
     "const-hack",
+    "llm-assisted",
     "llvm-*",
     "needs-fcp",
     "relnotes",
@@ -94,6 +95,13 @@ issues. Maybe take a look?
 Thanks! <3
 
 [instructions]: https://rustc-dev-guide.rust-lang.org/notification-groups/arm.html
+"""
+label = "O-ARM"
+
+[ping.arm-maintainers]
+message = """\
+Dear ARM Maintainers, your feedback has been requested on this issue/PR.
+Thanks! <3
 """
 label = "O-ARM"
 
@@ -217,8 +225,9 @@ new_draft = true
 [autolabel."needs-triage"]
 new_issue = true
 exclude_labels = [
-    "C-tracking-issue",
     "A-diagnostics",
+    "C-tracking-issue",
+    "relnotes-tracking-issue",
 ]
 
 [autolabel."I-prioritize"]
@@ -235,6 +244,7 @@ exclude_labels = [
     "T-infra",
     "T-release",
     "requires-nightly",
+    "requires-internal-features",
     "F-*",
 ]
 
@@ -291,7 +301,7 @@ trigger_files = [
     "compiler/rustc_codegen_ssa/src/codegen_attrs.rs",
     "compiler/rustc_passes/src/check_attr.rs",
     "compiler/rustc_attr_parsing",
-    "compiler/rustc_hir/src/attrs",
+    "compiler/rustc_attr_ir",
 ]
 
 [autolabel."A-compiler-builtins"]
@@ -392,6 +402,7 @@ trigger_files = [
     "library/alloc",
     "library/compiler-builtins",
     "library/core",
+    "library/hashbrown",
     "library/panic_abort",
     "library/panic_unwind",
     "library/std",
@@ -400,6 +411,194 @@ trigger_files = [
 ]
 exclude_labels = [
     "T-*",
+]
+
+[autolabel."T-testing-devex"]
+trigger_files = [
+    "library/test",
+]
+exclude_labels = [
+    "T-*",
+]
+
+[autolabel."A-libtest"]
+trigger_files = [
+    "library/test",
+]
+
+[autolabel."A-proc-macros"]
+trigger_files = [
+    "library/proc_macro",
+]
+
+[autolabel."A-allocators"]
+trigger_files = [
+    "library/{core,alloc,std}/src/alloc{.rs,}",
+    "library/std/src/sys/**/alloc{.rs,}",
+]
+
+[autolabel."A-array"]
+trigger_files = [
+    "library/{core,alloc,std}/src/array{.rs,}",
+]
+
+[autolabel."A-atomic"]
+trigger_files = [
+    "library/{core,alloc,std}/src/sync/atomic{.rs,}",
+]
+
+[autolabel."A-backtrace"]
+trigger_files = [
+    "library/backtrace",
+    "library/{core,alloc,std}/src/backtrace{.rs,}",
+    "library/std/src/sys/**/backtrace{.rs,}",
+]
+
+[autolabel."A-box"]
+trigger_files = [
+    "library/{core,alloc,std}/src/boxed{.rs,}",
+]
+
+[autolabel."A-collections"]
+trigger_files = [
+    "library/{core,alloc,std}/src/collections{.rs,}",
+]
+
+[autolabel."A-binaryheap"]
+trigger_files = [
+    "library/{core,alloc,std}/src/collections/binary_heap{.rs,}",
+]
+
+[autolabel."A-btree"]
+trigger_files = [
+    "library/{core,alloc,std}/src/collections/btree{.rs,}",
+]
+
+[autolabel."A-hashtable"]
+trigger_files = [
+    "library/{core,alloc,std}/src/collections/hash{.rs,}",
+]
+
+[autolabel."A-linkedlist"]
+trigger_files = [
+    "library/{core,alloc,std}/src/collections/linked_list{.rs,}",
+]
+
+[autolabel."A-vecdeque"]
+trigger_files = [
+    "library/{core,alloc,std}/src/collections/vec_deque{.rs,}",
+]
+
+[autolabel."A-rawvec"]
+trigger_files = [
+    "library/{core,alloc,std}/src/raw_vec{.rs,}",
+]
+
+[autolabel."A-env"]
+trigger_files = [
+    "library/{core,alloc,std}/src/env{.rs,}",
+    "library/std/src/sys/**/env{.rs,}",
+    "library/std/src/sys/**/env_consts{.rs,}",
+]
+
+[autolabel."A-filesystem"]
+trigger_files = [
+    "library/{core,alloc,std}/src/fs{.rs,}",
+    "library/std/src/sys/**/fs{.rs,}",
+]
+
+[autolabel."A-fmt"]
+trigger_files = [
+    "library/{core,alloc,std}/src/fmt{.rs,}",
+]
+
+[autolabel."A-io"]
+trigger_files = [
+    "library/{core,alloc,std}/src/io{.rs,}",
+    "library/std/src/sys/**/io{.rs,}",
+    "library/std/src/sys/**/stdio{.rs,}",
+]
+
+[autolabel."A-iterators"]
+trigger_files = [
+    "library/{core,alloc,std}/src/iter{.rs,}",
+]
+
+[autolabel."A-networking"]
+trigger_files = [
+    "library/{core,alloc,std}/src/net{.rs,}",
+    "library/std/src/sys/**/net{.rs,}",
+]
+
+[autolabel."A-num"]
+trigger_files = [
+    "library/{core,alloc,std}/src/num{.rs,}",
+]
+
+[autolabel."A-option-result"]
+trigger_files = [
+    "library/{core,alloc,std}/src/option{.rs,}",
+    "library/{core,alloc,std}/src/result{.rs,}",
+]
+
+[autolabel."A-path"]
+trigger_files = [
+    "library/{core,alloc,std}/src/path{.rs,}",
+    "library/std/src/sys/**/path{.rs,}",
+    "library/std/src/sys/**/paths{.rs,}",
+]
+
+[autolabel."A-panic"]
+trigger_files = [
+    "library/{core,alloc,std}/src/panic{.rs,}",
+    "library/{core,alloc,std}/src/panicking{.rs,}",
+]
+
+[autolabel."A-process"]
+trigger_files = [
+    "library/{core,alloc,std}/src/process{.rs,}",
+    "library/std/src/sys/**/process{.rs,}",
+]
+
+[autolabel."A-raw-pointers"]
+trigger_files = [
+    "library/{core,alloc,std}/src/ptr{.rs,}",
+]
+
+[autolabel."A-random"]
+trigger_files = [
+    "library/{core,alloc,std}/src/random{.rs,}",
+    "library/std/src/sys/**/random{.rs,}",
+]
+
+[autolabel."A-rc"]
+trigger_files = [
+    "library/{core,alloc,std}/src/rcs{.rs,}",
+]
+
+[autolabel."A-slice-vec"]
+trigger_files = [
+    "library/{core,alloc,std}/src/slice{.rs,}",
+    "library/{core,alloc,std}/src/vec{.rs,}",
+]
+
+[autolabel."A-str"]
+trigger_files = [
+    "library/{core,alloc,std}/src/str{.rs,}",
+    "library/{core,alloc,std}/src/string{.rs,}",
+]
+
+[autolabel."A-thread"]
+trigger_files = [
+    "library/{core,alloc,std}/src/thread{.rs,}",
+    "library/std/src/sys/**/thread{.rs,}",
+    "library/std/src/sys/**/thread_local{.rs,}",
+]
+
+[autolabel."A-time"]
+trigger_files = [
+    "library/{core,alloc,std}/src/time{.rs,}",
+    "library/std/src/sys/**/time{.rs,}",
 ]
 
 [autolabel."O-android"]
@@ -606,7 +805,6 @@ trigger_files = [
     "src/doc/rustc/src/exploit-mitigations.md",
     "src/doc/unstable-book/src/compiler-flags/branch-protection.md",
     "src/doc/unstable-book/src/compiler-flags/cf-protection.md",
-    "src/doc/unstable-book/src/compiler-flags/control-flow-guard.md",
     "src/doc/unstable-book/src/compiler-flags/sanitizer.md",
     "src/doc/unstable-book/src/language-features/cfg-sanitize.md",
     "src/doc/unstable-book/src/language-features/cfi-encoding.md",
@@ -669,6 +867,27 @@ trigger_files = [
     "src/tools/rustfmt",
 ]
 
+# Language documentation labels
+
+[autolabel."T-lang-docs"]
+trigger_files = [
+    "library/core/src/attribute_docs.rs",
+    "library/core/src/keyword_docs.rs",
+    "library/core/src/primitive_docs.rs",
+    "src/doc/nomicon",
+    "src/doc/reference.md",
+    "src/doc/reference",
+]
+
+# Edition labels
+
+[autolabel."T-edition"]
+trigger_files = [
+    "compiler/rustc_span/src/edition.rs",
+    "src/doc/edition-guide",
+    "tests/ui/editions",
+]
+
 # ------------------------------------------------------------------------------
 # Prioritization and team nominations
 # ------------------------------------------------------------------------------
@@ -695,9 +914,20 @@ topic = "#{number}: {title}"
 message_on_add = """\
 @*T-types* issue #{number} "{title}" has been nominated for team discussion.
 """
+github_comment = ":robot: A [dedicated `#t-types/nominated` topic]({zulip_topic_url}) has been opened for humans to discuss this issue :robot:"
 message_on_remove = "Issue #{number}'s nomination has been removed. Thanks all for participating!"
 message_on_close = "Issue #{number} has been closed. Thanks for participating!"
 message_on_reopen = "Issue #{number} has been reopened. Pinging @*T-types*."
+
+[notify-zulip."I-libs-nominated"]
+zulip_stream = 639962 # #t-libs/nominated
+topic = "#{number}: {title}"
+message_on_add = """\
+[#{number} "{title}"](https://github.com/rust-lang/rust/pull/{number}) has been nominated for discussion.
+"""
+message_on_remove = """\
+#{number} is no longer nominated.
+"""
 
 
 # ------------------------------------------------------------------------------
@@ -724,9 +954,21 @@ decline
 don't know
 """,
 ]
-message_on_remove = "PR #{number}'s beta-nomination has been removed."
 message_on_close = "PR #{number} has been closed. Thanks for participating!"
 message_on_reopen = "PR #{number} has been reopened. Pinging @*T-rustdoc*."
+
+[notify-zulip."beta-nominated".rustdoc-removed]
+required_labels = ["T-rustdoc"]
+excluded_labels = ["beta-accepted"]
+zulip_stream = 266220 # #t-rustdoc
+topic = "beta-nominated: #{number}"
+message_on_remove = "PR #{number}'s beta-nomination has been removed."
+
+[notify-zulip."beta-nominated".rustdoc-processed]
+required_labels = ["T-rustdoc", "beta-accepted"]
+zulip_stream = 266220 # #t-rustdoc
+topic = "beta-nominated: #{number}"
+message_on_remove = "PR #{number}'s beta backport is in progress."
 
 [notify-zulip."beta-accepted".rustdoc]
 required_labels = ["T-rustdoc"]
@@ -756,9 +998,21 @@ decline
 don't know
 """,
 ]
-message_on_remove = "PR #{number}'s stable-nomination has been removed."
 message_on_close = "PR #{number} has been closed. Thanks for participating!"
 message_on_reopen = "PR #{number} has been reopened. Pinging @*T-rustdoc*."
+
+[notify-zulip."stable-nominated".rustdoc-removed]
+required_labels = ["T-rustdoc"]
+excluded_labels = ["stable-accepted"]
+zulip_stream = 266220 # #t-rustdoc
+topic = "stable-nominated: #{number}"
+message_on_remove = "PR #{number}'s stable-nomination has been removed."
+
+[notify-zulip."stable-nominated".rustdoc-processed]
+required_labels = ["T-rustdoc", "stable-accepted"]
+zulip_stream = 266220 # #t-rustdoc
+topic = "stable-nominated: #{number}"
+message_on_remove = "PR #{number}'s stable backport is in progress."
 
 [notify-zulip."stable-accepted".rustdoc]
 required_labels = ["T-rustdoc"]
@@ -794,7 +1048,19 @@ decline
 don't know
 """,
 ]
+
+[notify-zulip."beta-nominated".compiler-removed]
+required_labels = ["T-compiler"]
+excluded_labels = ["beta-accepted"]
+zulip_stream = 474880 # #t-compiler/backports
+topic = "#{number}: beta-nominated"
 message_on_remove = "PR #{number}'s beta-nomination has been removed."
+
+[notify-zulip."beta-nominated".compiler-processed]
+required_labels = ["T-compiler", "beta-accepted"]
+zulip_stream = 474880 # #t-compiler/backports
+topic = "#{number}: beta-nominated"
+message_on_remove = "PR #{number}'s beta backport is in progress."
 
 [notify-zulip."beta-accepted".compiler]
 required_labels = ["T-compiler"]
@@ -825,7 +1091,19 @@ decline
 don't know
 """,
 ]
+
+[notify-zulip."stable-nominated".compiler-removed]
+required_labels = ["T-compiler"]
+excluded_labels = ["stable-accepted"]
+zulip_stream = 474880 # #t-compiler/backports
+topic = "#{number}: stable-nominated"
 message_on_remove = "PR #{number}'s stable-nomination has been removed."
+
+[notify-zulip."stable-nominated".compiler-processed]
+required_labels = ["T-compiler", "stable-accepted"]
+zulip_stream = 474880 # #t-compiler/backports
+topic = "#{number}: stable-nominated"
+message_on_remove = "PR #{number}'s stable backport is in progress."
 
 [notify-zulip."stable-accepted".compiler]
 required_labels = ["T-compiler"]
@@ -843,7 +1121,7 @@ zulip_stream = 542373 # #t-libs/backports
 topic = "#{number}: beta-nominated"
 message_on_add = [
     """\
-@*T-libs* PR #{number} "{title}" has been nominated for beta backport.
+@*T-libs-ping* PR #{number} "{title}" has been nominated for beta backport.
 """,
     """\
 /poll Should #{number} be beta backported?
@@ -852,7 +1130,19 @@ decline
 don't know
 """,
 ]
+
+[notify-zulip."beta-nominated".libs-removed]
+required_labels = ["T-libs"]
+excluded_labels = ["beta-accepted"]
+zulip_stream = 542373 # #t-libs/backports
+topic = "#{number}: beta-nominated"
 message_on_remove = "PR #{number}'s beta-nomination has been removed."
+
+[notify-zulip."beta-nominated".libs-processed]
+required_labels = ["T-libs", "beta-accepted"]
+zulip_stream = 542373 # #t-libs/backports
+topic = "#{number}: beta-nominated"
+message_on_remove = "PR #{number}'s beta backport is in progress."
 
 [notify-zulip."beta-accepted".libs]
 required_labels = ["T-libs"]
@@ -867,7 +1157,7 @@ zulip_stream = 542373 # #t-libs/backports
 topic = "#{number}: stable-nominated"
 message_on_add = [
     """\
-@**channel** PR #{number} "{title}" has been nominated for stable backport.
+@*T-libs-ping* PR #{number} "{title}" has been nominated for stable backport.
 """,
     """\
 /poll Approve stable backport of #{number}?
@@ -877,7 +1167,19 @@ decline
 don't know
 """,
 ]
+
+[notify-zulip."stable-nominated".libs-removed]
+required_labels = ["T-libs"]
+excluded_labels = ["stable-accepted"]
+zulip_stream = 542373 # #t-libs/backports
+topic = "#{number}: stable-nominated"
 message_on_remove = "PR #{number}'s stable-nomination has been removed."
+
+[notify-zulip."stable-nominated".libs-processed]
+required_labels = ["T-libs", "stable-accepted"]
+zulip_stream = 542373 # #t-libs/backports
+topic = "#{number}: stable-nominated"
+message_on_remove = "PR #{number}'s stable backport is in progress."
 
 [notify-zulip."stable-accepted".libs]
 required_labels = ["T-libs"]
@@ -904,7 +1206,19 @@ decline
 don't know
 """,
 ]
+
+[notify-zulip."beta-nominated".bootstrap-removed]
+required_labels = ["T-bootstrap"]
+excluded_labels = ["beta-accepted"]
+zulip_stream = 507486 # #t-infra/bootstrap/backports
+topic = "#{number}: beta-nominated"
 message_on_remove = "PR #{number}'s beta-nomination has been removed."
+
+[notify-zulip."beta-nominated".bootstrap-processed]
+required_labels = ["T-bootstrap", "beta-accepted"]
+zulip_stream = 507486 # #t-infra/bootstrap/backports
+topic = "#{number}: beta-nominated"
+message_on_remove = "PR #{number}'s beta backport is in progress."
 
 [notify-zulip."beta-accepted".bootstrap]
 required_labels = ["T-bootstrap"]
@@ -929,7 +1243,19 @@ decline
 don't know
 """,
 ]
+
+[notify-zulip."stable-nominated".bootstrap-removed]
+required_labels = ["T-bootstrap"]
+excluded_labels = ["stable-accepted"]
+zulip_stream = 507486 # #t-infra/bootstrap/backports
+topic = "#{number}: stable-nominated"
 message_on_remove = "PR #{number}'s stable-nomination has been removed."
+
+[notify-zulip."stable-nominated".bootstrap-processed]
+required_labels = ["T-bootstrap", "stable-accepted"]
+zulip_stream = 507486 # #t-infra/bootstrap/backports
+topic = "#{number}: stable-nominated"
+message_on_remove = "PR #{number}'s stable backport is in progress."
 
 [notify-zulip."stable-accepted".bootstrap]
 required_labels = ["T-bootstrap"]
@@ -944,53 +1270,77 @@ message_on_add = "PR #{number} has been **accepted** for **stable** backport."
 [notify-zulip."beta-nominated".rustfmt]
 required_labels = ["T-rustfmt"]
 zulip_stream = 621384 # #t-rustfmt/backports
-topic = "#{number}: beta-nominated"
+topic = "rust#{number}: beta-nominated"
 message_on_add = [
     """\
-@*T-rustfmt* @*T-rustfmt-contributors* PR #{number} "{title}" has been nominated
+@*T-rustfmt* @*T-rustfmt-contributors* PR rust#{number} "{title}" has been nominated
 for beta backport.
 """,
     """\
-/poll Approve beta backport of #{number}?
+/poll Approve beta backport of rust#{number}?
 approve
 decline
 don't know
 """,
 ]
-message_on_remove = "PR #{number}'s beta-nomination has been removed."
+
+[notify-zulip."beta-nominated".rustfmt-removed]
+required_labels = ["T-rustfmt"]
+excluded_labels = ["beta-accepted"]
+zulip_stream = 621384 # #t-rustfmt/backports
+topic = "rust#{number}: beta-nominated"
+message_on_remove = "PR rust#{number}'s beta-nomination has been removed."
+
+[notify-zulip."beta-nominated".rustfmt-processed]
+required_labels = ["T-rustfmt", "beta-accepted"]
+zulip_stream = 621384 # #t-rustfmt/backports
+topic = "rust#{number}: beta-nominated"
+message_on_remove = "PR #{number}'s beta backport is in progress."
 
 [notify-zulip."beta-accepted".rustfmt]
 required_labels = ["T-rustfmt"]
 zulip_stream = 621384 # #t-rustfmt/backports
 # Put it in the same thread as beta-nominated.
-topic = "#{number}: beta-nominated"
-message_on_add = "PR #{number} has been **accepted** for **beta** backport."
+topic = "rust#{number}: beta-nominated"
+message_on_add = "PR rust#{number} has been **accepted** for **beta** backport."
 
 [notify-zulip."stable-nominated".rustfmt]
 required_labels = ["T-rustfmt"]
 zulip_stream = 621384 # #t-rustfmt/backports
-topic = "#{number}: stable-nominated"
+topic = "rust#{number}: stable-nominated"
 message_on_add = [
     """\
-@*T-rustfmt* @*T-rustfmt-contributors* PR #{number} "{title}" has been nominated
+@*T-rustfmt* @*T-rustfmt-contributors* PR rust#{number} "{title}" has been nominated
 for stable backport.
 """,
     """\
-/poll Approve stable backport of #{number}?
+/poll Approve stable backport of rust#{number}?
 approve
 approve (but does not justify new dot release on its own)
 decline
 don't know
 """,
 ]
-message_on_remove = "PR #{number}'s stable-nomination has been removed."
+
+[notify-zulip."stable-nominated".rustfmt-removed]
+required_labels = ["T-rustfmt"]
+excluded_labels = ["stable-accepted"]
+zulip_stream = 621384 # #t-rustfmt/backports
+topic = "rust#{number}: stable-nominated"
+message_on_remove = "PR rust#{number}'s stable-nomination has been removed."
+
+[notify-zulip."stable-nominated".rustfmt-processed]
+required_labels = ["T-rustfmt", "stable-accepted"]
+zulip_stream = 621384 # #t-rustfmt/backports
+topic = "rust#{number}: stable-nominated"
+message_on_remove = "PR #{number}'s stable backport is in progress."
 
 [notify-zulip."stable-accepted".rustfmt]
 required_labels = ["T-rustfmt"]
 zulip_stream = 621384 # #t-rustfmt/backports
 # Put it in the same thread as stable-nominated.
-topic = "#{number}: stable-nominated"
-message_on_add = "PR #{number} has been **accepted** for **stable** backport."
+topic = "rust#{number}: stable-nominated"
+message_on_add = "PR rust#{number} has been **accepted** for **stable** backport."
 
 
 [notify-zulip."A-edition-2021"]
@@ -1083,6 +1433,10 @@ cc = ["@BoxyUwU"]
 [mentions."compiler/rustc_ty_utils/src/consts.rs"]
 message = "Some changes occurred in `rustc_ty_utils::consts.rs`"
 cc = ["@BoxyUwU"]
+
+[mentions."compiler/rustc_ty_utils/src/layout/invariant.rs"]
+message = "Layout invariants are being changed"
+cc = ["@RalfJung"]
 
 [mentions."compiler/rustc_trait_selection/src/solve/"]
 message = "Some changes occurred to the core trait solver"
@@ -1177,6 +1531,10 @@ cc = ["@rust-lang/miri", "@RalfJung", "@oli-obk", "@lcnr"]
 message = "Some changes occurred in float parsing"
 cc = ["@tgross35"]
 
+[mentions."src/tools/test-float-parse"]
+message = "Some changes occurred in float parsing"
+cc = ["@tgross35"]
+
 [mentions."library/core/src/fmt/num.rs"]
 message = "Some changes occurred in integer formatting"
 cc = ["@tgross35"]
@@ -1189,6 +1547,15 @@ making this change to \
 instead.
 """
 cc = ["@calebzulawski", "@programmerjake"]
+
+[mentions."library/hashbrown"]
+message = """
+`hashbrown` is developed in its own repository. If possible, consider \
+making this change to \
+[rust-lang/hashbrown](https://github.com/rust-lang/hashbrown) \
+instead.
+"""
+cc = ["@Amanieu", "@clarfonthey"]
 
 [mentions."library/core/src/unicode/unicode_data.rs"]
 message = """
@@ -1303,11 +1670,19 @@ cc = ["@TaKO8Ki", "@JonathanBrouwer"]
 message = "This PR changes rustc_public"
 cc = ["@oli-obk", "@celinval", "@ouz-a", "@makai410"]
 
-[mentions."compiler/rustc_target/src/spec"]
+[mentions."compiler/rustc_target/src/spec/targets"]
 message = """
 These commits modify **compiler targets**.
 (See the [Target Tier Policy](https://doc.rust-lang.org/nightly/rustc/target-tier-policy.html).)
 """
+
+[mentions."compiler/rustc_target/src/spec/consistency.rs"]
+message = "Target consistency checks are being changed"
+cc = ["@RalfJung"]
+
+[mentions."compiler/rustc_target/src/target_features.rs"]
+message = "Target features are being changed; ensure all ABI effects are being accounted for"
+cc = ["@RalfJung"]
 
 [mentions."src/doc/style-guide"]
 cc = ["@rust-lang/style"]
@@ -1384,7 +1759,7 @@ cc = ["@nnethercote"]
 
 [mentions."tests/ui/stats/input-stats.stderr"]
 message = "Changes to the size of AST and/or HIR nodes."
-cc = ["@nnethercote"]
+cc = ["@nnethercote", "@JonathanBrouwer"]
 
 [mentions."compiler/rustc_sanitizers"]
 cc = ["@rcvalle"]
@@ -1396,9 +1771,6 @@ cc = ["@rust-lang/project-exploit-mitigations", "@rcvalle"]
 cc = ["@rust-lang/project-exploit-mitigations", "@rcvalle"]
 
 [mentions."src/doc/unstable-book/src/compiler-flags/cf-protection.md"]
-cc = ["@rust-lang/project-exploit-mitigations", "@rcvalle"]
-
-[mentions."src/doc/unstable-book/src/compiler-flags/control-flow-guard.md"]
 cc = ["@rust-lang/project-exploit-mitigations", "@rcvalle"]
 
 [mentions."src/doc/unstable-book/src/compiler-flags/sanitizer.md"]
@@ -1418,9 +1790,6 @@ cc = ["@Urgau"]
 
 [mentions."src/doc/rustc/src/check-cfg"]
 cc = ["@Urgau"]
-
-[mentions."src/doc/rustc/src/platform-support"]
-cc = ["@Noratrieb"]
 
 [mentions."tests/codegen-llvm/sanitizer"]
 cc = ["@rcvalle"]
@@ -1470,27 +1839,15 @@ cc = ["@Zalathar"]
 [mentions."src/tools/opt-dist"]
 cc = ["@kobzol"]
 
-[mentions."tests/ui-fulldeps/lexer/unicode-version.run.stdout"]
-message = """If the Unicode version changes are intentional,
-it should also be updated in the reference at
-https://github.com/rust-lang/reference/blob/HEAD/src/identifiers.md.
-"""
-cc = ["@rust-lang/lang-docs"]
-
 [mentions."src/doc/rustc-dev-guide"]
-message = """
-`rustc-dev-guide` is developed in its own repository. If possible, consider \
-making this change to \
-[rust-lang/rustc-dev-guide](https://github.com/rust-lang/rustc-dev-guide) \
-instead.
-"""
+message = "The rustc-dev-guide subtree was changed. If your future PRs *only* touch the subtree, consider submitting them directly to [rust-lang/rustc-dev-guide](https://github.com/rust-lang/rustc-dev-guide/pulls), which is where the document is primarily maintained (and has faster CI)."
 cc = ["@BoxyUwU", "@tshepang"]
 
 [mentions."compiler/rustc_passes/src/check_attr.rs"]
 cc = ["@jdonszelmann", "@JonathanBrouwer"]
 [mentions."compiler/rustc_attr_parsing"]
 cc = ["@jdonszelmann", "@JonathanBrouwer"]
-[mentions."compiler/rustc_hir/src/attrs"]
+[mentions."compiler/rustc_attr_ir"]
 cc = ["@jdonszelmann", "@JonathanBrouwer"]
 
 [mentions."src/tools/enzyme"]
@@ -1507,6 +1864,19 @@ cc = ["@ZuseZ4"]
 cc = ["@ZuseZ4"]
 [mentions."compiler/rustc_codegen_llvm/src/llvm/enzyme_ffi.rs"]
 cc = ["@ZuseZ4"]
+
+[mentions."compiler/rustc_target/src/asm/amdgpu.rs"]
+cc = ["@Flakebi"]
+[mentions."compiler/rustc_target/src/callconv/amdgpu.rs"]
+cc = ["@Flakebi"]
+[mentions."compiler/rustc_target/src/spec/targets/amdgcn_amd_amdhsa.rs"]
+cc = ["@Flakebi"]
+[mentions."library/stdarch/crates/core_arch/src/amdgpu"]
+cc = ["@Flakebi"]
+[mentions."src/doc/rustc/src/platform-support/amdgcn-amd-amdhsa.md"]
+cc = ["@Flakebi"]
+[mentions."library/core/src/intrinsics/gpu.rs"]
+cc = ["@Flakebi"]
 
 [mentions."library/core/src/fmt/rt.rs"]
 cc = ["@m-ou-se"]
@@ -1525,9 +1895,76 @@ cc = ["@jieyouxu"]
 [mentions."compiler/rustc_attr_parsing/src/attributes/diagnostic"]
 message = "Some changes occurred to diagnostic attributes."
 cc = ["@mejrs"]
-[mentions."compiler/rustc_hir/src/attrs/diagnostic.rs"]
+[mentions."compiler/rustc_attr_ir/src/diagnostic.rs"]
 message = "Some changes occurred to diagnostic attributes."
 cc = ["@mejrs"]
+
+[mentions."compiler/rustc_codegen_llvm/src/debuginfo"]
+cc = ["@Walnut356"]
+[mentions."src/etc/debugger_tester"]
+cc = ["@Walnut356"]
+[mentions."src/etc/natvis"]
+cc = ["@Walnut356"]
+[mentions."src/etc/gdb_lookup.py"]
+cc = ["@Walnut356"]
+[mentions."src/etc/gdb_providers.py"]
+cc = ["@Walnut356"]
+[mentions."src/etc/lldb_lookup.py"]
+cc = ["@Walnut356"]
+[mentions."src/etc/lldb_providers.py"]
+cc = ["@Walnut356"]
+
+[mentions."RELEASES.md"]
+message = """
+`RELEASES.md` was changed. Upon merging, each section will be automatically synced with its \
+corresponding GitHub releases, but **only from the `main` branch**.
+
+If it's not already the case, make sure to also merge the changes in the `main` branch.
+"""
+
+# Language documentation mentions
+
+[mentions."library/core/src/attribute_docs.rs"]
+message = "Some changes occurred in language documentation."
+cc = ["@rust-lang/lang-docs", "@rust-lang/reference-contributors", "@rust-lang/fls"]
+
+[mentions."library/core/src/keyword_docs.rs"]
+message = "Some changes occurred in language documentation."
+cc = ["@rust-lang/lang-docs", "@rust-lang/reference-contributors", "@rust-lang/fls"]
+
+[mentions."library/core/src/primitive_docs.rs"]
+message = "Some changes occurred in language documentation."
+cc = ["@rust-lang/lang-docs", "@rust-lang/reference-contributors", "@rust-lang/fls"]
+
+[mentions."src/doc/nomicon"]
+message = "A language documentation submodule was updated."
+cc = ["@rust-lang/lang-docs"]
+
+[mentions."src/doc/reference.md"]
+message = "Some changes occurred in language documentation."
+cc = ["@rust-lang/lang-docs", "@rust-lang/reference-contributors"]
+
+[mentions."src/doc/reference"]
+message = "A language documentation submodule was updated."
+cc = ["@rust-lang/lang-docs", "@rust-lang/reference-contributors"]
+
+# Edition mentions
+
+[mentions."compiler/rustc_span/src/edition.rs"]
+message = "Edition-relevant code was updated."
+cc = ["@rust-lang/edition"]
+
+[mentions."src/doc/edition-guide"]
+message = "The Edition Guide submodule was updated."
+cc = ["@rust-lang/edition"]
+
+[mentions."tests/ui/editions"]
+message = "Edition-relevant tests were updated."
+cc = ["@rust-lang/edition"]
+
+[mentions."triagebot.toml"]
+message = "The triagebot.toml has changed. Anything relevant to T-compiler-ops?"
+cc = ["@apiraino"]
 
 # Content-based mentions
 
@@ -1573,6 +2010,7 @@ cc = ["@rust-lang/wg-const-eval"]
 [assign]
 warn_non_default_branch.enable = true
 contributing_url = "https://rustc-dev-guide.rust-lang.org/getting-started.html"
+llm_policy_url = "https://forge.rust-lang.org/policies/llm-usage.html"
 
 [[assign.warn_non_default_branch.exceptions]]
 title = "[beta"
@@ -1587,26 +2025,12 @@ compiler_leads = [
     "@davidtwco",
     "@boxyuwu",
 ]
-libs = [
-    "@Mark-Simulacrum",
-    "@workingjubilee",
-    "@jhpratt",
-    "@tgross35",
-    "@thomcc",
-    "@joboet",
-    "@nia-e",
-    "@LawnGnome",
-    "@clarfonthey",
-    "@aapoalas",
-    "@Darksonn",
-    "@JohnTitor",
-]
 infra-ci = [
     "@Mark-Simulacrum",
     "@Kobzol",
     "@marcoieni",
-    "@jdno",
     "@jieyouxu",
+    "@ubiratansoares"
 ]
 docs = [
     "@GuillaumeGomez",
@@ -1664,7 +2088,12 @@ ast_lowering = [
     "@spastorino",
 ]
 debuginfo = [
-    "@davidtwco"
+    "@davidtwco",
+    "@Walnut356",
+]
+debugger_visualizer = [
+    "@Mark-Simulacrum",
+    "@Walnut356",
 ]
 fallback = [
     "@Mark-Simulacrum",
@@ -1720,6 +2149,9 @@ dep-bumps = [
 "/library/alloc" =                                       ["libs"]
 "/library/alloctests" =                                  ["libs"]
 "/library/core" =                                        ["libs"]
+"/library/core/src/attribute_docs.rs" =                  ["lang-docs", "reference-contributors", "@GuillaumeGomez"]
+"/library/core/src/keyword_docs.rs" =                    ["lang-docs", "reference-contributors"]
+"/library/core/src/primitive_docs.rs" =                  ["lang-docs", "reference-contributors"]
 "/library/coretests" =                                   ["libs"]
 "/library/panic_abort" =                                 ["libs"]
 "/library/panic_unwind" =                                ["libs"]
@@ -1744,6 +2176,13 @@ dep-bumps = [
 "/src/doc/style-guide" =                                 ["style-team"]
 "/src/doc/unstable-book" =                               ["compiler"]
 "/src/etc" =                                             ["@Mark-Simulacrum"]
+"/src/etc/gdb_load_rust_pretty_printers.py" =            ["debugger_visualizer"]
+"/src/etc/gdb_lookup.py" =                               ["debugger_visualizer"]
+"/src/etc/gdb_providers.py" =                            ["debugger_visualizer"]
+"/src/etc/lldb_lookup.py" =                              ["debugger_visualizer"]
+"/src/etc/lldb_providers.py" =                           ["debugger_visualizer"]
+"/src/etc/natvis" =                                      ["debugger_visualizer"]
+"/src/etc/rust_types.py" =                               ["debugger_visualizer"]
 "/src/librustdoc" =                                      ["rustdoc"]
 "/src/llvm-project" =                                    ["@cuviper"]
 "/src/rustdoc-json-types" =                              ["rustdoc"]
@@ -1799,7 +2238,7 @@ dep-bumps = [
 # ------------------------------------------------------------------------------
 
 [no-merges]
-exclude_titles = ["Rollup of", "subtree update", "Subtree update"]
+exclude_titles = ["Rollup of", "subtree update", "Subtree update", "subtree sync", "Subtree sync"]
 labels = ["has-merge-commits", "S-waiting-on-author"]
 
 [github-releases]
@@ -1813,6 +2252,10 @@ changelog-branch = "main"
 # Enable issue transfers within the org
 # Documentation at: https://forge.rust-lang.org/triagebot/transfer.html
 [transfer]
+
+# Enable closing of isssues and PRs
+# Documentation at: https://forge.rust-lang.org/triagebot/close.html
+[close]
 
 # Enable `@rustbot note` functionality
 # Documentation at: https://forge.rust-lang.org/triagebot/note.html

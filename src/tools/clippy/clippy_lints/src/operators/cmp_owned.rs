@@ -1,5 +1,5 @@
 use clippy_utils::diagnostics::span_lint_and_then;
-use clippy_utils::res::MaybeQPath;
+use clippy_utils::res::MaybeQPath as _;
 use clippy_utils::source::snippet_with_context;
 use clippy_utils::sym;
 use clippy_utils::ty::{implements_trait, is_copy};
@@ -29,14 +29,14 @@ impl EqImpl {
 }
 
 fn symmetric_partial_eq<'tcx>(cx: &LateContext<'tcx>, ty: Ty<'tcx>, other: Ty<'tcx>) -> Option<EqImpl> {
-    cx.tcx.lang_items().eq_trait().map(|def_id| EqImpl {
+    cx.tcx.lang_items().partial_eq_trait().map(|def_id| EqImpl {
         ty_eq_other: implements_trait(cx, ty, def_id, &[other.into()]),
         other_eq_ty: implements_trait(cx, other, def_id, &[ty.into()]),
     })
 }
 
 fn check_op(cx: &LateContext<'_>, outer: &Expr<'_>, expr: &Expr<'_>, other: &Expr<'_>, left: bool) {
-    if !outer.span.eq_ctxt(expr.span) {
+    if outer.span.ctxt() != expr.span.ctxt() {
         return;
     }
 
@@ -111,7 +111,7 @@ fn check_op(cx: &LateContext<'_>, outer: &Expr<'_>, expr: &Expr<'_>, other: &Exp
             } else {
                 let span = expr.span.to(other.span);
 
-                let cmp_span = if other.span < expr.span {
+                let cmp_span = if other.span.lo_hi() < expr.span.lo_hi() {
                     other.span.between(expr.span)
                 } else {
                     expr.span.between(other.span)

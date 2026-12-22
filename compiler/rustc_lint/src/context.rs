@@ -7,7 +7,7 @@ use std::slice;
 
 use rustc_abi as abi;
 use rustc_ast::BindingMode;
-use rustc_ast::util::parser::ExprPrecedence;
+use rustc_ast::parser::ExprPrecedence;
 use rustc_data_structures::fx::FxIndexMap;
 use rustc_data_structures::sync;
 use rustc_data_structures::unord::UnordMap;
@@ -18,21 +18,18 @@ use rustc_hir::def::Res;
 use rustc_hir::def_id::{CrateNum, DefId};
 use rustc_hir::definitions::{DefPathData, DisambiguatedDefPathData};
 use rustc_hir::{Pat, PatKind};
-use rustc_middle::bug;
+use rustc_lint_defs::{
+    CheckLintNameResult, FutureIncompatibleInfo, Lint, LintExpectationId, LintId, LintName,
+    StableLintExpectationId, UnstableLintExpectationId,
+};
 use rustc_middle::lint::{LevelSpec, StableLevelSpec, UnstableLevelSpec};
 use rustc_middle::middle::privacy::EffectiveVisibilities;
 use rustc_middle::ty::layout::{LayoutError, LayoutOfHelpers, TyAndLayout};
 use rustc_middle::ty::print::{PrintError, PrintTraitRefExt as _, Printer, with_no_trimmed_paths};
-use rustc_middle::ty::{
-    self, GenericArg, RegisteredTools, Ty, TyCtxt, TypingEnv, TypingMode, Unnormalized,
-};
-use rustc_session::lint::{
-    FutureIncompatibleInfo, Lint, LintExpectationId, LintId, StableLintExpectationId,
-    UnstableLintExpectationId,
-};
+use rustc_middle::ty::{self, RegisteredTools, Ty, TyCtxt, TypingEnv, TypingMode, Unnormalized};
 use rustc_session::{DynLintStore, Session};
 use rustc_span::edit_distance::find_best_match_for_names;
-use rustc_span::{Ident, Span, Symbol, sym};
+use rustc_span::{Ident, Span, Symbol, bug, sym};
 use tracing::debug;
 
 use self::TargetLint::*;
@@ -80,10 +77,10 @@ pub struct LintStore {
     pub(crate) late_lint_mod_passes: Vec<LateLintPassFactory>,
 
     /// Lints indexed by name.
-    by_name: UnordMap<String, TargetLint>,
+    by_name: UnordMap<LintName, TargetLint>,
 
     /// Map of registered lint groups to what lints they expand to.
-    lint_groups: FxIndexMap<&'static str, LintGroup>,
+    lint_groups: FxIndexMap<LintName, LintGroup>,
 }
 
 impl DynLintStore for LintStore {
@@ -91,6 +88,74 @@ impl DynLintStore for LintStore {
         Box::new(self.get_lint_groups().map(|(name, lints, is_externally_loaded)| {
             rustc_session::LintGroup { name, lints, is_externally_loaded }
         }))
+    }
+
+    fn check_lint_name(
+        &self,
+        lint_name: LintName,
+        lint_tools: &RegisteredTools,
+    ) -> CheckLintNameResult<'_> {
+        let tool_name = lint_name.tool;
+
+        if let Some(tool_name) = tool_name {
+            // FIXME: rustc and rustdoc are considered tools for lints, but not for attributes.
+            if tool_name != sym::rustc
+                && tool_name != sym::rustdoc
+                && !lint_tools.contains_key(&Ident::with_dummy_span(tool_name))
+            {
+                return CheckLintNameResult::NoTool(tool_name);
+            }
+        }
+
+        // If the lint was scoped with `tool::` check if the tool lint exists
+        if let Some(tool_name) = tool_name {
+            match self.by_name.get(&lint_name) {
+                None => match self.lint_groups.get(&lint_name) {
+                    // If the lint isn't registered, there are two possibilities:
+                    None => {
+                        // 1. The tool is currently running, so this lint really doesn't exist.
+                        // FIXME: should this handle tools that never register a lint, like rustfmt?
+                        debug!("lints={:?}", self.by_name);
+
+                        return if self.by_name.keys().any(|lint| lint.tool == Some(tool_name)) {
+                            self.no_lint_suggestion(lint_name)
+                        } else {
+                            // 2. The tool isn't currently running, so no lints will be registered.
+                            // To avoid giving a false positive, ignore all unknown lints.
+                            CheckLintNameResult::MissingTool
+                        };
+                    }
+                    Some(LintGroup { lint_ids, depr, .. }) => {
+                        return if let Some(LintAlias { name, silent: false }) = depr {
+                            CheckLintNameResult::Tool(lint_ids, Some(*name))
+                        } else {
+                            CheckLintNameResult::Tool(lint_ids, None)
+                        };
+                    }
+                },
+                Some(Id(id)) => return CheckLintNameResult::Tool(slice::from_ref(id), None),
+                // If the lint was registered as removed or renamed by the lint tool, we don't need
+                // to treat tool_lints and rustc lints different and can use the code below.
+                _ => {}
+            }
+        }
+        match self.by_name.get(&lint_name) {
+            Some(Renamed(new_name, _)) => CheckLintNameResult::Renamed(*new_name),
+            Some(Removed(reason)) => CheckLintNameResult::Removed(reason.to_string()),
+            None => match self.lint_groups.get(&lint_name) {
+                None => self.no_lint_suggestion(lint_name),
+                Some(LintGroup { lint_ids, depr, .. }) => {
+                    // Check if the lint group name is deprecated
+                    if let Some(LintAlias { name, silent: false }) = depr {
+                        CheckLintNameResult::Tool(lint_ids, Some(*name))
+                    } else {
+                        CheckLintNameResult::Ok(lint_ids)
+                    }
+                }
+            },
+            Some(Id(id)) => CheckLintNameResult::Ok(slice::from_ref(id)),
+            Some(&Ignored) => CheckLintNameResult::Ok(&[]),
+        }
     }
 }
 
@@ -101,7 +166,7 @@ enum TargetLint {
     Id(LintId),
 
     /// Temporary renaming, used for easing migration pain; see #16545
-    Renamed(String, LintId),
+    Renamed(LintName, LintId),
 
     /// Lint with this name existed previously, but has been removed/deprecated.
     /// The string argument is the reason for removal.
@@ -115,7 +180,7 @@ enum TargetLint {
 }
 
 struct LintAlias {
-    name: &'static str,
+    name: LintName,
     /// Whether deprecation warnings should be suppressed for this alias.
     silent: bool,
 }
@@ -124,29 +189,6 @@ struct LintGroup {
     lint_ids: Vec<LintId>,
     is_externally_loaded: bool,
     depr: Option<LintAlias>,
-}
-
-#[derive(Debug)]
-pub enum CheckLintNameResult<'a> {
-    Ok(&'a [LintId]),
-    /// Lint doesn't exist. Potentially contains a suggestion for a correct lint name.
-    NoLint(Option<(Symbol, bool)>),
-    /// The lint refers to a tool that has not been registered.
-    NoTool,
-    /// The lint has been renamed to a new name.
-    Renamed(String),
-    /// The lint has been removed due to the given reason.
-    Removed(String),
-
-    /// The lint is from a tool. The `LintId` will be returned as if it were a
-    /// rustc lint. The `Option<String>` indicates if the lint has been
-    /// renamed.
-    Tool(&'a [LintId], Option<String>),
-
-    /// The lint is from a tool. Either the lint does not exist in the tool or
-    /// the code was not compiled with the tool and therefore the lint was
-    /// never added to the `LintStore`.
-    MissingTool,
 }
 
 impl LintStore {
@@ -166,7 +208,7 @@ impl LintStore {
         &self.lints
     }
 
-    pub fn get_lint_groups(&self) -> impl Iterator<Item = (&'static str, Vec<LintId>, bool)> {
+    pub fn get_lint_groups(&self) -> impl Iterator<Item = (LintName, Vec<LintId>, bool)> {
         self.lint_groups
             .iter()
             .filter(|(_, LintGroup { depr, .. })| {
@@ -174,12 +216,12 @@ impl LintStore {
                 depr.is_none()
             })
             .map(|(k, LintGroup { lint_ids, is_externally_loaded, .. })| {
-                (*k, lint_ids.clone(), *is_externally_loaded)
+                (k.clone(), lint_ids.clone(), *is_externally_loaded)
             })
     }
 
     /// Returns all lint group names, including deprecated/aliased groups
-    pub fn get_all_group_names(&self) -> impl Iterator<Item = &'static str> {
+    pub fn get_all_group_names(&self) -> impl Iterator<Item = LintName> {
         self.lint_groups.keys().copied()
     }
 
@@ -209,14 +251,14 @@ impl LintStore {
             self.lints.push(lint);
 
             let id = LintId::of(lint);
-            if self.by_name.insert(lint.name_lower(), Id(id)).is_some() {
+            if self.by_name.insert(LintName::from_str(&lint.name_lower()), Id(id)).is_some() {
                 bug!("duplicate specification of lint {}", lint.name_lower())
             }
 
             if let Some(FutureIncompatibleInfo { reason, .. }) = lint.future_incompatible {
                 if let Some(edition) = reason.edition() {
                     self.lint_groups
-                        .entry(edition.lint_name())
+                        .entry(LintName::from_str(edition.lint_name()))
                         .or_insert(LintGroup {
                             lint_ids: vec![],
                             is_externally_loaded: lint.is_externally_loaded,
@@ -229,7 +271,7 @@ impl LintStore {
                     // future version of rustc will cause existing code to stop compiling.
                     // Lints tied to an edition don't count because they are opt-in.
                     self.lint_groups
-                        .entry("future_incompatible")
+                        .entry(LintName::from_str("future_incompatible"))
                         .or_insert(LintGroup {
                             lint_ids: vec![],
                             is_externally_loaded: lint.is_externally_loaded,
@@ -242,15 +284,17 @@ impl LintStore {
         }
     }
 
-    fn insert_group(&mut self, name: &'static str, group: LintGroup) {
+    fn insert_group(&mut self, name: LintName, group: LintGroup) {
         let previous = self.lint_groups.insert(name, group);
         if previous.is_some() {
-            bug!("group {name:?} already exists");
+            bug!("group {name} already exists");
         }
     }
 
-    pub fn register_group_alias(&mut self, group_name: &'static str, alias: &'static str) {
-        let Some(LintGroup { lint_ids, .. }) = self.lint_groups.get(group_name) else {
+    pub fn register_group_alias(&mut self, group_name: &str, alias: &str) {
+        let group_name = LintName::from_str(group_name);
+        let alias = LintName::from_str(alias);
+        let Some(LintGroup { lint_ids, .. }) = self.lint_groups.get(&group_name) else {
             bug!("group alias {alias:?} points to unregistered group {group_name:?}")
         };
 
@@ -267,11 +311,13 @@ impl LintStore {
     pub fn register_group(
         &mut self,
         is_externally_loaded: bool,
-        name: &'static str,
-        deprecated_name: Option<&'static str>,
+        name: &str,
+        deprecated_name: Option<&str>,
         to: Vec<LintId>,
     ) {
+        let name = LintName::from_str(name);
         if let Some(deprecated) = deprecated_name {
+            let deprecated = LintName::from_str(deprecated);
             self.insert_group(
                 deprecated,
                 LintGroup {
@@ -289,7 +335,7 @@ impl LintStore {
     /// This is used by rustc to avoid warning about old rustdoc lints before rustdoc registers them as tool lints.
     #[track_caller]
     pub fn register_ignored(&mut self, name: &str) {
-        if self.by_name.insert(name.to_string(), Ignored).is_some() {
+        if self.by_name.insert(LintName::from_str(name), Ignored).is_some() {
             bug!("duplicate specification of lint {}", name);
         }
     }
@@ -297,23 +343,25 @@ impl LintStore {
     /// This lint has been renamed; warn about using the new name and apply the lint.
     #[track_caller]
     pub fn register_renamed(&mut self, old_name: &str, new_name: &str) {
-        let Some(&Id(target)) = self.by_name.get(new_name) else {
-            bug!("invalid lint renaming of {} to {}", old_name, new_name);
+        let old_name = LintName::from_str(old_name);
+        let new_name = LintName::from_str(new_name);
+        let Some(&Id(target)) = self.by_name.get(&new_name) else {
+            bug!("invalid lint renaming of {old_name} to {new_name}");
         };
-        self.by_name.insert(old_name.to_string(), Renamed(new_name.to_string(), target));
+        self.by_name.insert(old_name, Renamed(new_name, target));
     }
 
     pub fn register_removed(&mut self, name: &str, reason: &str) {
-        self.by_name.insert(name.into(), Removed(reason.into()));
+        self.by_name.insert(LintName::from_str(name), Removed(reason.into()));
     }
 
-    pub fn find_lints(&self, lint_name: &str) -> Option<&[LintId]> {
-        match self.by_name.get(lint_name) {
+    pub fn find_lints(&self, lint_name: LintName) -> Option<&[LintId]> {
+        match self.by_name.get(&lint_name) {
             Some(Id(lint_id)) => Some(slice::from_ref(lint_id)),
             Some(Renamed(_, lint_id)) => Some(slice::from_ref(lint_id)),
             Some(Removed(_)) => None,
             Some(Ignored) => Some(&[]),
-            None => match self.lint_groups.get(lint_name) {
+            None => match self.lint_groups.get(&lint_name) {
                 Some(LintGroup { lint_ids, .. }) => Some(lint_ids),
                 None => None,
             },
@@ -321,107 +369,21 @@ impl LintStore {
     }
 
     /// True if this symbol represents a lint group name.
-    pub fn is_lint_group(&self, lint_name: Symbol) -> bool {
+    pub fn is_lint_group(&self, lint_name: LintName) -> bool {
         debug!(
             "is_lint_group(lint_name={:?}, lint_groups={:?})",
             lint_name,
             self.lint_groups.keys().collect::<Vec<_>>()
         );
-        let lint_name_str = lint_name.as_str();
-        self.lint_groups.contains_key(lint_name_str) || {
-            let warnings_name_str = crate::WARNINGS.name_lower();
-            lint_name_str == warnings_name_str
-        }
+        self.lint_groups.contains_key(&lint_name) || lint_name.is(sym::warnings)
     }
 
-    /// Checks the name of a lint for its existence, and whether it was
-    /// renamed or removed. Generates a `Diag` containing a
-    /// warning for renamed and removed lints. This is over both lint
-    /// names from attributes and those passed on the command line. Since
-    /// it emits non-fatal warnings and there are *two* lint passes that
-    /// inspect attributes, this is only run from the late pass to avoid
-    /// printing duplicate warnings.
-    pub fn check_lint_name(
-        &self,
-        lint_name: &str,
-        tool_name: Option<Symbol>,
-        registered_lint_tools: &RegisteredTools,
-    ) -> CheckLintNameResult<'_> {
-        if let Some(tool_name) = tool_name {
-            // FIXME: rustc and rustdoc are considered tools for lints, but not for attributes.
-            if tool_name != sym::rustc
-                && tool_name != sym::rustdoc
-                && !registered_lint_tools.contains(&Ident::with_dummy_span(tool_name))
-            {
-                return CheckLintNameResult::NoTool;
-            }
-        }
-
-        let complete_name = if let Some(tool_name) = tool_name {
-            format!("{tool_name}::{lint_name}")
-        } else {
-            lint_name.to_string()
-        };
-        // If the lint was scoped with `tool::` check if the tool lint exists
-        if let Some(tool_name) = tool_name {
-            match self.by_name.get(&complete_name) {
-                None => match self.lint_groups.get(&*complete_name) {
-                    // If the lint isn't registered, there are two possibilities:
-                    None => {
-                        // 1. The tool is currently running, so this lint really doesn't exist.
-                        // FIXME: should this handle tools that never register a lint, like rustfmt?
-                        debug!("lints={:?}", self.by_name);
-                        let tool_prefix = format!("{tool_name}::");
-
-                        return if self.by_name.keys().any(|lint| lint.starts_with(&tool_prefix)) {
-                            self.no_lint_suggestion(&complete_name, tool_name.as_str())
-                        } else {
-                            // 2. The tool isn't currently running, so no lints will be registered.
-                            // To avoid giving a false positive, ignore all unknown lints.
-                            CheckLintNameResult::MissingTool
-                        };
-                    }
-                    Some(LintGroup { lint_ids, depr, .. }) => {
-                        return if let &Some(LintAlias { name, silent: false }) = depr {
-                            CheckLintNameResult::Tool(lint_ids, Some(name.to_string()))
-                        } else {
-                            CheckLintNameResult::Tool(lint_ids, None)
-                        };
-                    }
-                },
-                Some(Id(id)) => return CheckLintNameResult::Tool(slice::from_ref(id), None),
-                // If the lint was registered as removed or renamed by the lint tool, we don't need
-                // to treat tool_lints and rustc lints different and can use the code below.
-                _ => {}
-            }
-        }
-        match self.by_name.get(&complete_name) {
-            Some(Renamed(new_name, _)) => CheckLintNameResult::Renamed(new_name.to_string()),
-            Some(Removed(reason)) => CheckLintNameResult::Removed(reason.to_string()),
-            None => match self.lint_groups.get(&*complete_name) {
-                // If neither the lint, nor the lint group exists check if there is a `clippy::`
-                // variant of this lint
-                None => self.check_tool_name_for_backwards_compat(&complete_name, "clippy"),
-                Some(LintGroup { lint_ids, depr, .. }) => {
-                    // Check if the lint group name is deprecated
-                    if let &Some(LintAlias { name, silent: false }) = depr {
-                        CheckLintNameResult::Tool(lint_ids, Some(name.to_string()))
-                    } else {
-                        CheckLintNameResult::Ok(lint_ids)
-                    }
-                }
-            },
-            Some(Id(id)) => CheckLintNameResult::Ok(slice::from_ref(id)),
-            Some(&Ignored) => CheckLintNameResult::Ok(&[]),
-        }
-    }
-
-    fn no_lint_suggestion(&self, lint_name: &str, tool_name: &str) -> CheckLintNameResult<'_> {
+    fn no_lint_suggestion(&self, lint_name: LintName) -> CheckLintNameResult<'_> {
         let name_lower = lint_name.to_lowercase();
 
-        if lint_name.chars().any(char::is_uppercase) && self.find_lints(&name_lower).is_some() {
+        if self.find_lints(name_lower).is_some() {
             // First check if the lint name is (partly) in upper case instead of lower case...
-            return CheckLintNameResult::NoLint(Some((Symbol::intern(&name_lower), false)));
+            return CheckLintNameResult::NoLint(Some((name_lower, false)));
         }
 
         // ...if not, search for lints with a similar name
@@ -436,42 +398,19 @@ impl LintStore {
             .filter_map(|(k, LintGroup { depr, .. })| depr.is_none().then_some(k))
             .collect();
         groups.sort();
-        let groups = groups.iter().map(|k| Symbol::intern(k));
+        let groups = groups.iter().map(|k| Symbol::intern(&k.to_string()));
         let lints = self.lints.iter().map(|l| Symbol::intern(&l.name_lower()));
         let names: Vec<Symbol> = groups.chain(lints).collect();
-        let mut lookups = vec![Symbol::intern(&name_lower)];
-        if let Some(stripped) = name_lower.split("::").last() {
+        let mut lookups = vec![Symbol::intern(&name_lower.to_string())];
+        if let Some(stripped) = name_lower.name.as_str().split("::").last() {
             lookups.push(Symbol::intern(stripped));
         }
         let res = find_best_match_for_names(&names, &lookups, None);
-        let is_rustc = res.map_or_else(
-            || false,
-            |s| name_lower.contains("::") && !s.as_str().starts_with(tool_name),
-        );
-        let suggestion = res.map(|s| (s, is_rustc));
+        let res = res.map(|s| LintName::from_str(s.as_str()));
+        let is_builtin =
+            res.as_ref().map(|s| lint_name.tool.is_some() && s.tool.is_none()).unwrap_or(false);
+        let suggestion = res.map(|s| (s, is_builtin));
         CheckLintNameResult::NoLint(suggestion)
-    }
-
-    fn check_tool_name_for_backwards_compat(
-        &self,
-        lint_name: &str,
-        tool_name: &str,
-    ) -> CheckLintNameResult<'_> {
-        let complete_name = format!("{tool_name}::{lint_name}");
-        match self.by_name.get(&complete_name) {
-            None => match self.lint_groups.get(&*complete_name) {
-                // Now we are sure, that this lint exists nowhere
-                None => self.no_lint_suggestion(lint_name, tool_name),
-                Some(LintGroup { lint_ids, .. }) => {
-                    CheckLintNameResult::Tool(lint_ids, Some(complete_name))
-                }
-            },
-            Some(Id(id)) => CheckLintNameResult::Tool(slice::from_ref(id), Some(complete_name)),
-            Some(other) => {
-                debug!("got renamed lint {:?}", other);
-                CheckLintNameResult::NoLint(None)
-            }
-        }
     }
 }
 
@@ -505,6 +444,9 @@ pub struct LateContext<'tcx> {
 pub struct EarlyContext<'a> {
     pub builder: LintLevelsBuilder<'a, crate::levels::TopDown>,
     pub buffered: LintBuffer,
+    /// Whether an enclosing item comes from an external macro. Derives copy tokens of their input
+    /// into the items they generate, so the span a lint reports does not show this.
+    pub(crate) in_external_macro_item: bool,
 }
 
 pub trait LintContext {
@@ -522,7 +464,7 @@ pub trait LintContext {
         &self,
         lint: &'static Lint,
         span: Option<S>,
-        decorate: impl for<'a> Diagnostic<'a, ()>,
+        decorate: impl for<'a> Diagnostic<'a>,
     );
 
     /// Emit a lint at `span` from a lint struct (some type that implements `Diagnostic`,
@@ -532,7 +474,7 @@ pub trait LintContext {
         &self,
         lint: &'static Lint,
         span: S,
-        decorator: impl for<'a> Diagnostic<'a, ()>,
+        decorator: impl for<'a> Diagnostic<'a>,
     ) {
         self.opt_span_lint(lint, Some(span), decorator);
     }
@@ -548,17 +490,7 @@ pub trait LintContext {
     /// retrieved from the current lint pass. Buffered or manually created ids can
     /// cause ICEs.
     fn fulfill_expectation(&self, expectation: Self::LintExpectationId) {
-        // We need to make sure that submitted expectation ids are correctly fulfilled suppressed
-        // and stored between compilation sessions. To not manually do these steps, we simply create
-        // a dummy diagnostic and emit it as usual, which will be suppressed and stored like a
-        // normal expected lint diagnostic.
-        self.sess()
-            .dcx()
-            .struct_expect(
-                "this is a dummy diagnostic, to submit and store an expectation",
-                expectation.into(),
-            )
-            .emit();
+        self.sess().dcx().fulfill_expectation(expectation);
     }
 }
 
@@ -580,6 +512,7 @@ impl<'a> EarlyContext<'a> {
                 registered_lint_tools,
             ),
             buffered,
+            in_external_macro_item: false,
         }
     }
 }
@@ -596,7 +529,7 @@ impl<'tcx> LintContext for LateContext<'tcx> {
         &self,
         lint: &'static Lint,
         span: Option<S>,
-        decorate: impl for<'a> Diagnostic<'a, ()>,
+        decorate: impl for<'a> Diagnostic<'a>,
     ) {
         let hir_id = self.last_node_with_lint_attrs;
 
@@ -623,7 +556,7 @@ impl LintContext for EarlyContext<'_> {
         &self,
         lint: &'static Lint,
         span: Option<S>,
-        decorator: impl for<'a> Diagnostic<'a, ()>,
+        decorator: impl for<'a> Diagnostic<'a>,
     ) {
         self.builder.opt_span_lint(lint, span.map(|s| s.into()), decorator)
     }
@@ -638,7 +571,7 @@ impl<'tcx> LateContext<'tcx> {
     /// building a new `InferCtxt`.
     pub fn typing_mode(&self) -> TypingMode<'tcx> {
         if let Some(body_id) = self.enclosing_body
-            && self.tcx.use_typing_mode_post_typeck_until_borrowck()
+            && self.tcx.use_typing_mode_post_typeck_through_borrowck()
         {
             let def_id = self.tcx.hir_enclosing_body_owner(body_id.hir_id);
             TypingMode::post_borrowck_analysis(self.tcx, def_id)
@@ -809,14 +742,14 @@ impl<'tcx> LateContext<'tcx> {
             fn print_path_with_generic_args(
                 &mut self,
                 print_prefix: impl FnOnce(&mut Self) -> Result<(), PrintError>,
-                _args: &[GenericArg<'tcx>],
+                _args: ty::GenericArgs<'tcx>,
             ) -> Result<(), PrintError> {
                 print_prefix(self)
             }
         }
 
         let mut p = LintPathPrinter { tcx: self.tcx, path: vec![] };
-        p.print_def_path(def_id, &[]).unwrap();
+        p.print_def_path(def_id, ty::GenericArgs::empty()).unwrap();
         p.path
     }
 
@@ -843,7 +776,10 @@ impl<'tcx> LateContext<'tcx> {
     /// be used for pretty-printing HIR by rustc_hir_pretty.
     pub fn precedence(&self, expr: &hir::Expr<'_>) -> ExprPrecedence {
         let has_attr = |id: hir::HirId| -> bool {
-            self.tcx.hir_attrs(id).iter().any(hir::Attribute::is_prefix_attr_for_suggestions)
+            self.tcx
+                .hir_attrs(id)
+                .iter()
+                .any(rustc_attr_ir::Attribute::is_prefix_attr_for_suggestions)
         };
         expr.precedence(&has_attr)
     }

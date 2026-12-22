@@ -34,8 +34,8 @@ use crate::{
         LifetimeElisionKind, PathDiagnosticCallbackData, const_param_ty,
     },
     next_solver::{
-        AliasTermKind, Binder, Clause, Const, DbInterner, EarlyBinder, ErrorGuaranteed, GenericArg,
-        GenericArgs, Predicate, ProjectionPredicate, Region, TraitRef, Ty,
+        AliasTermKind, Binder, Clause, Const, DbInterner, EarlyBinder, GenericArg, GenericArgs,
+        Predicate, ProjectionPredicate, Region, TraitRef, Ty,
     },
 };
 
@@ -214,7 +214,6 @@ impl<'a, 'b, 'db> PathLoweringContext<'a, 'b, 'db> {
                                     span,
                                 );
                                 let args = GenericArgs::new_from_iter(
-                                    self.ctx.interner,
                                     trait_ref
                                         .args
                                         .iter()
@@ -500,7 +499,9 @@ impl<'a, 'b, 'db> PathLoweringContext<'a, 'b, 'db> {
                         assoc_name.clone(),
                     )
                 else {
-                    // FIXME: Emit an error.
+                    self.on_diagnostic(PathLoweringDiagnostic::UnresolvedAssociatedType {
+                        segment: self.current_segment_u32(),
+                    });
                     return self.ctx.types.types.error;
                 };
                 assoc_type
@@ -521,7 +522,9 @@ impl<'a, 'b, 'db> PathLoweringContext<'a, 'b, 'db> {
                         assoc_name.clone(),
                     )
                 else {
-                    // FIXME: Emit an error.
+                    self.on_diagnostic(PathLoweringDiagnostic::UnresolvedAssociatedType {
+                        segment: self.current_segment_u32(),
+                    });
                     return self.ctx.types.types.error;
                 };
                 let (assoc_type, trait_args) = assoc_type
@@ -544,7 +547,6 @@ impl<'a, 'b, 'db> PathLoweringContext<'a, 'b, 'db> {
         let substs = self.substs_from_path_segment(assoc_type.into(), infer_args, None, true, span);
 
         let substs = GenericArgs::new_from_iter(
-            interner,
             trait_args.iter().chain(substs.iter().skip(trait_args.len())),
         );
 
@@ -576,7 +578,6 @@ impl<'a, 'b, 'db> PathLoweringContext<'a, 'b, 'db> {
         lowering_assoc_type_generics: bool,
         span: Span,
     ) -> GenericArgs<'db> {
-        let interner = self.ctx.interner;
         let prev_current_segment_idx = self.current_segment_idx;
         let prev_current_segment = self.current_or_prev_segment;
 
@@ -586,7 +587,7 @@ impl<'a, 'b, 'db> PathLoweringContext<'a, 'b, 'db> {
             ValueTyDefId::UnionId(it) => it.into(),
             ValueTyDefId::ConstId(it) => it.into(),
             ValueTyDefId::StaticId(_) => {
-                return GenericArgs::empty(interner);
+                return GenericArgs::empty();
             }
             ValueTyDefId::EnumVariantId(var) => {
                 // the generic args for an enum variant may be either specified
@@ -746,7 +747,7 @@ impl<'a, 'b, 'db> PathLoweringContext<'a, 'b, 'db> {
                         };
                         self.ctx
                             .ctx
-                            .lower_const(konst, const_param_ty(self.ctx.ctx.db, const_id))
+                            .lower_const(konst, const_param_ty(self.ctx.ctx.db, const_id), false)
                             .into()
                     }
                     _ => unreachable!("unmatching param kinds were passed to `provided_kind()`"),
@@ -810,13 +811,7 @@ impl<'a, 'b, 'db> PathLoweringContext<'a, 'b, 'db> {
             }
 
             fn parent_arg(&mut self, _param_idx: u32, param_id: GenericParamId) -> GenericArg<'db> {
-                match param_id {
-                    GenericParamId::TypeParamId(_) => {
-                        Ty::new_error(self.ctx.ctx.interner, ErrorGuaranteed).into()
-                    }
-                    GenericParamId::ConstParamId(_) => self.ctx.ctx.types.consts.error.into(),
-                    GenericParamId::LifetimeParamId(_) => self.ctx.ctx.types.regions.error.into(),
-                }
+                GenericArg::error_from_id(self.ctx.interner(), param_id)
             }
 
             fn report_elided_lifetimes_in_path(
@@ -929,7 +924,6 @@ impl<'a, 'b, 'db> PathLoweringContext<'a, 'b, 'db> {
                         )
                     });
                 let args = GenericArgs::new_from_iter(
-                    interner,
                     super_trait_args.iter().chain(args.iter().skip(super_trait_args.len())),
                 );
                 let projection_term = AliasTerm::new_from_args(
@@ -1288,23 +1282,16 @@ pub(crate) fn substs_from_args_and_bindings<'db>(
                     params.next();
                     force_infer_lt = Some((arg_idx as u32, param_id));
                 }
-                (HirGenericArg::Type(type_ref), GenericParamDataRef::ConstParamData(_)) => {
-                    if let Some(konst) = type_looks_like_const(store, *type_ref) {
-                        let GenericParamId::ConstParamId(param_id) = param_id else {
-                            panic!("unmatching param kinds");
-                        };
-                        let const_ty = const_param_ty(db, param_id);
-                        substs
-                            .push(ctx.provided_type_like_const(*type_ref, const_ty, konst).into());
-                        args.next();
-                        params.next();
-                    } else {
-                        // See the `_ => { ... }` branch.
-                        if !had_count_error {
-                            ctx.report_arg_mismatch(param_id, arg_idx as u32, has_self_arg);
-                        }
-                        while args.next().is_some() {}
-                    }
+                (HirGenericArg::Type(type_ref), GenericParamDataRef::ConstParamData(_))
+                    if let Some(konst) = type_looks_like_const(store, *type_ref) =>
+                {
+                    let GenericParamId::ConstParamId(param_id) = param_id else {
+                        panic!("unmatching param kinds");
+                    };
+                    let const_ty = const_param_ty(db, param_id);
+                    substs.push(ctx.provided_type_like_const(*type_ref, const_ty, konst).into());
+                    args.next();
+                    params.next();
                 }
                 _ => {
                     // We expected one kind of parameter, but the user provided

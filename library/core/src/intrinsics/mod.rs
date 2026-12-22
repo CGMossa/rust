@@ -10,6 +10,30 @@
 //! and <https://github.com/rust-lang/rust/blob/HEAD/compiler/rustc_codegen_llvm/src/intrinsic.rs>,
 //! and for const evaluation in <https://github.com/rust-lang/rust/blob/HEAD/compiler/rustc_const_eval/src/interpret/intrinsics.rs>.
 //!
+//! Intrinsics don't need a body. However, they optionally can have a body, which we call the
+//! "fallback body". This will be used by codegen backends that do not have a dedicated
+//! implementation of the intrinsic, making it easier to add new intrinsics for specific operations
+//! without having to implement them in each codegen backend. The fallback body obviously has to be
+//! a valid implementation of the documented specification of the intrinsic. In some cases, the
+//! fallback body will be *equivalent* to the specification. Note that this is a strong requirement:
+//! if the spec says "UB if input `x` is even", then a valid implementation can just ignore this and
+//! do whatever it wants in that case; an *equivalent* implementation needs to actually check this
+//! condition and trigger UB in that case (e.g. by using `hint::assert_unchecked()`). Similar, if
+//! the spec says "returns `x` or `y` non-deterministically", then an *equivalent* implementation
+//! must actually do non-deterministic choice and return either value (e.g. by invoking some other
+//! language operation that has the same non-determinism). Intrinsics with such a fallback body that
+//! is equivalent to the spec may be marked with `#[miri::intrinsic_fallback_is_spec]`; the fallback
+//! body will then also be used by Miri for UB checking. When in doubt, do not use this attribute or
+//! ask the Miri maintainers for advice.
+//!
+//! Intrinsics are, in general, language extensions. Therefore, t-lang should be involved whenever a
+//! new intrinsic is exposed to stable code. However, if an intrinsic is marked
+//! `#[miri::intrinsic_fallback_is_spec]` with a fallback body that only uses stable features (or if
+//! such a fallback body could be written, but for one reason or another the actual fallback body is
+//! different), and if it also does not make other promises that go beyond observable program
+//! behavior (such as steering the optimizer in a particular direction), then an intrinsic may be
+//! used without t-lang involvement.
+//!
 //! # Const intrinsics
 //!
 //! In order to make an intrinsic unstable usable at compile-time, copy the implementation from
@@ -19,9 +43,10 @@
 //! wg-const-eval.
 //!
 //! If an intrinsic is supposed to be used from a `const fn` with a `rustc_const_stable` attribute,
-//! `#[rustc_intrinsic_const_stable_indirect]` needs to be added to the intrinsic. Such a change requires
-//! T-lang approval, because it may bake a feature into the language that cannot be replicated in
-//! user code without compiler support.
+//! `#[rustc_intrinsic_const_stable_indirect]` needs to be added to the intrinsic. Such a change
+//! requires T-lang approval, because it may bake a feature into the language that cannot be
+//! replicated in user code without compiler support. The same exception as above applies for
+//! `#[miri::intrinsic_fallback_is_spec]` intrinsics.
 //!
 //! # Volatiles
 //!
@@ -61,38 +86,64 @@ use crate::{mem, ptr};
 mod bounds;
 pub mod fallback;
 pub mod gpu;
+mod macros;
 pub mod mir;
+pub mod reflection;
 pub mod simd;
+
+use macros::intrinsic_dispatch_on_type;
 
 // These imports are used for simplifying intra-doc links
 #[allow(unused_imports)]
 #[cfg(all(target_has_atomic = "8", target_has_atomic = "32", target_has_atomic = "ptr"))]
-use crate::sync::atomic::{self, AtomicBool, AtomicI32, AtomicIsize, AtomicU32, Ordering};
+use crate::sync::atomic::{
+    self, AtomicBool, AtomicI32, AtomicIsize, AtomicPtr, AtomicU32, Ordering,
+};
 
 /// A type for atomic ordering parameters for intrinsics. This is a separate type from
 /// `atomic::Ordering` so that we can make it `ConstParamTy` and fix the values used here without a
 /// risk of leaking that to stable code.
-#[allow(missing_docs)]
 #[derive(Debug, ConstParamTy, PartialEq, Eq)]
 pub enum AtomicOrdering {
     // These values must match the compiler's `AtomicOrdering` defined in
     // `rustc_middle/src/ty/consts/int.rs`!
+    /// [`Ordering::Relaxed`][`crate::sync::atomic::Ordering::Relaxed`]
     Relaxed = 0,
+    /// [`Ordering::Release`][`crate::sync::atomic::Ordering::Release`]
     Release = 1,
+    /// [`Ordering::Acquire`][`crate::sync::atomic::Ordering::Acquire`]
     Acquire = 2,
+    /// [`Ordering::AcqRel`][`crate::sync::atomic::Ordering::AcqRel`]
     AcqRel = 3,
+    /// [`Ordering::SeqCst`][`crate::sync::atomic::Ordering::SeqCst`]
     SeqCst = 4,
 }
 
 // N.B., these intrinsics take raw pointers because they mutate aliased
 // memory, which is not valid for either `&` or `&mut`.
 
-/// Stores a value if the current value is the same as the `old` value.
+/// Stores a value if the current value is the same as the `old` value,
+/// with the returned `T` being the previous value and the returned `bool` being
+/// whether the exchange was successful.
 /// `T` must be an integer or pointer type.
+///
+/// # Safety
+///
+/// * If `T` is an integer type, this is equivalent to [`Atomic<T>::from_ptr`] followed by [`Atomic<T>::compare_exchange`].
+///   Refer to the documentation of [`Atomic<T>::from_ptr`] for safety requirements.
+///
+/// * If `T` is a pointer type, this is equivalent to [`AtomicPtr<P>::from_ptr`] followed by [`AtomicPtr<P>::compare_exchange`],
+///   where `P` is the pointee type of the pointer.
+///   Refer to the documentation of [`AtomicPtr<P>::from_ptr`] for safety requirements.
 ///
 /// The stabilized version of this intrinsic is available on the
 /// [`atomic`] types via the `compare_exchange` method.
 /// For example, [`AtomicBool::compare_exchange`].
+///
+/// [`Atomic<T>::from_ptr`]: AtomicI32::from_ptr
+/// [`Atomic<T>::compare_exchange`]: AtomicI32::compare_exchange
+/// [`AtomicPtr<P>::from_ptr`]: AtomicPtr::from_ptr
+/// [`AtomicPtr<P>::compare_exchange`]: AtomicPtr::compare_exchange
 #[rustc_intrinsic]
 #[rustc_nounwind]
 pub const unsafe fn atomic_cxchg<
@@ -105,12 +156,28 @@ pub const unsafe fn atomic_cxchg<
     src: T,
 ) -> (T, bool);
 
-/// Stores a value if the current value is the same as the `old` value.
+/// Stores a value if the current value is the same as the `old` value,
+/// with the returned `T` being the previous value and the returned `bool` being
+/// whether the exchange was successful.
 /// `T` must be an integer or pointer type. The comparison may spuriously fail.
+///
+/// # Safety
+///
+/// * If `T` is an integer type, this is equivalent to [`Atomic<T>::from_ptr`] followed by [`Atomic<T>::compare_exchange_weak`].
+///   Refer to the documentation of [`Atomic<T>::from_ptr`] for safety requirements.
+///
+/// * If `T` is a pointer type, this is equivalent to [`AtomicPtr<P>::from_ptr`] followed by [`AtomicPtr<P>::compare_exchange_weak`],
+///   where `P` is the pointee type of the pointer.
+///   Refer to the documentation of [`AtomicPtr<P>::from_ptr`] for safety requirements.
 ///
 /// The stabilized version of this intrinsic is available on the
 /// [`atomic`] types via the `compare_exchange_weak` method.
 /// For example, [`AtomicBool::compare_exchange_weak`].
+///
+/// [`Atomic<T>::from_ptr`]: AtomicI32::from_ptr
+/// [`Atomic<T>::compare_exchange_weak`]: AtomicI32::compare_exchange_weak
+/// [`AtomicPtr<P>::from_ptr`]: AtomicPtr::from_ptr
+/// [`AtomicPtr<P>::compare_exchange_weak`]: AtomicPtr::compare_exchange_weak
 #[rustc_intrinsic]
 #[rustc_nounwind]
 pub const unsafe fn atomic_cxchgweak<
@@ -126,26 +193,69 @@ pub const unsafe fn atomic_cxchgweak<
 /// Loads the current value of the pointer.
 /// `T` must be an integer or pointer type.
 ///
+/// # Safety
+///
+/// * If `VOLATILE` is `true`, this is equivalent to [`Atomic<T>::load_volatile`].
+///   Refer to the documentation of that method for safety requirements.
+///
+/// * If `VOLATILE` is `false`, this is equivalent to [`Atomic<T>::from_ptr`] followed
+///   by [`Atomic<T>::load`]. Refer to the documentation of [`Atomic<T>::from_ptr`] for safety requirements.
+///
 /// The stabilized version of this intrinsic is available on the
 /// [`atomic`] types via the `load` method. For example, [`AtomicBool::load`].
+///
+/// [`Atomic<T>::load_volatile`]: AtomicI32::load_volatile
+/// [`Atomic<T>::from_ptr`]: AtomicI32::from_ptr
+/// [`Atomic<T>::load`]: AtomicI32::load
 #[rustc_intrinsic]
 #[rustc_nounwind]
-pub const unsafe fn atomic_load<T: Copy, const ORD: AtomicOrdering>(src: *const T) -> T;
+pub const unsafe fn atomic_load<T: Copy, const ORD: AtomicOrdering, const VOLATILE: bool>(
+    src: *const T,
+) -> T;
 
 /// Stores the value at the specified memory location.
 /// `T` must be an integer or pointer type.
 ///
+/// # Safety
+///
+/// * If `VOLATILE` is `true`, this is equivalent to [`Atomic<T>::store_volatile`].
+///   Refer to the documentation of that method for safety requirements.
+///
+/// * If `VOLATILE` is `false`, this is equivalent to [`Atomic<T>::from_ptr`] followed
+///   by [`Atomic<T>::store`]. Refer to the documentation of [`Atomic<T>::from_ptr`] for safety requirements.
+///
 /// The stabilized version of this intrinsic is available on the
 /// [`atomic`] types via the `store` method. For example, [`AtomicBool::store`].
+///
+/// [`Atomic<T>::store_volatile`]: AtomicI32::store_volatile
+/// [`Atomic<T>::from_ptr`]: AtomicI32::from_ptr
+/// [`Atomic<T>::store`]: AtomicI32::store
 #[rustc_intrinsic]
 #[rustc_nounwind]
-pub const unsafe fn atomic_store<T: Copy, const ORD: AtomicOrdering>(dst: *mut T, val: T);
+pub const unsafe fn atomic_store<T: Copy, const ORD: AtomicOrdering, const VOLATILE: bool>(
+    dst: *mut T,
+    val: T,
+);
 
 /// Stores the value at the specified memory location, returning the old value.
 /// `T` must be an integer or pointer type.
 ///
+/// # Safety
+///
+/// * If `T` is an integer type, this is equivalent to [`Atomic<T>::from_ptr`] followed by [`Atomic<T>::swap`].
+///   Refer to the documentation of [`Atomic<T>::from_ptr`] for safety requirements.
+///
+/// * If `T` is a pointer type, this is equivalent to [`AtomicPtr<P>::from_ptr`] followed by [`AtomicPtr<P>::swap`],
+///   where `P` is the pointee type of the pointer.
+///   Refer to the documentation of [`AtomicPtr<P>::from_ptr`] for safety requirements.
+///
 /// The stabilized version of this intrinsic is available on the
 /// [`atomic`] types via the `swap` method. For example, [`AtomicBool::swap`].
+///
+/// [`Atomic<T>::from_ptr`]: AtomicI32::from_ptr
+/// [`Atomic<T>::swap`]: AtomicI32::swap
+/// [`AtomicPtr<P>::from_ptr`]: AtomicPtr::from_ptr
+/// [`AtomicPtr<P>::swap`]: AtomicPtr::swap
 #[rustc_intrinsic]
 #[rustc_nounwind]
 pub const unsafe fn atomic_xchg<T: Copy, const ORD: AtomicOrdering>(dst: *mut T, src: T) -> T;
@@ -154,8 +264,22 @@ pub const unsafe fn atomic_xchg<T: Copy, const ORD: AtomicOrdering>(dst: *mut T,
 /// `T` must be an integer or pointer type.
 /// `U` must be the same as `T` if that is an integer type, or `usize` if `T` is a pointer type.
 ///
+/// # Safety
+///
+/// * If `T` is an integer type, this is equivalent to [`Atomic<T>::from_ptr`] followed by [`Atomic<T>::fetch_add`].
+///   Refer to the documentation of [`Atomic<T>::from_ptr`] for safety requirements.
+///
+/// * If `T` is a pointer type, this is equivalent to [`AtomicPtr<P>::from_ptr`] followed by [`AtomicPtr<P>::fetch_byte_add`],
+///   where `P` is the pointee type of the pointer.
+///   Refer to the documentation of [`AtomicPtr<P>::from_ptr`] for safety requirements.
+///
 /// The stabilized version of this intrinsic is available on the
 /// [`atomic`] types via the `fetch_add` method. For example, [`AtomicIsize::fetch_add`].
+///
+/// [`Atomic<T>::from_ptr`]: AtomicI32::from_ptr
+/// [`Atomic<T>::fetch_add`]: AtomicI32::fetch_add
+/// [`AtomicPtr<P>::from_ptr`]: AtomicPtr::from_ptr
+/// [`AtomicPtr<P>::fetch_byte_add`]: AtomicPtr::fetch_byte_add
 #[rustc_intrinsic]
 #[rustc_nounwind]
 pub const unsafe fn atomic_xadd<T: Copy, U: Copy, const ORD: AtomicOrdering>(
@@ -163,12 +287,26 @@ pub const unsafe fn atomic_xadd<T: Copy, U: Copy, const ORD: AtomicOrdering>(
     src: U,
 ) -> T;
 
-/// Subtract from the current value, returning the previous value.
+/// Subtracts from the current value, returning the previous value.
 /// `T` must be an integer or pointer type.
 /// `U` must be the same as `T` if that is an integer type, or `usize` if `T` is a pointer type.
 ///
+/// # Safety
+///
+/// * If `T` is an integer type, this is equivalent to [`Atomic<T>::from_ptr`] followed by [`Atomic<T>::fetch_sub`].
+///   Refer to the documentation of [`Atomic<T>::from_ptr`] for safety requirements.
+///
+/// * If `T` is a pointer type, this is equivalent to [`AtomicPtr<P>::from_ptr`] followed by [`AtomicPtr<P>::fetch_byte_sub`],
+///   where `P` is the pointee type of the pointer.
+///   Refer to the documentation of [`AtomicPtr<P>::from_ptr`] for safety requirements.
+///
 /// The stabilized version of this intrinsic is available on the
 /// [`atomic`] types via the `fetch_sub` method. For example, [`AtomicIsize::fetch_sub`].
+///
+/// [`Atomic<T>::from_ptr`]: AtomicI32::from_ptr
+/// [`Atomic<T>::fetch_sub`]: AtomicI32::fetch_sub
+/// [`AtomicPtr<P>::from_ptr`]: AtomicPtr::from_ptr
+/// [`AtomicPtr<P>::fetch_byte_sub`]: AtomicPtr::fetch_byte_sub
 #[rustc_intrinsic]
 #[rustc_nounwind]
 pub const unsafe fn atomic_xsub<T: Copy, U: Copy, const ORD: AtomicOrdering>(
@@ -176,12 +314,26 @@ pub const unsafe fn atomic_xsub<T: Copy, U: Copy, const ORD: AtomicOrdering>(
     src: U,
 ) -> T;
 
-/// Bitwise and with the current value, returning the previous value.
+/// Performs bitwise AND with the current value, returning the previous value.
 /// `T` must be an integer or pointer type.
 /// `U` must be the same as `T` if that is an integer type, or `usize` if `T` is a pointer type.
 ///
+/// # Safety
+///
+/// * If `T` is an integer type, this is equivalent to [`Atomic<T>::from_ptr`] followed by [`Atomic<T>::fetch_and`].
+///   Refer to the documentation of [`Atomic<T>::from_ptr`] for safety requirements.
+///
+/// * If `T` is a pointer type, this is equivalent to [`AtomicPtr<P>::from_ptr`] followed by [`AtomicPtr<P>::fetch_and`],
+///   where `P` is the pointee type of the pointer.
+///   Refer to the documentation of [`AtomicPtr<P>::from_ptr`] for safety requirements.
+///
 /// The stabilized version of this intrinsic is available on the
 /// [`atomic`] types via the `fetch_and` method. For example, [`AtomicBool::fetch_and`].
+///
+/// [`Atomic<T>::from_ptr`]: AtomicI32::from_ptr
+/// [`Atomic<T>::fetch_and`]: AtomicI32::fetch_and
+/// [`AtomicPtr<P>::from_ptr`]: AtomicPtr::from_ptr
+/// [`AtomicPtr<P>::fetch_and`]: AtomicPtr::fetch_and
 #[rustc_intrinsic]
 #[rustc_nounwind]
 pub const unsafe fn atomic_and<T: Copy, U: Copy, const ORD: AtomicOrdering>(
@@ -189,12 +341,20 @@ pub const unsafe fn atomic_and<T: Copy, U: Copy, const ORD: AtomicOrdering>(
     src: U,
 ) -> T;
 
-/// Bitwise nand with the current value, returning the previous value.
+/// Performs bitwise NAND with the current value, returning the previous value.
 /// `T` must be an integer or pointer type.
 /// `U` must be the same as `T` if that is an integer type, or `usize` if `T` is a pointer type.
 ///
+/// # Safety
+///
+/// This is equivalent to [`Atomic<T>::from_ptr`] followed by [`Atomic<T>::fetch_nand`].
+/// Refer to the documentation of [`Atomic<T>::from_ptr`] for safety requirements.
+///
 /// The stabilized version of this intrinsic is available on the
-/// [`AtomicBool`] type via the `fetch_nand` method. For example, [`AtomicBool::fetch_nand`].
+/// [`atomic`] types via the `fetch_nand` method. For example, [`AtomicBool::fetch_nand`].
+///
+/// [`Atomic<T>::from_ptr`]: AtomicI32::from_ptr
+/// [`Atomic<T>::fetch_nand`]: AtomicI32::fetch_nand
 #[rustc_intrinsic]
 #[rustc_nounwind]
 pub const unsafe fn atomic_nand<T: Copy, U: Copy, const ORD: AtomicOrdering>(
@@ -202,12 +362,26 @@ pub const unsafe fn atomic_nand<T: Copy, U: Copy, const ORD: AtomicOrdering>(
     src: U,
 ) -> T;
 
-/// Bitwise or with the current value, returning the previous value.
+/// Performs bitwise OR with the current value, returning the previous value.
 /// `T` must be an integer or pointer type.
 /// `U` must be the same as `T` if that is an integer type, or `usize` if `T` is a pointer type.
 ///
+/// # Safety
+///
+/// * If `T` is an integer type, this is equivalent to [`Atomic<T>::from_ptr`] followed by [`Atomic<T>::fetch_or`].
+///   Refer to the documentation of [`Atomic<T>::from_ptr`] for safety requirements.
+///
+/// * If `T` is a pointer type, this is equivalent to [`AtomicPtr<P>::from_ptr`] followed by [`AtomicPtr<P>::fetch_or`],
+///   where `P` is the pointee type of the pointer.
+///   Refer to the documentation of [`AtomicPtr<P>::from_ptr`] for safety requirements.
+///
 /// The stabilized version of this intrinsic is available on the
 /// [`atomic`] types via the `fetch_or` method. For example, [`AtomicBool::fetch_or`].
+///
+/// [`Atomic<T>::from_ptr`]: AtomicI32::from_ptr
+/// [`Atomic<T>::fetch_or`]: AtomicI32::fetch_or
+/// [`AtomicPtr<P>::from_ptr`]: AtomicPtr::from_ptr
+/// [`AtomicPtr<P>::fetch_or`]: AtomicPtr::fetch_or
 #[rustc_intrinsic]
 #[rustc_nounwind]
 pub const unsafe fn atomic_or<T: Copy, U: Copy, const ORD: AtomicOrdering>(
@@ -215,12 +389,26 @@ pub const unsafe fn atomic_or<T: Copy, U: Copy, const ORD: AtomicOrdering>(
     src: U,
 ) -> T;
 
-/// Bitwise xor with the current value, returning the previous value.
+/// Performs bitwise XOR with the current value, returning the previous value.
 /// `T` must be an integer or pointer type.
 /// `U` must be the same as `T` if that is an integer type, or `usize` if `T` is a pointer type.
 ///
+/// # Safety
+///
+/// * If `T` is an integer type, this is equivalent to [`Atomic<T>::from_ptr`] followed by [`Atomic<T>::fetch_xor`].
+///   Refer to the documentation of [`Atomic<T>::from_ptr`] for safety requirements.
+///
+/// * If `T` is a pointer type, this is equivalent to [`AtomicPtr<P>::from_ptr`] followed by [`AtomicPtr<P>::fetch_xor`],
+///   where `P` is the pointee type of the pointer.
+///   Refer to the documentation of [`AtomicPtr<P>::from_ptr`] for safety requirements.
+///
 /// The stabilized version of this intrinsic is available on the
 /// [`atomic`] types via the `fetch_xor` method. For example, [`AtomicBool::fetch_xor`].
+///
+/// [`Atomic<T>::from_ptr`]: AtomicI32::from_ptr
+/// [`Atomic<T>::fetch_xor`]: AtomicI32::fetch_xor
+/// [`AtomicPtr<P>::from_ptr`]: AtomicPtr::from_ptr
+/// [`AtomicPtr<P>::fetch_xor`]: AtomicPtr::fetch_xor
 #[rustc_intrinsic]
 #[rustc_nounwind]
 pub const unsafe fn atomic_xor<T: Copy, U: Copy, const ORD: AtomicOrdering>(
@@ -231,8 +419,16 @@ pub const unsafe fn atomic_xor<T: Copy, U: Copy, const ORD: AtomicOrdering>(
 /// Maximum with the current value using a signed comparison.
 /// `T` must be a signed integer type.
 ///
+/// # Safety
+///
+/// This is equivalent to [`Atomic<T>::from_ptr`] followed by [`Atomic<T>::fetch_max`].
+/// Refer to the documentation of [`Atomic<T>::from_ptr`] for safety requirements.
+///
 /// The stabilized version of this intrinsic is available on the
 /// [`atomic`] signed integer types via the `fetch_max` method. For example, [`AtomicI32::fetch_max`].
+///
+/// [`Atomic<T>::from_ptr`]: AtomicI32::from_ptr
+/// [`Atomic<T>::fetch_max`]: AtomicI32::fetch_max
 #[rustc_intrinsic]
 #[rustc_nounwind]
 pub const unsafe fn atomic_max<T: Copy, const ORD: AtomicOrdering>(dst: *mut T, src: T) -> T;
@@ -240,8 +436,16 @@ pub const unsafe fn atomic_max<T: Copy, const ORD: AtomicOrdering>(dst: *mut T, 
 /// Minimum with the current value using a signed comparison.
 /// `T` must be a signed integer type.
 ///
+/// # Safety
+///
+/// This is equivalent to [`Atomic<T>::from_ptr`] followed by [`Atomic<T>::fetch_min`].
+/// Refer to the documentation of [`Atomic<T>::from_ptr`] for safety requirements.
+///
 /// The stabilized version of this intrinsic is available on the
 /// [`atomic`] signed integer types via the `fetch_min` method. For example, [`AtomicI32::fetch_min`].
+///
+/// [`Atomic<T>::from_ptr`]: AtomicI32::from_ptr
+/// [`Atomic<T>::fetch_min`]: AtomicI32::fetch_min
 #[rustc_intrinsic]
 #[rustc_nounwind]
 pub const unsafe fn atomic_min<T: Copy, const ORD: AtomicOrdering>(dst: *mut T, src: T) -> T;
@@ -249,8 +453,16 @@ pub const unsafe fn atomic_min<T: Copy, const ORD: AtomicOrdering>(dst: *mut T, 
 /// Minimum with the current value using an unsigned comparison.
 /// `T` must be an unsigned integer type.
 ///
+/// # Safety
+///
+/// This is equivalent to [`Atomic<T>::from_ptr`] followed by [`Atomic<T>::fetch_min`].
+/// Refer to the documentation of [`Atomic<T>::from_ptr`] for safety requirements.
+///
 /// The stabilized version of this intrinsic is available on the
 /// [`atomic`] unsigned integer types via the `fetch_min` method. For example, [`AtomicU32::fetch_min`].
+///
+/// [`Atomic<T>::from_ptr`]: AtomicU32::from_ptr
+/// [`Atomic<T>::fetch_min`]: AtomicU32::fetch_min
 #[rustc_intrinsic]
 #[rustc_nounwind]
 pub const unsafe fn atomic_umin<T: Copy, const ORD: AtomicOrdering>(dst: *mut T, src: T) -> T;
@@ -258,8 +470,16 @@ pub const unsafe fn atomic_umin<T: Copy, const ORD: AtomicOrdering>(dst: *mut T,
 /// Maximum with the current value using an unsigned comparison.
 /// `T` must be an unsigned integer type.
 ///
+/// # Safety
+///
+/// This is equivalent to [`Atomic<T>::from_ptr`] followed by [`Atomic<T>::fetch_max`].
+/// Refer to the documentation of [`Atomic<T>::from_ptr`] for safety requirements.
+///
 /// The stabilized version of this intrinsic is available on the
 /// [`atomic`] unsigned integer types via the `fetch_max` method. For example, [`AtomicU32::fetch_max`].
+///
+/// [`Atomic<T>::from_ptr`]: AtomicU32::from_ptr
+/// [`Atomic<T>::fetch_max`]: AtomicU32::fetch_max
 #[rustc_intrinsic]
 #[rustc_nounwind]
 pub const unsafe fn atomic_umax<T: Copy, const ORD: AtomicOrdering>(dst: *mut T, src: T) -> T;
@@ -288,7 +508,7 @@ pub const unsafe fn atomic_singlethreadfence<const ORD: AtomicOrdering>();
 /// The `LOCALITY` argument is a temporal locality specifier ranging from (0) - no locality,
 /// to (3) - extremely local keep in cache.
 ///
-/// This intrinsic does not have a stable counterpart.
+/// The public version of this intrinsic is [`core::hint::prefetch_read`].
 #[rustc_intrinsic]
 #[rustc_nounwind]
 #[miri::intrinsic_fallback_is_spec]
@@ -305,7 +525,7 @@ pub const fn prefetch_read_data<T, const LOCALITY: i32>(data: *const T) {
 /// The `LOCALITY` argument is a temporal locality specifier ranging from (0) - no locality,
 /// to (3) - extremely local keep in cache.
 ///
-/// This intrinsic does not have a stable counterpart.
+/// The public version of this intrinsic is [`core::hint::prefetch_write`].
 #[rustc_intrinsic]
 #[rustc_nounwind]
 #[miri::intrinsic_fallback_is_spec]
@@ -322,7 +542,7 @@ pub const fn prefetch_write_data<T, const LOCALITY: i32>(data: *const T) {
 /// The `LOCALITY` argument is a temporal locality specifier ranging from (0) - no locality,
 /// to (3) - extremely local keep in cache.
 ///
-/// This intrinsic does not have a stable counterpart.
+/// The public version of this intrinsic is [`core::hint::prefetch_read_instruction`].
 #[rustc_intrinsic]
 #[rustc_nounwind]
 #[miri::intrinsic_fallback_is_spec]
@@ -339,7 +559,7 @@ pub const fn prefetch_read_instruction<T, const LOCALITY: i32>(data: *const T) {
 /// The `LOCALITY` argument is a temporal locality specifier ranging from (0) - no locality,
 /// to (3) - extremely local keep in cache.
 ///
-/// This intrinsic does not have a stable counterpart.
+/// This intrinsic does not have a public counterpart.
 #[rustc_intrinsic]
 #[rustc_nounwind]
 #[miri::intrinsic_fallback_is_spec]
@@ -350,10 +570,41 @@ pub const fn prefetch_write_instruction<T, const LOCALITY: i32>(data: *const T) 
 
 /// Executes a breakpoint trap, for inspection by a debugger.
 ///
-/// This intrinsic does not have a stable counterpart.
+/// The public version of this intrinsic is [`core::arch::breakpoint`].
 #[rustc_intrinsic]
 #[rustc_nounwind]
 pub fn breakpoint();
+
+/// Executes a breakpoint trap, for inspection by a debugger. This is allowed to resume.
+///
+/// The public version of this intrinsic is [`core::process::resumable_breakpoint`].
+#[rustc_intrinsic]
+#[rustc_nounwind]
+#[miri::intrinsic_fallback_is_spec]
+pub const fn resumable_breakpoint() {}
+
+/// A container for the string arguments passed to [`codeview_annotation`].
+#[unstable(feature = "codeview_annotation", issue = "163964")]
+pub trait CodeViewAnnotationArgs {
+    /// The string arguments to `codeview_annotation`.
+    const ARGS: &[&str];
+}
+
+/// Emits a call to [`llvm.codeview.annotation`](https://llvm.org/docs/LangRef.html#llvm-codeview-annotation-intrinsic)
+/// which results in [`CodeViewAnnotationArgs::ARGS`] being written to the
+/// PDB as an `S_ANNOTATION` record.
+///
+/// Works only with targets that use PDB debuginfo and with the LLVM backend.
+/// Is a no-op on other targets and backends.
+#[rustc_intrinsic]
+#[rustc_nounwind]
+#[miri::intrinsic_fallback_is_spec]
+pub fn codeview_annotation<T: CodeViewAnnotationArgs>() {
+    // const block to catch any errors in `T::ARGS`
+    const {
+        let _ignore = T::ARGS;
+    }
+}
 
 /// Magic intrinsic that derives its meaning from attributes
 /// attached to the function.
@@ -368,26 +619,23 @@ pub fn breakpoint();
 #[rustc_intrinsic]
 pub fn rustc_peek<T>(_: T) -> T;
 
-/// Aborts the execution of the process.
+/// Ungracefully aborts the execution of the process.
 ///
-/// Note that, unlike most intrinsics, this is safe to call;
-/// it does not require an `unsafe` block.
-/// Therefore, implementations must not require the user to uphold
-/// any safety invariants.
+/// This is the intrinsic for directly implementing [`core::process::crash`] which, on most
+/// platforms, will invoke an invalid instruction. On Unix, the process will probably terminate with
+/// a signal like `SIGABRT`, `SIGILL`, `SIGTRAP`, `SIGSEGV` or `SIGBUS`. The precise behavior is not
+/// guaranteed and not stable.
 ///
 /// [`std::process::abort`](../../std/process/fn.abort.html) is to be preferred if possible,
 /// as its behavior is more user-friendly and more stable.
 ///
-/// The current implementation of `intrinsics::abort` is to invoke an invalid instruction,
-/// on most platforms.
-/// On Unix, the
-/// process will probably terminate with a signal like `SIGABRT`, `SIGILL`, `SIGTRAP`, `SIGSEGV` or
-/// `SIGBUS`.  The precise behavior is not guaranteed and not stable.
+/// Note that, unlike most intrinsics, this is safe to call; it does not require an `unsafe` block.
+/// Therefore, implementations must not require the user to uphold any safety invariants.
 ///
-/// The stabilization-track version of this intrinsic is [`core::process::abort_immediate`].
+/// The stabilized version of this intrinsic is [`core::process::crash`].
 #[rustc_nounwind]
 #[rustc_intrinsic]
-pub fn abort() -> !;
+pub const fn abort_immediate() -> !;
 
 /// Informs the optimizer that this point in the code is not reachable,
 /// enabling further optimizations.
@@ -412,9 +660,7 @@ pub const unsafe fn unreachable() -> !;
 /// own, or if it does not enable any significant optimizations.
 ///
 /// The stabilized version of this intrinsic is [`core::hint::assert_unchecked`].
-#[rustc_intrinsic_const_stable_indirect]
 #[rustc_nounwind]
-#[unstable(feature = "core_intrinsics", issue = "none")]
 #[rustc_intrinsic]
 pub const unsafe fn assume(b: bool) {
     if !b {
@@ -447,8 +693,7 @@ pub const fn cold_path() {}
 /// Therefore, implementations must not require the user to uphold
 /// any safety invariants.
 ///
-/// This intrinsic does not have a stable counterpart.
-#[unstable(feature = "core_intrinsics", issue = "none")]
+/// The public counterpart for this intrinsic is [`core::hint::likely`].
 #[rustc_nounwind]
 #[inline(always)]
 pub const fn likely(b: bool) -> bool {
@@ -470,8 +715,7 @@ pub const fn likely(b: bool) -> bool {
 /// Therefore, implementations must not require the user to uphold
 /// any safety invariants.
 ///
-/// This intrinsic does not have a stable counterpart.
-#[unstable(feature = "core_intrinsics", issue = "none")]
+/// The public counterpart for this intrinsic is [`core::hint::unlikely`].
 #[rustc_nounwind]
 #[inline(always)]
 pub const fn unlikely(b: bool) -> bool {
@@ -497,8 +741,7 @@ pub const fn unlikely(b: bool) -> bool {
 /// The public form of this intrinsic is [`core::hint::select_unpredictable`].
 /// However unlike the public form, the intrinsic will not drop the value that
 /// is not selected.
-#[unstable(feature = "core_intrinsics", issue = "none")]
-#[rustc_const_unstable(feature = "const_select_unpredictable", issue = "145938")]
+#[rustc_const_unstable(feature = "core_intrinsics", issue = "none")]
 #[rustc_intrinsic]
 #[rustc_nounwind]
 #[miri::intrinsic_fallback_is_spec]
@@ -559,7 +802,7 @@ pub const fn caller_location() -> &'static crate::panic::Location<'static>;
 
 /// Moves a value out of scope without running drop glue.
 ///
-/// This exists solely for [`crate::mem::forget_unsized`]; normal `forget` uses
+/// This exists solely for [`core::mem::forget_unsized`]; normal `forget` uses
 /// `ManuallyDrop` instead.
 ///
 /// Note that, unlike most intrinsics, this is safe to call;
@@ -854,7 +1097,10 @@ pub const fn forget<T: ?Sized>(_: T);
 /// }
 /// ```
 #[stable(feature = "rust1", since = "1.0.0")]
-#[rustc_allowed_through_unstable_modules = "import this function via `std::mem` instead"]
+#[rustc_allowed_through_unstable_modules(
+    message = "import this function via the `mem` module instead",
+    module = "mem"
+)]
 #[rustc_const_stable(feature = "const_transmute", since = "1.56.0")]
 #[rustc_diagnostic_item = "transmute"]
 #[rustc_nounwind]
@@ -887,7 +1133,7 @@ pub const unsafe fn transmute_unchecked<Src, Dst>(src: Src) -> Dst;
 /// stable counterpart) wraps this intrinsic call in a `const` block so that
 /// backends only see an evaluated constant.
 ///
-/// The stabilized version of this intrinsic is [`mem::needs_drop`](crate::mem::needs_drop).
+/// The stabilized version of this intrinsic is [`core::mem::needs_drop`].
 #[rustc_intrinsic_const_stable_indirect]
 #[rustc_nounwind]
 #[rustc_intrinsic]
@@ -976,14 +1222,7 @@ pub fn ptr_mask<T>(ptr: *const T, mask: usize) -> *const T;
 /// Equivalent to the appropriate `llvm.memcpy.p0i8.0i8.*` intrinsic, with
 /// a size of `count` * `size_of::<T>()` and an alignment of `align_of::<T>()`.
 ///
-/// This intrinsic does not have a stable counterpart.
-/// # Safety
-///
-/// The safety requirements are consistent with [`copy_nonoverlapping`]
-/// while the read and write behaviors are volatile,
-/// which means it will not be optimized out unless `_count` or `size_of::<T>()` is equal to zero.
-///
-/// [`copy_nonoverlapping`]: ptr::copy_nonoverlapping
+/// This intrinsic does not have a public counterpart.
 #[rustc_intrinsic]
 #[rustc_nounwind]
 pub unsafe fn volatile_copy_nonoverlapping_memory<T>(dst: *mut T, src: *const T, count: usize);
@@ -993,511 +1232,312 @@ pub unsafe fn volatile_copy_nonoverlapping_memory<T>(dst: *mut T, src: *const T,
 /// The volatile parameter is set to `true`, so it will not be optimized out
 /// unless size is equal to zero.
 ///
-/// This intrinsic does not have a stable counterpart.
+/// This intrinsic does not have a public counterpart.
 #[rustc_intrinsic]
 #[rustc_nounwind]
 pub unsafe fn volatile_copy_memory<T>(dst: *mut T, src: *const T, count: usize);
 /// Equivalent to the appropriate `llvm.memset.p0i8.*` intrinsic, with a
 /// size of `count * size_of::<T>()` and an alignment of `align_of::<T>()`.
 ///
-/// This intrinsic does not have a stable counterpart.
+/// The public version of this intrinsic is [`core::ptr::write_bytes_volatile`].
+///
 /// # Safety
 ///
-/// The safety requirements are consistent with [`write_bytes`] while the write behavior is volatile,
-/// which means it will not be optimized out unless `_count` or `size_of::<T>()` is equal to zero.
-///
-/// [`write_bytes`]: ptr::write_bytes
+/// See [`crate::ptr::write_bytes_volatile`] for safety conditions.
 #[rustc_intrinsic]
 #[rustc_nounwind]
 pub const unsafe fn volatile_set_memory<T>(dst: *mut T, val: u8, count: usize);
-
 /// Performs a volatile load from the `src` pointer.
 ///
-/// The stabilized version of this intrinsic is [`core::ptr::read_volatile`].
+/// The public version of this intrinsic is [`core::ptr::read_volatile`].
+///
+/// # Safety
+///
+/// See [`crate::ptr::read_volatile`] for safety conditions.
 #[rustc_intrinsic]
 #[rustc_nounwind]
 pub const unsafe fn volatile_load<T>(src: *const T) -> T;
 /// Performs a volatile store to the `dst` pointer.
 ///
-/// The stabilized version of this intrinsic is [`core::ptr::write_volatile`].
+/// The public version of this intrinsic is [`core::ptr::write_volatile`].
+///
+/// # Safety
+///
+/// See [`crate::ptr::write_volatile`] for safety conditions.
 #[rustc_intrinsic]
 #[rustc_nounwind]
 pub const unsafe fn volatile_store<T>(dst: *mut T, val: T);
 
-/// Performs a volatile load from the `src` pointer
-/// The pointer is not required to be aligned.
-///
-/// This intrinsic does not have a stable counterpart.
-#[rustc_intrinsic]
-#[rustc_nounwind]
-#[rustc_diagnostic_item = "intrinsics_unaligned_volatile_load"]
-pub unsafe fn unaligned_volatile_load<T>(src: *const T) -> T;
-/// Performs a volatile store to the `dst` pointer.
-/// The pointer is not required to be aligned.
-///
-/// This intrinsic does not have a stable counterpart.
-#[rustc_intrinsic]
-#[rustc_nounwind]
-#[rustc_diagnostic_item = "intrinsics_unaligned_volatile_store"]
-pub unsafe fn unaligned_volatile_store<T>(dst: *mut T, val: T);
+intrinsic_dispatch_on_type! {
+    /// Returns the square root of a floating-point value.
+    ///
+    /// The stabilized versions of this intrinsic are available on the float primitives via the
+    /// `sqrt` method. For example, [`f32::sqrt`](../../std/primitive.f32.html#method.sqrt).
+    #[rustc_nounwind]
+    #[rustc_intrinsic]
+    pub fn sqrt<T: bounds::FloatPrimitive>(x: T) -> T;
 
-/// Returns the square root of an `f16`
-///
-/// The stabilized version of this intrinsic is
-/// [`f16::sqrt`](../../std/primitive.f16.html#method.sqrt)
-#[inline]
-#[rustc_intrinsic]
-#[rustc_nounwind]
-pub fn sqrtf16(x: f16) -> f16 {
-    sqrtf32(x as f32) as f16
+    f16 => { libm::sqrtf16(x) }
+    f32 => { libm::sqrtf(x) }
+    f64 => { libm::sqrt(x) }
+    f128 => { libm::sqrtf128(x) }
 }
-/// Returns the square root of an `f32`
-///
-/// The stabilized version of this intrinsic is
-/// [`f32::sqrt`](../../std/primitive.f32.html#method.sqrt)
-#[rustc_intrinsic]
-#[rustc_nounwind]
-pub fn sqrtf32(x: f32) -> f32;
-/// Returns the square root of an `f64`
-///
-/// The stabilized version of this intrinsic is
-/// [`f64::sqrt`](../../std/primitive.f64.html#method.sqrt)
-#[rustc_intrinsic]
-#[rustc_nounwind]
-pub fn sqrtf64(x: f64) -> f64;
-/// Returns the square root of an `f128`
-///
-/// The stabilized version of this intrinsic is
-/// [`f128::sqrt`](../../std/primitive.f128.html#method.sqrt)
-#[rustc_intrinsic]
-#[rustc_nounwind]
-pub fn sqrtf128(x: f128) -> f128;
 
-/// Raises an `f16` to an integer power.
-///
-/// The stabilized version of this intrinsic is
-/// [`f16::powi`](../../std/primitive.f16.html#method.powi)
-#[inline]
-#[rustc_intrinsic]
-#[rustc_nounwind]
-pub fn powif16(a: f16, x: i32) -> f16 {
-    powif32(a as f32, x) as f16
-}
-/// Raises an `f32` to an integer power.
-///
-/// The stabilized version of this intrinsic is
-/// [`f32::powi`](../../std/primitive.f32.html#method.powi)
-#[rustc_intrinsic]
-#[rustc_nounwind]
-pub fn powif32(a: f32, x: i32) -> f32;
-/// Raises an `f64` to an integer power.
-///
-/// The stabilized version of this intrinsic is
-/// [`f64::powi`](../../std/primitive.f64.html#method.powi)
-#[rustc_intrinsic]
-#[rustc_nounwind]
-pub fn powif64(a: f64, x: i32) -> f64;
-/// Raises an `f128` to an integer power.
-///
-/// The stabilized version of this intrinsic is
-/// [`f128::powi`](../../std/primitive.f128.html#method.powi)
-#[rustc_intrinsic]
-#[rustc_nounwind]
-pub fn powif128(a: f128, x: i32) -> f128;
+intrinsic_dispatch_on_type! {
+    /// Raises a floating-point value to an integer power.
+    ///
+    /// The stabilized versions of this intrinsic are available on the float primitives via the
+    /// `powi` method. For example, [`f32::powi`](../../std/primitive.f32.html#method.powi).
+    #[rustc_nounwind]
+    #[inline]
+    #[rustc_intrinsic]
+    pub fn powi<T: bounds::FloatPrimitive>(a: T, x: i32) -> T;
 
-/// Returns the sine of an `f16`.
-///
-/// The stabilized version of this intrinsic is
-/// [`f16::sin`](../../std/primitive.f16.html#method.sin)
-#[inline]
-#[rustc_intrinsic]
-#[rustc_nounwind]
-pub fn sinf16(x: f16) -> f16 {
-    sinf32(x as f32) as f16
+    f16 => { powi(a as f32, x) as f16 }
+    f32 => { libm::__powisf2(a, x) }
+    f64 => { libm::__powidf2(a, x) }
+    f128 => { libm::__powitf2(a, x) }
 }
-/// Returns the sine of an `f32`.
-///
-/// The stabilized version of this intrinsic is
-/// [`f32::sin`](../../std/primitive.f32.html#method.sin)
-#[inline]
-#[rustc_intrinsic]
-#[rustc_nounwind]
-pub fn sinf32(x: f32) -> f32 {
-    cfg_select! {
-        all(target_env = "msvc", target_arch = "x86") => sinf64(x as f64) as f32,
-        _ => libm::likely_available::sinf(x),
+
+intrinsic_dispatch_on_type! {
+    /// Returns the sine of a floating-point value.
+    ///
+    /// The stabilized versions of this intrinsic are available on the float primitives via the
+    /// `sin` method. For example, [`f32::sin`](../../std/primitive.f32.html#method.sin).
+    #[rustc_nounwind]
+    #[inline]
+    #[rustc_intrinsic]
+    pub fn sin<T: bounds::FloatPrimitive>(x: T) -> T;
+
+    f16 => { sin(x as f32) as f16 }
+    f32 => {
+        cfg_select! {
+            all(target_env = "msvc", target_arch = "x86") => sin(x as f64) as f32,
+            _ => libm::likely_available::sinf(x),
+        }
     }
-}
-/// Returns the sine of an `f64`.
-///
-/// The stabilized version of this intrinsic is
-/// [`f64::sin`](../../std/primitive.f64.html#method.sin)
-#[inline]
-#[rustc_intrinsic]
-#[rustc_nounwind]
-pub fn sinf64(x: f64) -> f64 {
-    libm::likely_available::sin(x)
-}
-/// Returns the sine of an `f128`.
-///
-/// The stabilized version of this intrinsic is
-/// [`f128::sin`](../../std/primitive.f128.html#method.sin)
-#[inline]
-#[rustc_intrinsic]
-#[rustc_nounwind]
-pub fn sinf128(x: f128) -> f128 {
-    libm::maybe_available::sinf128(x)
+    f64 => { libm::likely_available::sin(x) }
+    f128 => { libm::maybe_available::sinf128(x) }
 }
 
-/// Returns the cosine of an `f16`.
-///
-/// The stabilized version of this intrinsic is
-/// [`f16::cos`](../../std/primitive.f16.html#method.cos)
-#[inline]
-#[rustc_intrinsic]
-#[rustc_nounwind]
-pub fn cosf16(x: f16) -> f16 {
-    cosf32(x as f32) as f16
-}
-/// Returns the cosine of an `f32`.
-///
-/// The stabilized version of this intrinsic is
-/// [`f32::cos`](../../std/primitive.f32.html#method.cos)
-#[inline]
-#[rustc_intrinsic]
-#[rustc_nounwind]
-pub fn cosf32(x: f32) -> f32 {
-    cfg_select! {
-        all(target_env = "msvc", target_arch = "x86") => cosf64(x as f64) as f32,
-        _ => libm::likely_available::cosf(x),
+intrinsic_dispatch_on_type! {
+    /// Returns the cosine of a floating-point value.
+    ///
+    /// The stabilized versions of this intrinsic are available on the float primitives via the
+    /// `cos` method. For example, [`f32::cos`](../../std/primitive.f32.html#method.cos).
+    #[rustc_nounwind]
+    #[inline]
+    #[rustc_intrinsic]
+    pub fn cos<T: bounds::FloatPrimitive>(x: T) -> T;
+
+    f16 => { cos(x as f32) as f16 }
+    f32 => {
+        cfg_select! {
+            all(target_env = "msvc", target_arch = "x86") => cos(x as f64) as f32,
+            _ => libm::likely_available::cosf(x),
+        }
     }
-}
-/// Returns the cosine of an `f64`.
-///
-/// The stabilized version of this intrinsic is
-/// [`f64::cos`](../../std/primitive.f64.html#method.cos)
-#[inline]
-#[rustc_intrinsic]
-#[rustc_nounwind]
-pub fn cosf64(x: f64) -> f64 {
-    libm::likely_available::cos(x)
-}
-/// Returns the cosine of an `f128`.
-///
-/// The stabilized version of this intrinsic is
-/// [`f128::cos`](../../std/primitive.f128.html#method.cos)
-#[inline]
-#[rustc_intrinsic]
-#[rustc_nounwind]
-pub fn cosf128(x: f128) -> f128 {
-    libm::maybe_available::cosf128(x)
+    f64 => { libm::likely_available::cos(x) }
+    f128 => { libm::maybe_available::cosf128(x) }
 }
 
-/// Raises an `f16` to an `f16` power.
-///
-/// The stabilized version of this intrinsic is
-/// [`f16::powf`](../../std/primitive.f16.html#method.powf)
-#[inline]
-#[rustc_intrinsic]
-#[rustc_nounwind]
-pub fn powf16(a: f16, x: f16) -> f16 {
-    powf32(a as f32, x as f32) as f16
-}
-/// Raises an `f32` to an `f32` power.
-///
-/// The stabilized version of this intrinsic is
-/// [`f32::powf`](../../std/primitive.f32.html#method.powf)
-#[inline]
-#[rustc_intrinsic]
-#[rustc_nounwind]
-pub fn powf32(a: f32, x: f32) -> f32 {
-    cfg_select! {
-        all(target_env = "msvc", target_arch = "x86") => powf64(a as f64, x as f64) as f32,
-        _ => libm::likely_available::powf(a, x),
+intrinsic_dispatch_on_type! {
+    /// Raises a floating-point value to a power of the same type.
+    ///
+    /// The stabilized versions of this intrinsic are available on the float primitives via the
+    /// `powf` method. For example, [`f32::powf`](../../std/primitive.f32.html#method.powf).
+    #[rustc_nounwind]
+    #[inline]
+    #[rustc_intrinsic]
+    pub fn powf<T: bounds::FloatPrimitive>(a: T, x: T) -> T;
+
+    f16 => { powf(a as f32, x as f32) as f16 }
+    f32 => {
+        cfg_select! {
+            all(target_env = "msvc", target_arch = "x86") => powf(a as f64, x as f64) as f32,
+            _ => libm::likely_available::powf(a, x),
+        }
     }
-}
-/// Raises an `f64` to an `f64` power.
-///
-/// The stabilized version of this intrinsic is
-/// [`f64::powf`](../../std/primitive.f64.html#method.powf)
-#[inline]
-#[rustc_intrinsic]
-#[rustc_nounwind]
-pub fn powf64(a: f64, x: f64) -> f64 {
-    libm::likely_available::pow(a, x)
-}
-/// Raises an `f128` to an `f128` power.
-///
-/// The stabilized version of this intrinsic is
-/// [`f128::powf`](../../std/primitive.f128.html#method.powf)
-#[inline]
-#[rustc_intrinsic]
-#[rustc_nounwind]
-pub fn powf128(a: f128, x: f128) -> f128 {
-    libm::maybe_available::powf128(a, x)
+    f64 => { libm::likely_available::pow(a, x) }
+    f128 => { libm::maybe_available::powf128(a, x) }
 }
 
-/// Returns the exponential of an `f16`.
-///
-/// The stabilized version of this intrinsic is
-/// [`f16::exp`](../../std/primitive.f16.html#method.exp)
-#[inline]
-#[rustc_intrinsic]
-#[rustc_nounwind]
-pub fn expf16(x: f16) -> f16 {
-    expf32(x as f32) as f16
-}
-/// Returns the exponential of an `f32`.
-///
-/// The stabilized version of this intrinsic is
-/// [`f32::exp`](../../std/primitive.f32.html#method.exp)
-#[inline]
-#[rustc_intrinsic]
-#[rustc_nounwind]
-pub fn expf32(x: f32) -> f32 {
-    cfg_select! {
-        all(target_env = "msvc", target_arch = "x86") => expf64(x as f64) as f32,
-        _ => libm::likely_available::expf(x),
+intrinsic_dispatch_on_type! {
+    /// Returns the exponential of a floating-point value.
+    ///
+    /// The stabilized versions of this intrinsic are available on the float primitives via the
+    /// `exp` method. For example, [`f32::exp`](../../std/primitive.f32.html#method.exp).
+    #[rustc_nounwind]
+    #[inline]
+    #[rustc_intrinsic]
+    pub fn exp<T: bounds::FloatPrimitive>(x: T) -> T;
+
+    f16 => { exp(x as f32) as f16 }
+    f32 => {
+        cfg_select! {
+            all(target_env = "msvc", target_arch = "x86") => exp(x as f64) as f32,
+            _ => libm::likely_available::expf(x),
+        }
     }
-}
-/// Returns the exponential of an `f64`.
-///
-/// The stabilized version of this intrinsic is
-/// [`f64::exp`](../../std/primitive.f64.html#method.exp)
-#[inline]
-#[rustc_intrinsic]
-#[rustc_nounwind]
-pub fn expf64(x: f64) -> f64 {
-    libm::likely_available::exp(x)
-}
-/// Returns the exponential of an `f128`.
-///
-/// The stabilized version of this intrinsic is
-/// [`f128::exp`](../../std/primitive.f128.html#method.exp)
-#[inline]
-#[rustc_intrinsic]
-#[rustc_nounwind]
-pub fn expf128(x: f128) -> f128 {
-    libm::maybe_available::expf128(x)
+    f64 => { libm::likely_available::exp(x) }
+    f128 => { libm::maybe_available::expf128(x) }
 }
 
-/// Returns 2 raised to the power of an `f16`.
-///
-/// The stabilized version of this intrinsic is
-/// [`f16::exp2`](../../std/primitive.f16.html#method.exp2)
-#[inline]
-#[rustc_intrinsic]
-#[rustc_nounwind]
-pub fn exp2f16(x: f16) -> f16 {
-    exp2f32(x as f32) as f16
-}
-/// Returns 2 raised to the power of an `f32`.
-///
-/// The stabilized version of this intrinsic is
-/// [`f32::exp2`](../../std/primitive.f32.html#method.exp2)
-#[inline]
-#[rustc_intrinsic]
-#[rustc_nounwind]
-pub fn exp2f32(x: f32) -> f32 {
-    cfg_select! {
-        all(target_env = "msvc", target_arch = "x86") => exp2f64(x as f64) as f32,
-        _ => libm::likely_available::exp2f(x),
+intrinsic_dispatch_on_type! {
+    /// Returns 2 raised to the power of a floating-point value.
+    ///
+    /// The stabilized versions of this intrinsic are available on the float primitives via the
+    /// `exp2` method. For example, [`f32::exp2`](../../std/primitive.f32.html#method.exp2).
+    #[rustc_nounwind]
+    #[inline]
+    #[rustc_intrinsic]
+    pub fn exp2<T: bounds::FloatPrimitive>(x: T) -> T;
+
+    f16 => { exp2(x as f32) as f16 }
+    f32 => {
+        cfg_select! {
+            all(target_env = "msvc", target_arch = "x86") => exp2(x as f64) as f32,
+            _ => libm::likely_available::exp2f(x),
+        }
     }
-}
-/// Returns 2 raised to the power of an `f64`.
-///
-/// The stabilized version of this intrinsic is
-/// [`f64::exp2`](../../std/primitive.f64.html#method.exp2)
-#[inline]
-#[rustc_intrinsic]
-#[rustc_nounwind]
-pub fn exp2f64(x: f64) -> f64 {
-    libm::likely_available::exp2(x)
-}
-/// Returns 2 raised to the power of an `f128`.
-///
-/// The stabilized version of this intrinsic is
-/// [`f128::exp2`](../../std/primitive.f128.html#method.exp2)
-#[inline]
-#[rustc_intrinsic]
-#[rustc_nounwind]
-pub fn exp2f128(x: f128) -> f128 {
-    libm::maybe_available::exp2f128(x)
+    f64 => { libm::likely_available::exp2(x) }
+    f128 => { libm::maybe_available::exp2f128(x) }
 }
 
-/// Returns the natural logarithm of an `f16`.
-///
-/// The stabilized version of this intrinsic is
-/// [`f16::ln`](../../std/primitive.f16.html#method.ln)
-#[inline]
-#[rustc_intrinsic]
-#[rustc_nounwind]
-pub fn logf16(x: f16) -> f16 {
-    logf32(x as f32) as f16
-}
-/// Returns the natural logarithm of an `f32`.
-///
-/// The stabilized version of this intrinsic is
-/// [`f32::ln`](../../std/primitive.f32.html#method.ln)
-#[inline]
-#[rustc_intrinsic]
-#[rustc_nounwind]
-pub fn logf32(x: f32) -> f32 {
-    cfg_select! {
-        all(target_env = "msvc", target_arch = "x86") => logf64(x as f64) as f32,
-        _ => libm::likely_available::logf(x),
+intrinsic_dispatch_on_type! {
+    /// Returns the natural logarithm of a floating-point value.
+    ///
+    /// The stabilized versions of this intrinsic are available on the float primitives via the
+    /// `ln` method. For example, [`f32::ln`](../../std/primitive.f32.html#method.ln).
+    #[rustc_nounwind]
+    #[inline]
+    #[rustc_intrinsic]
+    pub fn log<T: bounds::FloatPrimitive>(x: T) -> T;
+
+    f16 => { log(x as f32) as f16 }
+    f32 => {
+        cfg_select! {
+            all(target_env = "msvc", target_arch = "x86") => log(x as f64) as f32,
+            _ => libm::likely_available::logf(x),
+        }
     }
-}
-/// Returns the natural logarithm of an `f64`.
-///
-/// The stabilized version of this intrinsic is
-/// [`f64::ln`](../../std/primitive.f64.html#method.ln)
-#[inline]
-#[rustc_intrinsic]
-#[rustc_nounwind]
-pub fn logf64(x: f64) -> f64 {
-    libm::likely_available::log(x)
-}
-/// Returns the natural logarithm of an `f128`.
-///
-/// The stabilized version of this intrinsic is
-/// [`f128::ln`](../../std/primitive.f128.html#method.ln)
-#[inline]
-#[rustc_intrinsic]
-#[rustc_nounwind]
-pub fn logf128(x: f128) -> f128 {
-    libm::maybe_available::logf128(x)
+    f64 => { libm::likely_available::log(x) }
+    f128 => { libm::maybe_available::logf128(x) }
 }
 
-/// Returns the base 10 logarithm of an `f16`.
-///
-/// The stabilized version of this intrinsic is
-/// [`f16::log10`](../../std/primitive.f16.html#method.log10)
-#[inline]
-#[rustc_intrinsic]
-#[rustc_nounwind]
-pub fn log10f16(x: f16) -> f16 {
-    log10f32(x as f32) as f16
-}
-/// Returns the base 10 logarithm of an `f32`.
-///
-/// The stabilized version of this intrinsic is
-/// [`f32::log10`](../../std/primitive.f32.html#method.log10)
-#[inline]
-#[rustc_intrinsic]
-#[rustc_nounwind]
-pub fn log10f32(x: f32) -> f32 {
-    cfg_select! {
-        all(target_env = "msvc", target_arch = "x86") => log10f64(x as f64) as f32,
-        _ => libm::likely_available::log10f(x),
+intrinsic_dispatch_on_type! {
+    /// Returns the base 10 logarithm of a floating-point value.
+    ///
+    /// The stabilized versions of this intrinsic are available on the float primitives via the
+    /// `log10` method. For example, [`f32::log10`](../../std/primitive.f32.html#method.log10).
+    #[rustc_nounwind]
+    #[inline]
+    #[rustc_intrinsic]
+    pub fn log10<T: bounds::FloatPrimitive>(x: T) -> T;
+
+    f16 => { log10(x as f32) as f16 }
+    f32 => {
+        cfg_select! {
+            all(target_env = "msvc", target_arch = "x86") => log10(x as f64) as f32,
+            _ => libm::likely_available::log10f(x),
+        }
     }
-}
-/// Returns the base 10 logarithm of an `f64`.
-///
-/// The stabilized version of this intrinsic is
-/// [`f64::log10`](../../std/primitive.f64.html#method.log10)
-#[inline]
-#[rustc_intrinsic]
-#[rustc_nounwind]
-pub fn log10f64(x: f64) -> f64 {
-    libm::likely_available::log10(x)
-}
-/// Returns the base 10 logarithm of an `f128`.
-///
-/// The stabilized version of this intrinsic is
-/// [`f128::log10`](../../std/primitive.f128.html#method.log10)
-#[inline]
-#[rustc_intrinsic]
-#[rustc_nounwind]
-pub fn log10f128(x: f128) -> f128 {
-    libm::maybe_available::log10f128(x)
+    f64 => { libm::likely_available::log10(x) }
+    f128 => { libm::maybe_available::log10f128(x) }
 }
 
-/// Returns the base 2 logarithm of an `f16`.
-///
-/// The stabilized version of this intrinsic is
-/// [`f16::log2`](../../std/primitive.f16.html#method.log2)
-#[inline]
-#[rustc_intrinsic]
-#[rustc_nounwind]
-pub fn log2f16(x: f16) -> f16 {
-    log2f32(x as f32) as f16
-}
-/// Returns the base 2 logarithm of an `f32`.
-///
-/// The stabilized version of this intrinsic is
-/// [`f32::log2`](../../std/primitive.f32.html#method.log2)
-#[inline]
-#[rustc_intrinsic]
-#[rustc_nounwind]
-pub fn log2f32(x: f32) -> f32 {
-    cfg_select! {
-        all(target_env = "msvc", target_arch = "x86") => log2f64(x as f64) as f32,
-        _ => libm::likely_available::log2f(x),
+intrinsic_dispatch_on_type! {
+    /// Returns the base 2 logarithm of a floating-point value.
+    ///
+    /// The stabilized versions of this intrinsic are available on the float primitives via the
+    /// `log2` method. For example, [`f32::log2`](../../std/primitive.f32.html#method.log2).
+    #[rustc_nounwind]
+    #[inline]
+    #[rustc_intrinsic]
+    pub fn log2<T: bounds::FloatPrimitive>(x: T) -> T;
+
+    f16 => { log2(x as f32) as f16 }
+    f32 => {
+        cfg_select! {
+            all(target_env = "msvc", target_arch = "x86") => log2(x as f64) as f32,
+            _ => libm::likely_available::log2f(x),
+        }
     }
-}
-/// Returns the base 2 logarithm of an `f64`.
-///
-/// The stabilized version of this intrinsic is
-/// [`f64::log2`](../../std/primitive.f64.html#method.log2)
-#[inline]
-#[rustc_intrinsic]
-#[rustc_nounwind]
-pub fn log2f64(x: f64) -> f64 {
-    libm::likely_available::log2(x)
-}
-/// Returns the base 2 logarithm of an `f128`.
-///
-/// The stabilized version of this intrinsic is
-/// [`f128::log2`](../../std/primitive.f128.html#method.log2)
-#[inline]
-#[rustc_intrinsic]
-#[rustc_nounwind]
-pub fn log2f128(x: f128) -> f128 {
-    libm::maybe_available::log2f128(x)
+    f64 => { libm::likely_available::log2(x) }
+    f128 => { libm::maybe_available::log2f128(x) }
 }
 
-/// Returns `a * b + c` without rounding the intermediate result for `f16` values.
-///
-/// The stabilized version of this intrinsic is
-/// [`f16::mul_add`](../../std/primitive.f16.html#method.mul_add)
-#[rustc_intrinsic_const_stable_indirect]
-#[inline]
-#[rustc_intrinsic]
-#[rustc_nounwind]
-pub const fn fmaf16(a: f16, b: f16, c: f16) -> f16 {
-    // NOTE: f32 does not have sufficient precision, so use f64 instead.
-    // see also https://github.com/llvm/llvm-project/issues/128450#issuecomment-2727540179.
-    fmaf64(a as f64, b as f64, c as f64) as f16
-}
-/// Returns `a * b + c` without rounding the intermediate result for `f32` values.
-///
-/// The stabilized version of this intrinsic is
-/// [`f32::mul_add`](../../std/primitive.f32.html#method.mul_add)
-#[rustc_intrinsic_const_stable_indirect]
-#[rustc_intrinsic]
-#[rustc_nounwind]
-pub const fn fmaf32(a: f32, b: f32, c: f32) -> f32;
-/// Returns `a * b + c` without rounding the intermediate result for `f64` values.
-///
-/// The stabilized version of this intrinsic is
-/// [`f64::mul_add`](../../std/primitive.f64.html#method.mul_add)
-#[rustc_intrinsic_const_stable_indirect]
-#[rustc_intrinsic]
-#[rustc_nounwind]
-pub const fn fmaf64(a: f64, b: f64, c: f64) -> f64;
-/// Returns `a * b + c` without rounding the intermediate result for `f128` values.
-///
-/// The stabilized version of this intrinsic is
-/// [`f128::mul_add`](../../std/primitive.f128.html#method.mul_add)
-#[rustc_intrinsic_const_stable_indirect]
-#[rustc_intrinsic]
-#[rustc_nounwind]
-pub const fn fmaf128(a: f128, b: f128, c: f128) -> f128;
+intrinsic_dispatch_on_type! {
+    /// Returns `a * b + c` without rounding the intermediate result.
+    ///
+    /// The stabilized versions of this intrinsic are available on the float primitives via the
+    /// `mul_add` method. For example,
+    /// [`f32::mul_add`](../../std/primitive.f32.html#method.mul_add).
+    #[rustc_nounwind]
+    #[inline]
+    #[rustc_intrinsic_const_stable_indirect]
+    #[rustc_intrinsic]
+    // The fallback bodies call into `libm`, which is not available at compile time. This is fine
+    // because const-eval implements this intrinsic itself and never runs the fallback body.
+    #[rustc_do_not_const_check]
+    pub const fn fma<T: bounds::FloatPrimitive>(a: T, b: T, c: T) -> T;
 
-/// Returns `a * b + c` for `f16` values, non-deterministically executing
-/// either a fused multiply-add or two operations with rounding of the
-/// intermediate result.
+    f16 => { libm::fmaf16(a, b, c) }
+    f32 => { libm::fmaf(a, b, c) }
+    f64 => { libm::fma(a, b, c) }
+    f128 => { libm::fmaf128(a, b, c) }
+}
+
+intrinsic_dispatch_on_type! {
+    /// Calculates `x * 2.0^exp` efficiently.
+    ///
+    /// The public versions of this intrinsic are available on the float primitives via the
+    /// `scalbn` method. For example, [`f32::scalbn`](../../std/primitive.f32.html#method.scalbn).
+    #[rustc_nounwind]
+    #[inline]
+    #[rustc_intrinsic]
+    // The fallback bodies call into `libm`, which is not available at compile time. This is fine
+    // because const-eval implements this intrinsic itself and never runs the fallback body.
+    #[rustc_do_not_const_check]
+    pub const fn scalbn<T: bounds::FloatPrimitive>(x: T, exp: i32) -> T;
+
+    f16 => { libm::scalbnf16(x, exp) }
+    f32 => { libm::scalbnf(x, exp) }
+    f64 => { libm::scalbn(x, exp) }
+    f128 => { libm::scalbnf128(x, exp) }
+}
+
+intrinsic_dispatch_on_type! {
+    /// Extracts the unbiased exponent of the input value, ignoring the sign.
+    ///
+    /// When the input is an infinity, the result is [`i32::MAX`].
+    /// The intrinsic may not be called on a zero or NaN.
+    ///
+    /// The public versions of this intrinsic are available on the float primitives via the
+    /// `ilogb` method. For example, [`f32::ilogb`](../../std/primitive.f32.html#method.ilogb).
+    ///
+    /// # Safety
+    ///
+    /// Behavior is undefined when the input is zero or NaN.
+    #[rustc_nounwind]
+    #[inline]
+    #[rustc_intrinsic]
+    // The fallback bodies call into `libm`, which is not available at compile time. This is fine
+    // because const-eval implements this intrinsic itself and never runs the fallback body.
+    // libm requirements ensure the correct result for infinities.
+    // libm implementations differ on zero and NaN, but the intrinsic may not be called for such
+    // inputs anyway.
+    #[rustc_do_not_const_check]
+    pub const unsafe fn ilogb<T: bounds::FloatPrimitive>(x: T) -> i32;
+
+    f16 => { libm::ilogbf16(x) }
+    f32 => { libm::ilogbf(x) }
+    f64 => { libm::ilogb(x) }
+    f128 => { libm::ilogbf128(x) }
+}
+
+/// Returns `a * b + c`, non-deterministically executing either a fused multiply-add or two
+/// operations with rounding of the intermediate result.
 ///
 /// The operation is fused if the code generator determines that target
 /// instruction set has support for a fused operation, and that the fused
@@ -1505,247 +1545,121 @@ pub const fn fmaf128(a: f128, b: f128, c: f128) -> f128;
 /// and add instructions. It is unspecified whether or not a fused operation
 /// is selected, and that may depend on optimization level and context, for
 /// example.
-#[inline]
-#[rustc_intrinsic]
-#[rustc_nounwind]
-pub const fn fmuladdf16(a: f16, b: f16, c: f16) -> f16 {
-    a * b + c
-}
-/// Returns `a * b + c` for `f32` values, non-deterministically executing
-/// either a fused multiply-add or two operations with rounding of the
-/// intermediate result.
 ///
-/// The operation is fused if the code generator determines that target
-/// instruction set has support for a fused operation, and that the fused
-/// operation is more efficient than the equivalent, separate pair of mul
-/// and add instructions. It is unspecified whether or not a fused operation
-/// is selected, and that may depend on optimization level and context, for
-/// example.
+/// The stabilized versions of this intrinsic are available on the float primitives via the
+/// `mul_add_relaxed` method. For example,
+/// [`f32::mul_add_relaxed`](../../std/primitive.f32.html#method.mul_add_relaxed).
 #[inline]
+#[rustc_intrinsic_const_stable_indirect]
 #[rustc_intrinsic]
 #[rustc_nounwind]
-pub const fn fmuladdf32(a: f32, b: f32, c: f32) -> f32 {
-    a * b + c
-}
-/// Returns `a * b + c` for `f64` values, non-deterministically executing
-/// either a fused multiply-add or two operations with rounding of the
-/// intermediate result.
-///
-/// The operation is fused if the code generator determines that target
-/// instruction set has support for a fused operation, and that the fused
-/// operation is more efficient than the equivalent, separate pair of mul
-/// and add instructions. It is unspecified whether or not a fused operation
-/// is selected, and that may depend on optimization level and context, for
-/// example.
-#[inline]
-#[rustc_intrinsic]
-#[rustc_nounwind]
-pub const fn fmuladdf64(a: f64, b: f64, c: f64) -> f64 {
-    a * b + c
-}
-/// Returns `a * b + c` for `f128` values, non-deterministically executing
-/// either a fused multiply-add or two operations with rounding of the
-/// intermediate result.
-///
-/// The operation is fused if the code generator determines that target
-/// instruction set has support for a fused operation, and that the fused
-/// operation is more efficient than the equivalent, separate pair of mul
-/// and add instructions. It is unspecified whether or not a fused operation
-/// is selected, and that may depend on optimization level and context, for
-/// example.
-#[inline]
-#[rustc_intrinsic]
-#[rustc_nounwind]
-pub const fn fmuladdf128(a: f128, b: f128, c: f128) -> f128 {
+#[rustc_do_not_const_check]
+pub const fn fmuladd<T: bounds::FloatPrimitive>(a: T, b: T, c: T) -> T {
     a * b + c
 }
 
-/// Returns the largest integer less than or equal to an `f16`.
-///
-/// The stabilized version of this intrinsic is
-/// [`f16::floor`](../../std/primitive.f16.html#method.floor)
-#[rustc_intrinsic_const_stable_indirect]
-#[inline]
-#[rustc_intrinsic]
-#[rustc_nounwind]
-pub const fn floorf16(x: f16) -> f16 {
-    floorf32(x as f32) as f16
-}
-/// Returns the largest integer less than or equal to an `f32`.
-///
-/// The stabilized version of this intrinsic is
-/// [`f32::floor`](../../std/primitive.f32.html#method.floor)
-#[rustc_intrinsic_const_stable_indirect]
-#[rustc_intrinsic]
-#[rustc_nounwind]
-pub const fn floorf32(x: f32) -> f32;
-/// Returns the largest integer less than or equal to an `f64`.
-///
-/// The stabilized version of this intrinsic is
-/// [`f64::floor`](../../std/primitive.f64.html#method.floor)
-#[rustc_intrinsic_const_stable_indirect]
-#[rustc_intrinsic]
-#[rustc_nounwind]
-pub const fn floorf64(x: f64) -> f64;
-/// Returns the largest integer less than or equal to an `f128`.
-///
-/// The stabilized version of this intrinsic is
-/// [`f128::floor`](../../std/primitive.f128.html#method.floor)
-#[rustc_intrinsic_const_stable_indirect]
-#[rustc_intrinsic]
-#[rustc_nounwind]
-pub const fn floorf128(x: f128) -> f128;
+intrinsic_dispatch_on_type! {
+    /// Returns the largest integer less than or equal to a floating-point value.
+    ///
+    /// The stabilized versions of this intrinsic are available on the float primitives via the
+    /// `floor` method. For example, [`f32::floor`](../../std/primitive.f32.html#method.floor).
+    #[rustc_nounwind]
+    #[inline]
+    #[rustc_intrinsic_const_stable_indirect]
+    #[rustc_intrinsic]
+    // The fallback bodies call into `libm`, which is not available at compile time. This is fine
+    // because const-eval implements this intrinsic itself and never runs the fallback body.
+    #[rustc_do_not_const_check]
+    pub const fn floor<T: bounds::FloatPrimitive>(x: T) -> T;
 
-/// Returns the smallest integer greater than or equal to an `f16`.
-///
-/// The stabilized version of this intrinsic is
-/// [`f16::ceil`](../../std/primitive.f16.html#method.ceil)
-#[rustc_intrinsic_const_stable_indirect]
-#[inline]
-#[rustc_intrinsic]
-#[rustc_nounwind]
-pub const fn ceilf16(x: f16) -> f16 {
-    ceilf32(x as f32) as f16
-}
-/// Returns the smallest integer greater than or equal to an `f32`.
-///
-/// The stabilized version of this intrinsic is
-/// [`f32::ceil`](../../std/primitive.f32.html#method.ceil)
-#[rustc_intrinsic_const_stable_indirect]
-#[rustc_intrinsic]
-#[rustc_nounwind]
-pub const fn ceilf32(x: f32) -> f32;
-/// Returns the smallest integer greater than or equal to an `f64`.
-///
-/// The stabilized version of this intrinsic is
-/// [`f64::ceil`](../../std/primitive.f64.html#method.ceil)
-#[rustc_intrinsic_const_stable_indirect]
-#[rustc_intrinsic]
-#[rustc_nounwind]
-pub const fn ceilf64(x: f64) -> f64;
-/// Returns the smallest integer greater than or equal to an `f128`.
-///
-/// The stabilized version of this intrinsic is
-/// [`f128::ceil`](../../std/primitive.f128.html#method.ceil)
-#[rustc_intrinsic_const_stable_indirect]
-#[rustc_intrinsic]
-#[rustc_nounwind]
-pub const fn ceilf128(x: f128) -> f128;
-
-/// Returns the integer part of an `f16`.
-///
-/// The stabilized version of this intrinsic is
-/// [`f16::trunc`](../../std/primitive.f16.html#method.trunc)
-#[rustc_intrinsic_const_stable_indirect]
-#[inline]
-#[rustc_intrinsic]
-#[rustc_nounwind]
-pub const fn truncf16(x: f16) -> f16 {
-    truncf32(x as f32) as f16
-}
-/// Returns the integer part of an `f32`.
-///
-/// The stabilized version of this intrinsic is
-/// [`f32::trunc`](../../std/primitive.f32.html#method.trunc)
-#[rustc_intrinsic_const_stable_indirect]
-#[rustc_intrinsic]
-#[rustc_nounwind]
-pub const fn truncf32(x: f32) -> f32;
-/// Returns the integer part of an `f64`.
-///
-/// The stabilized version of this intrinsic is
-/// [`f64::trunc`](../../std/primitive.f64.html#method.trunc)
-#[rustc_intrinsic_const_stable_indirect]
-#[rustc_intrinsic]
-#[rustc_nounwind]
-pub const fn truncf64(x: f64) -> f64;
-/// Returns the integer part of an `f128`.
-///
-/// The stabilized version of this intrinsic is
-/// [`f128::trunc`](../../std/primitive.f128.html#method.trunc)
-#[rustc_intrinsic_const_stable_indirect]
-#[rustc_intrinsic]
-#[rustc_nounwind]
-pub const fn truncf128(x: f128) -> f128;
-
-/// Returns the nearest integer to an `f16`. Rounds half-way cases to the number with an even
-/// least significant digit.
-///
-/// The stabilized version of this intrinsic is
-/// [`f16::round_ties_even`](../../std/primitive.f16.html#method.round_ties_even)
-#[rustc_intrinsic_const_stable_indirect]
-#[inline]
-#[rustc_intrinsic]
-#[rustc_nounwind]
-pub const fn round_ties_even_f16(x: f16) -> f16 {
-    round_ties_even_f32(x as f32) as f16
+    f16 => { libm::floorf16(x) }
+    f32 => { libm::floorf(x) }
+    f64 => { libm::floor(x) }
+    f128 => { libm::floorf128(x) }
 }
 
-/// Returns the nearest integer to an `f32`. Rounds half-way cases to the number with an even
-/// least significant digit.
-///
-/// The stabilized version of this intrinsic is
-/// [`f32::round_ties_even`](../../std/primitive.f32.html#method.round_ties_even)
-#[rustc_intrinsic_const_stable_indirect]
-#[rustc_intrinsic]
-#[rustc_nounwind]
-pub const fn round_ties_even_f32(x: f32) -> f32;
+intrinsic_dispatch_on_type! {
+    /// Returns the smallest integer greater than or equal to a floating-point value.
+    ///
+    /// The stabilized versions of this intrinsic are available on the float primitives via the
+    /// `ceil` method. For example, [`f32::ceil`](../../std/primitive.f32.html#method.ceil).
+    #[rustc_nounwind]
+    #[inline]
+    #[rustc_intrinsic_const_stable_indirect]
+    #[rustc_intrinsic]
+    // The fallback bodies call into `libm`, which is not available at compile time. This is fine
+    // because const-eval implements this intrinsic itself and never runs the fallback body.
+    #[rustc_do_not_const_check]
+    pub const fn ceil<T: bounds::FloatPrimitive>(x: T) -> T;
 
-/// Returns the nearest integer to an `f64`. Rounds half-way cases to the number with an even
-/// least significant digit.
-///
-/// The stabilized version of this intrinsic is
-/// [`f64::round_ties_even`](../../std/primitive.f64.html#method.round_ties_even)
-#[rustc_intrinsic_const_stable_indirect]
-#[rustc_intrinsic]
-#[rustc_nounwind]
-pub const fn round_ties_even_f64(x: f64) -> f64;
-
-/// Returns the nearest integer to an `f128`. Rounds half-way cases to the number with an even
-/// least significant digit.
-///
-/// The stabilized version of this intrinsic is
-/// [`f128::round_ties_even`](../../std/primitive.f128.html#method.round_ties_even)
-#[rustc_intrinsic_const_stable_indirect]
-#[rustc_intrinsic]
-#[rustc_nounwind]
-pub const fn round_ties_even_f128(x: f128) -> f128;
-
-/// Returns the nearest integer to an `f16`. Rounds half-way cases away from zero.
-///
-/// The stabilized version of this intrinsic is
-/// [`f16::round`](../../std/primitive.f16.html#method.round)
-#[rustc_intrinsic_const_stable_indirect]
-#[inline]
-#[rustc_intrinsic]
-#[rustc_nounwind]
-pub const fn roundf16(x: f16) -> f16 {
-    roundf32(x as f32) as f16
+    f16 => { libm::ceilf16(x) }
+    f32 => { libm::ceilf(x) }
+    f64 => { libm::ceil(x) }
+    f128 => { libm::ceilf128(x) }
 }
-/// Returns the nearest integer to an `f32`. Rounds half-way cases away from zero.
-///
-/// The stabilized version of this intrinsic is
-/// [`f32::round`](../../std/primitive.f32.html#method.round)
-#[rustc_intrinsic_const_stable_indirect]
-#[rustc_intrinsic]
-#[rustc_nounwind]
-pub const fn roundf32(x: f32) -> f32;
-/// Returns the nearest integer to an `f64`. Rounds half-way cases away from zero.
-///
-/// The stabilized version of this intrinsic is
-/// [`f64::round`](../../std/primitive.f64.html#method.round)
-#[rustc_intrinsic_const_stable_indirect]
-#[rustc_intrinsic]
-#[rustc_nounwind]
-pub const fn roundf64(x: f64) -> f64;
-/// Returns the nearest integer to an `f128`. Rounds half-way cases away from zero.
-///
-/// The stabilized version of this intrinsic is
-/// [`f128::round`](../../std/primitive.f128.html#method.round)
-#[rustc_intrinsic_const_stable_indirect]
-#[rustc_intrinsic]
-#[rustc_nounwind]
-pub const fn roundf128(x: f128) -> f128;
+
+intrinsic_dispatch_on_type! {
+    /// Returns the integer part of a floating-point value.
+    ///
+    /// The stabilized versions of this intrinsic are available on the float primitives via the
+    /// `trunc` method. For example, [`f32::trunc`](../../std/primitive.f32.html#method.trunc).
+    #[rustc_nounwind]
+    #[inline]
+    #[rustc_intrinsic_const_stable_indirect]
+    #[rustc_intrinsic]
+    // The fallback bodies call into `libm`, which is not available at compile time. This is fine
+    // because const-eval implements this intrinsic itself and never runs the fallback body.
+    #[rustc_do_not_const_check]
+    pub const fn trunc<T: bounds::FloatPrimitive>(x: T) -> T;
+
+    f16 => { libm::truncf16(x) }
+    f32 => { libm::truncf(x) }
+    f64 => { libm::trunc(x) }
+    f128 => { libm::truncf128(x) }
+}
+
+intrinsic_dispatch_on_type! {
+    /// Returns the nearest integer to a floating-point value. Rounds half-way cases to the number
+    /// with an even least significant digit.
+    ///
+    /// The stabilized versions of this intrinsic are available on the float primitives via the
+    /// `round_ties_even` method. For example,
+    /// [`f32::round_ties_even`](../../std/primitive.f32.html#method.round_ties_even).
+    #[rustc_nounwind]
+    #[inline]
+    #[rustc_intrinsic_const_stable_indirect]
+    #[rustc_intrinsic]
+    // The fallback bodies call into `libm`, which is not available at compile time. This is fine
+    // because const-eval implements this intrinsic itself and never runs the fallback body.
+    #[rustc_do_not_const_check]
+    pub const fn round_ties_even<T: bounds::FloatPrimitive>(x: T) -> T;
+
+    f16 => { libm::roundevenf16(x) }
+    f32 => { libm::roundevenf(x) }
+    f64 => { libm::roundeven(x) }
+    f128 => { libm::roundevenf128(x) }
+}
+
+intrinsic_dispatch_on_type! {
+    /// Returns the nearest integer to a floating-point value. Rounds half-way cases away from
+    /// zero.
+    ///
+    /// The stabilized versions of this intrinsic are available on the float primitives via the
+    /// `round` method. For example, [`f32::round`](../../std/primitive.f32.html#method.round).
+    #[rustc_nounwind]
+    #[inline]
+    #[rustc_intrinsic_const_stable_indirect]
+    #[rustc_intrinsic]
+    // The fallback bodies call into `libm`, which is not available at compile time. This is fine
+    // because const-eval implements this intrinsic itself and never runs the fallback body.
+    #[rustc_do_not_const_check]
+    pub const fn round<T: bounds::FloatPrimitive>(x: T) -> T;
+
+    f16 => { libm::roundf16(x) }
+    f32 => { libm::roundf(x) }
+    f64 => { libm::round(x) }
+    f128 => { libm::roundf128(x) }
+}
 
 /// Float addition that allows optimizations based on algebraic rules.
 /// Requires that inputs and output of the operation are finite, causing UB otherwise.
@@ -1753,6 +1667,10 @@ pub const fn roundf128(x: f128) -> f128;
 /// This intrinsic does not have a stable counterpart.
 #[rustc_intrinsic]
 #[rustc_nounwind]
+#[deprecated(
+    since = "CURRENT_RUSTC_VERSION",
+    note = "will be removed; use stable `algebraic_add` instead"
+)]
 pub unsafe fn fadd_fast<T: bounds::FloatPrimitive>(a: T, b: T) -> T;
 
 /// Float subtraction that allows optimizations based on algebraic rules.
@@ -1761,6 +1679,10 @@ pub unsafe fn fadd_fast<T: bounds::FloatPrimitive>(a: T, b: T) -> T;
 /// This intrinsic does not have a stable counterpart.
 #[rustc_intrinsic]
 #[rustc_nounwind]
+#[deprecated(
+    since = "CURRENT_RUSTC_VERSION",
+    note = "will be removed; use stable `algebraic_sub` instead"
+)]
 pub unsafe fn fsub_fast<T: bounds::FloatPrimitive>(a: T, b: T) -> T;
 
 /// Float multiplication that allows optimizations based on algebraic rules.
@@ -1769,6 +1691,10 @@ pub unsafe fn fsub_fast<T: bounds::FloatPrimitive>(a: T, b: T) -> T;
 /// This intrinsic does not have a stable counterpart.
 #[rustc_intrinsic]
 #[rustc_nounwind]
+#[deprecated(
+    since = "CURRENT_RUSTC_VERSION",
+    note = "will be removed; use stable `algebraic_mul` instead"
+)]
 pub unsafe fn fmul_fast<T: bounds::FloatPrimitive>(a: T, b: T) -> T;
 
 /// Float division that allows optimizations based on algebraic rules.
@@ -1777,6 +1703,10 @@ pub unsafe fn fmul_fast<T: bounds::FloatPrimitive>(a: T, b: T) -> T;
 /// This intrinsic does not have a stable counterpart.
 #[rustc_intrinsic]
 #[rustc_nounwind]
+#[deprecated(
+    since = "CURRENT_RUSTC_VERSION",
+    note = "will be removed; use stable `algebraic_div` instead"
+)]
 pub unsafe fn fdiv_fast<T: bounds::FloatPrimitive>(a: T, b: T) -> T;
 
 /// Float remainder that allows optimizations based on algebraic rules.
@@ -1785,6 +1715,10 @@ pub unsafe fn fdiv_fast<T: bounds::FloatPrimitive>(a: T, b: T) -> T;
 /// This intrinsic does not have a stable counterpart.
 #[rustc_intrinsic]
 #[rustc_nounwind]
+#[deprecated(
+    since = "CURRENT_RUSTC_VERSION",
+    note = "will be removed; use stable `algebraic_rem` instead"
+)]
 pub unsafe fn frem_fast<T: bounds::FloatPrimitive>(a: T, b: T) -> T;
 
 /// Converts with LLVM’s fptoui/fptosi, which may return undef for values out of range
@@ -1836,7 +1770,35 @@ pub const fn fdiv_algebraic<T: bounds::FloatPrimitive>(a: T, b: T) -> T;
 #[rustc_intrinsic]
 pub const fn frem_algebraic<T: bounds::FloatPrimitive>(a: T, b: T) -> T;
 
-/// Returns the number of bits set in an integer type `T`
+/// Integer `min`imum, signed or unsigned depending on `T`.
+///
+/// Allowed only on `uN`, `iN`, `usize`, and `isize`.
+/// (Not on `bool` nor on `char`.)
+///
+/// Stabilized as [`u16::min`] and [`i64::min`] and similar.
+#[rustc_const_unstable(feature = "const_cmp", issue = "143800")]
+#[rustc_nounwind]
+#[rustc_intrinsic]
+#[miri::intrinsic_fallback_is_spec]
+pub const fn integer_min<T: [const] bounds::IntegerPrimitive>(a: T, b: T) -> T {
+    if a < b { a } else { b }
+}
+
+/// Integer `max`imum, signed or unsigned depending on `T`.
+///
+/// Allowed only on `uN`, `iN`, `usize`, and `isize`.
+/// (Not on `bool` nor on `char`.)
+///
+/// Stabilized as [`u16::max`] and [`i64::max`] and similar.
+#[rustc_const_unstable(feature = "const_cmp", issue = "143800")]
+#[rustc_nounwind]
+#[rustc_intrinsic]
+#[miri::intrinsic_fallback_is_spec]
+pub const fn integer_max<T: [const] bounds::IntegerPrimitive>(a: T, b: T) -> T {
+    if a < b { b } else { a }
+}
+
+/// Returns the number of bits set in an integer type `T`.
 ///
 /// Note that, unlike most intrinsics, this is safe to call;
 /// it does not require an `unsafe` block.
@@ -1895,7 +1857,7 @@ pub const fn ctlz<T: Copy>(x: T) -> u32;
 /// Like `ctlz`, but extra-unsafe as it returns `undef` when
 /// given an `x` with value `0`.
 ///
-/// This intrinsic does not have a stable counterpart.
+/// The public version of this intrinsic is available via [`core::num::NonZero::leading_zeros`].
 ///
 /// # Examples
 ///
@@ -1958,7 +1920,7 @@ pub const fn cttz<T: Copy>(x: T) -> u32;
 /// Like `cttz`, but extra-unsafe as it returns `undef` when
 /// given an `x` with value `0`.
 ///
-/// This intrinsic does not have a stable counterpart.
+/// The public version of this intrinsic is available via [`core::num::NonZero::trailing_zeros`].
 ///
 /// # Examples
 ///
@@ -2007,7 +1969,7 @@ pub const fn bswap<T: Copy>(x: T) -> T;
 #[rustc_intrinsic]
 pub const fn bitreverse<T: Copy>(x: T) -> T;
 
-/// Does a three-way comparison between the two arguments,
+/// Performs a three-way comparison between the two arguments,
 /// which must be of character or integer (signed or unsigned) type.
 ///
 /// This was originally added because it greatly simplified the MIR in `cmp`
@@ -2019,7 +1981,7 @@ pub const fn bitreverse<T: Copy>(x: T) -> T;
 #[rustc_intrinsic]
 pub const fn three_way_compare<T: Copy>(lhs: T, rhss: T) -> crate::cmp::Ordering;
 
-/// Combine two values which have no bits in common.
+/// Combines two values which have no bits in common.
 ///
 /// This allows the backend to implement it as `a + b` *or* `a | b`,
 /// depending which is easier to implement on a specific target.
@@ -2054,7 +2016,7 @@ pub const unsafe fn disjoint_bitor<T: [const] fallback::DisjointBitOr>(a: T, b: 
 #[rustc_intrinsic]
 pub const fn add_with_overflow<T: Copy>(x: T, y: T) -> (T, bool);
 
-/// Performs checked integer subtraction
+/// Performs checked integer subtraction.
 ///
 /// Note that, unlike most intrinsics, this is safe to call;
 /// it does not require an `unsafe` block.
@@ -2069,7 +2031,7 @@ pub const fn add_with_overflow<T: Copy>(x: T, y: T) -> (T, bool);
 #[rustc_intrinsic]
 pub const fn sub_with_overflow<T: Copy>(x: T, y: T) -> (T, bool);
 
-/// Performs checked integer multiplication
+/// Performs checked integer multiplication.
 ///
 /// Note that, unlike most intrinsics, this is safe to call;
 /// it does not require an `unsafe` block.
@@ -2098,8 +2060,7 @@ pub const fn mul_with_overflow<T: Copy>(x: T, y: T) -> (T, bool);
 ///
 /// This currently supports unsigned integers *only*, no signed ones.
 /// The stabilized versions of this intrinsic are available on integers.
-#[unstable(feature = "core_intrinsics", issue = "none")]
-#[rustc_const_unstable(feature = "const_carrying_mul_add", issue = "85532")]
+#[rustc_const_unstable(feature = "core_intrinsics", issue = "none")]
 #[rustc_nounwind]
 #[rustc_intrinsic]
 #[miri::intrinsic_fallback_is_spec]
@@ -2113,16 +2074,17 @@ pub const fn carrying_mul_add<T: [const] fallback::CarryingMulAdd<Unsigned = U>,
 }
 
 /// Performs an exact division, resulting in undefined behavior where
-/// `x % y != 0` or `y == 0` or `x == T::MIN && y == -1`
+/// `x % y != 0` or `y == 0` or `x == T::MIN && y == -1`.
 ///
-/// This intrinsic does not have a stable counterpart.
+/// The public version of this intrinsic is `unchecked_div_exact`. For example,
+/// [`u32::unchecked_div_exact`]
 #[rustc_intrinsic_const_stable_indirect]
 #[rustc_nounwind]
 #[rustc_intrinsic]
 pub const unsafe fn exact_div<T: Copy>(x: T, y: T) -> T;
 
 /// Performs an unchecked division, resulting in undefined behavior
-/// where `y == 0` or `x == T::MIN && y == -1`
+/// where `y == 0` or `x == T::MIN && y == -1`.
 ///
 /// Safe wrappers for this intrinsic are available on the integer
 /// primitives via the `checked_div` method. For example,
@@ -2132,7 +2094,7 @@ pub const unsafe fn exact_div<T: Copy>(x: T, y: T) -> T;
 #[rustc_intrinsic]
 pub const unsafe fn unchecked_div<T: Copy>(x: T, y: T) -> T;
 /// Returns the remainder of an unchecked division, resulting in
-/// undefined behavior when `y == 0` or `x == T::MIN && y == -1`
+/// undefined behavior when `y == 0` or `x == T::MIN && y == -1`.
 ///
 /// Safe wrappers for this intrinsic are available on the integer
 /// primitives via the `checked_rem` method. For example,
@@ -2203,12 +2165,12 @@ pub const unsafe fn unchecked_mul<T: Copy>(x: T, y: T) -> T;
 /// The stabilized versions of this intrinsic are available on the integer
 /// primitives via the `rotate_left` method. For example,
 /// [`u32::rotate_left`]
-#[rustc_intrinsic_const_stable_indirect]
 #[rustc_nounwind]
 #[rustc_intrinsic]
-#[rustc_allow_const_fn_unstable(const_trait_impl, funnel_shifts)]
+#[rustc_allow_const_fn_unstable(const_trait_impl)]
+#[cfg_attr(miri, track_caller)]
 #[miri::intrinsic_fallback_is_spec]
-pub const fn rotate_left<T: [const] fallback::FunnelShift>(x: T, shift: u32) -> T {
+pub const fn rotate_left<T: fallback::FunnelShift>(x: T, shift: u32) -> T {
     // Make sure to call the intrinsic for `funnel_shl`, not the fallback impl.
     // SAFETY: we modulo `shift` so that the result is definitely less than the size of
     // `T` in bits.
@@ -2225,12 +2187,12 @@ pub const fn rotate_left<T: [const] fallback::FunnelShift>(x: T, shift: u32) -> 
 /// The stabilized versions of this intrinsic are available on the integer
 /// primitives via the `rotate_right` method. For example,
 /// [`u32::rotate_right`]
-#[rustc_intrinsic_const_stable_indirect]
 #[rustc_nounwind]
 #[rustc_intrinsic]
-#[rustc_allow_const_fn_unstable(const_trait_impl, funnel_shifts)]
+#[rustc_allow_const_fn_unstable(const_trait_impl)]
+#[cfg_attr(miri, track_caller)]
 #[miri::intrinsic_fallback_is_spec]
-pub const fn rotate_right<T: [const] fallback::FunnelShift>(x: T, shift: u32) -> T {
+pub const fn rotate_right<T: fallback::FunnelShift>(x: T, shift: u32) -> T {
     // Make sure to call the intrinsic for `funnel_shr`, not the fallback impl.
     // SAFETY: we modulo `shift` so that the result is definitely less than the size of
     // `T` in bits.
@@ -2267,8 +2229,9 @@ pub const fn wrapping_add<T: Copy>(a: T, b: T) -> T;
 #[rustc_nounwind]
 #[rustc_intrinsic]
 pub const fn wrapping_sub<T: Copy>(a: T, b: T) -> T;
-/// Wrapping (modular) multiplication. Computes `a *
-/// b`, wrapping around at the boundary of the type.
+
+/// Wrapping (modular) multiplication. Computes `a * b`,
+/// wrapping around at the boundary of the type.
 ///
 /// Note that, unlike most intrinsics, this is safe to call;
 /// it does not require an `unsafe` block.
@@ -2315,8 +2278,8 @@ pub const fn saturating_sub<T: Copy>(a: T, b: T) -> T;
 /// Funnel Shift left.
 ///
 /// Concatenates `a` and `b` (with `a` in the most significant half),
-/// creating an integer twice as wide. Then shift this integer left
-/// by `shift`), and extract the most significant half. If `a` and `b`
+/// creating an integer twice as wide. Then shifts this integer left
+/// by `shift`), and extracts the most significant half. If `a` and `b`
 /// are the same, this is equivalent to a rotate left operation.
 ///
 /// It is undefined behavior if `shift` is greater than or equal to the
@@ -2326,15 +2289,9 @@ pub const fn saturating_sub<T: Copy>(a: T, b: T) -> T;
 /// via the `funnel_shl` method. For example, [`u32::funnel_shl`].
 #[rustc_intrinsic]
 #[rustc_nounwind]
-#[rustc_const_unstable(feature = "funnel_shifts", issue = "145686")]
-#[unstable(feature = "funnel_shifts", issue = "145686")]
-#[track_caller]
-#[miri::intrinsic_fallback_is_spec]
-pub const unsafe fn unchecked_funnel_shl<T: [const] fallback::FunnelShift>(
-    a: T,
-    b: T,
-    shift: u32,
-) -> T {
+#[rustc_intrinsic_const_stable_indirect]
+#[rustc_do_not_const_check] // Use built-in impl to avoid const-checks in the fallback body.
+pub const unsafe fn unchecked_funnel_shl<T: fallback::FunnelShift>(a: T, b: T, shift: u32) -> T {
     // SAFETY: caller ensures that `shift` is in-range
     unsafe { a.unchecked_funnel_shl(b, shift) }
 }
@@ -2342,8 +2299,8 @@ pub const unsafe fn unchecked_funnel_shl<T: [const] fallback::FunnelShift>(
 /// Funnel Shift right.
 ///
 /// Concatenates `a` and `b` (with `a` in the most significant half),
-/// creating an integer twice as wide. Then shift this integer right
-/// by `shift` (taken modulo the bit size of `T`), and extract the
+/// creating an integer twice as wide. Then shifts this integer right
+/// by `shift` (taken modulo the bit size of `T`), and extracts the
 /// least significant half. If `a` and `b` are the same, this is equivalent
 /// to a rotate right operation.
 ///
@@ -2354,15 +2311,9 @@ pub const unsafe fn unchecked_funnel_shl<T: [const] fallback::FunnelShift>(
 /// via the `funnel_shr` method. For example, [`u32::funnel_shr`]
 #[rustc_intrinsic]
 #[rustc_nounwind]
-#[rustc_const_unstable(feature = "funnel_shifts", issue = "145686")]
-#[unstable(feature = "funnel_shifts", issue = "145686")]
-#[track_caller]
-#[miri::intrinsic_fallback_is_spec]
-pub const unsafe fn unchecked_funnel_shr<T: [const] fallback::FunnelShift>(
-    a: T,
-    b: T,
-    shift: u32,
-) -> T {
+#[rustc_intrinsic_const_stable_indirect]
+#[rustc_do_not_const_check] // Use built-in impl to avoid const-checks in the fallback body.
+pub const unsafe fn unchecked_funnel_shr<T: fallback::FunnelShift>(a: T, b: T, shift: u32) -> T {
     // SAFETY: caller ensures that `shift` is in-range
     unsafe { a.unchecked_funnel_shr(b, shift) }
 }
@@ -2373,14 +2324,13 @@ pub const unsafe fn unchecked_funnel_shr<T: [const] fallback::FunnelShift>(
 /// via the `carryless_mul` method. For example, [`u32::carryless_mul`].
 #[rustc_intrinsic]
 #[rustc_nounwind]
-#[rustc_const_unstable(feature = "uint_carryless_mul", issue = "152080")]
-#[unstable(feature = "uint_carryless_mul", issue = "152080")]
+#[rustc_const_unstable(feature = "core_intrinsics", issue = "none")]
 #[miri::intrinsic_fallback_is_spec]
 pub const fn carryless_mul<T: [const] fallback::CarrylessMul>(a: T, b: T) -> T {
     a.carryless_mul(b)
 }
 
-/// This is an implementation detail of [`crate::ptr::read`] and should
+/// This is an implementation detail of [`core::ptr::read`] and should
 /// not be used anywhere else.  See its comments for why this exists.
 ///
 /// This intrinsic can *only* be called where the pointer is a local without
@@ -2391,7 +2341,7 @@ pub const fn carryless_mul<T: [const] fallback::CarrylessMul>(a: T, b: T) -> T {
 #[rustc_intrinsic]
 pub const unsafe fn read_via_copy<T>(ptr: *const T) -> T;
 
-/// This is an implementation detail of [`crate::ptr::write`] and should
+/// This is an implementation detail of [`core::ptr::write`] and should
 /// not be used anywhere else.  See its comments for why this exists.
 ///
 /// This intrinsic can *only* be called where the pointer is a local without
@@ -2501,9 +2451,10 @@ pub const fn ptr_guaranteed_cmp<T>(ptr: *const T, other: *const T) -> u8 {
 /// which is UB if any of their inputs are `undef`.)
 #[rustc_nounwind]
 #[rustc_intrinsic]
+#[lang = "raw_eq"]
 pub const unsafe fn raw_eq<T>(a: &T, b: &T) -> bool;
 
-/// Lexicographically compare `[left, left + bytes)` and `[right, right + bytes)`
+/// Lexicographically compares `[left, left + bytes)` and `[right, right + bytes)`
 /// as unsigned bytes, returning negative if `left` is less, zero if all the
 /// bytes match, or positive if `left` is greater.
 ///
@@ -2520,6 +2471,7 @@ pub const unsafe fn raw_eq<T>(a: &T, b: &T) -> bool;
 #[rustc_nounwind]
 #[rustc_intrinsic]
 #[rustc_const_unstable(feature = "const_cmp", issue = "143800")]
+#[lang = "compare_bytes"]
 pub const unsafe fn compare_bytes(left: *const u8, right: *const u8, bytes: usize) -> i32;
 
 /// See documentation of [`std::hint::black_box`] for details.
@@ -2722,7 +2674,6 @@ pub(crate) macro const_eval_select {
 /// ```
 #[rustc_const_stable_indirect]
 #[rustc_nounwind]
-#[unstable(feature = "core_intrinsics", issue = "none")]
 #[rustc_intrinsic]
 pub const fn is_val_statically_known<T: Copy>(_arg: T) -> bool {
     false
@@ -2733,7 +2684,7 @@ pub const fn is_val_statically_known<T: Copy>(_arg: T) -> bool {
 /// The codegen backends will replace this with a better implementation when
 /// `T` is a simple type that can be loaded and stored as an immediate.
 ///
-/// The stabilized form of this intrinsic is [`crate::mem::swap`].
+/// The stabilized form of this intrinsic is [`core::mem::swap`].
 ///
 /// # Safety
 /// Behavior is undefined if any of the following conditions are violated:
@@ -2751,7 +2702,6 @@ pub const fn is_val_statically_known<T: Copy>(_arg: T) -> bool {
 #[rustc_nounwind]
 #[inline]
 #[rustc_intrinsic]
-#[rustc_intrinsic_const_stable_indirect]
 pub const unsafe fn typed_swap_nonoverlapping<T>(x: *mut T, y: *mut T) {
     // SAFETY: The caller provided single non-overlapping items behind
     // pointers, so swapping them with `count: 1` is fine.
@@ -2770,14 +2720,13 @@ pub const unsafe fn typed_swap_nonoverlapping<T>(x: *mut T, y: *mut T) {
 /// `#[inline]`), gating assertions on `ub_checks()` rather than `cfg!(ub_checks)` means that
 /// assertions are enabled whenever the *user crate* has UB checks enabled. However, if the
 /// user has UB checks disabled, the checks will still get optimized out. This intrinsic is
-/// primarily used by [`crate::ub_checks::assert_unsafe_precondition`].
+/// primarily used by [`core::ub_checks::assert_unsafe_precondition`].
 ///
 /// # Consteval
 ///
 /// In consteval, this function currently returns `true`. This is because the value of the `ub_checks`
 /// configuration can differ across crates, but we need this function to always return the same
 /// value in consteval in order to avoid unsoundness.
-#[rustc_intrinsic_const_stable_indirect] // just for UB checks
 #[inline(always)]
 #[rustc_intrinsic]
 pub const fn ub_checks() -> bool {
@@ -2805,11 +2754,58 @@ pub const fn ub_checks() -> bool {
 #[inline(always)]
 #[rustc_intrinsic]
 pub const fn overflow_checks() -> bool {
-    cfg!(debug_assertions)
+    cfg!(overflow_checks)
+}
+
+/// Creates a fresh abstract allocation as a child of the allocation `ptr` points to.
+/// The returned pointer has the same address as `ptr`, but its provenance
+/// belongs to the fresh allocation. The new allocation is uninitialized,
+/// except if `zeroed` is set in which case it will be filled with zeros.
+/// The equivalent region of memory in the parent allocation may not be accessed
+/// for as long as the abstract allocation exists.
+///
+/// # Safety
+/// The caller must ensure that:
+///
+/// - The `ptr` argument has to be a pointer to some live allocation.
+/// - It must be dereferenceable for `size` bytes and aligned to `align`.
+/// - The `size` argument has to be non-zero.
+/// - The `align` argument must be a power of two.
+/// - If `zeroed` is true, the memory `ptr` points to must be zeroed.
+#[rustc_intrinsic]
+pub const unsafe fn abstract_allocator_child_alloc(
+    ptr: *mut u8,
+    size: usize,
+    align: usize,
+    zeroed: bool,
+) -> *mut u8 {
+    // Miri overrides this function. Runtime code just returns the `ptr` argument for now.
+    ptr
+}
+/// Destroys an abstract child allocation. The returned pointer has the same
+/// address as `ptr`, but its provenance is that of the parent allocation that the
+/// abstract allocation points to. This makes the underlying
+/// memory in the parent allocation accessible again. The bytes that used
+/// to be covered by the custom allocation are now all uninitialized.
+/// Future accesses with the child allocation's provenance are UB.
+///
+/// # Safety
+/// The caller must ensure that:
+///
+/// - The `ptr` argument is a pointer to some live allocation, created by `abstract_allocator_child_alloc`.
+/// - The `size` and `align` match those passed to `abstract_allocator_child_alloc`.
+#[rustc_intrinsic]
+pub const unsafe fn abstract_allocator_child_dealloc(
+    ptr: *mut u8,
+    size: usize,
+    align: usize,
+) -> *mut u8 {
+    // Miri overrides this function. Runtime code just returns the `ptr` argument for now.
+    ptr
 }
 
 /// Allocates a block of memory at compile time.
-/// At runtime, just returns a null pointer.
+/// At runtime, just returns a null pointer (typical return value for failed allocations).
 ///
 /// # Safety
 ///
@@ -2836,8 +2832,7 @@ pub const unsafe fn const_allocate(_size: usize, _align: usize) -> *mut u8 {
 ///    - At runtime, it is not checked.
 /// - If the `ptr` is created in an another const, this intrinsic doesn't deallocate it.
 /// - If the `ptr` is pointing to a local variable, this intrinsic doesn't deallocate it.
-#[rustc_const_unstable(feature = "const_heap", issue = "79597")]
-#[unstable(feature = "core_intrinsics", issue = "none")]
+#[rustc_const_unstable(feature = "core_intrinsics", issue = "none")]
 #[rustc_nounwind]
 #[rustc_intrinsic]
 #[miri::intrinsic_fallback_is_spec]
@@ -2845,7 +2840,8 @@ pub const unsafe fn const_deallocate(_ptr: *mut u8, _size: usize, _align: usize)
     // Runtime NOP
 }
 
-/// Convert the allocation this pointer points to into immutable global memory.
+/// Converts the allocation this pointer points to into immutable global memory.
+///
 /// The pointer must point to the beginning of a heap allocation.
 /// This operation only makes sense during compile time. At runtime, it does nothing.
 #[rustc_const_unstable(feature = "const_heap", issue = "79597")]
@@ -2857,7 +2853,7 @@ pub const unsafe fn const_make_global(ptr: *mut u8) -> *const u8 {
     ptr
 }
 
-/// Check if the pre-condition `cond` has been met.
+/// Checks if the pre-condition `cond` has been met.
 ///
 /// By default, if `contract_checks` is enabled, this will panic with no unwind if the condition
 /// returns false.
@@ -2885,7 +2881,7 @@ pub const fn contract_check_requires<C: Fn() -> bool + Copy>(cond: C) {
     )
 }
 
-/// Check if the post-condition `cond` has been met.
+/// Checks if the post-condition `cond` has been met.
 ///
 /// By default, if `contract_checks` is enabled, this will panic with no unwind if the condition
 /// returns false.
@@ -2910,37 +2906,30 @@ pub const fn contract_check_ensures<C: Fn(&Ret) -> bool + Copy, Ret>(
             // Do nothing
             ret
         } else {
-            match cond {
-                crate::option::Option::Some(cond) => {
-                    if !cond(&ret) {
-                        // Emit no unwind panic in case this was a safety requirement.
-                        crate::panicking::panic_nounwind("failed ensures check");
-                    }
-                },
-                crate::option::Option::None => {},
+            if let crate::option::Option::Some(cond) = cond && !cond(&ret) {
+                // Emit no unwind panic in case this was a safety requirement.
+                crate::panicking::panic_nounwind("failed ensures check");
             }
             ret
         }
     )
 }
 
-/// The intrinsic will return the size stored in that vtable.
+/// Returns the size stored in the vtable pointed to by `ptr`.
 ///
 /// # Safety
 ///
 /// `ptr` must point to a vtable.
 #[rustc_nounwind]
-#[unstable(feature = "core_intrinsics", issue = "none")]
 #[rustc_intrinsic]
 pub unsafe fn vtable_size(ptr: *const ()) -> usize;
 
-/// The intrinsic will return the alignment stored in that vtable.
+/// Returns the alignment stored in the vtable pointed to by `ptr`.
 ///
 /// # Safety
 ///
 /// `ptr` must point to a vtable.
 #[rustc_nounwind]
-#[unstable(feature = "core_intrinsics", issue = "none")]
 #[rustc_intrinsic]
 pub unsafe fn vtable_align(ptr: *const ()) -> usize;
 
@@ -2961,7 +2950,6 @@ pub unsafe fn vtable_align(ptr: *const ()) -> usize;
 ///
 /// The stabilized version of this intrinsic is [`core::mem::size_of`].
 #[rustc_nounwind]
-#[unstable(feature = "core_intrinsics", issue = "none")]
 #[rustc_intrinsic_const_stable_indirect]
 #[rustc_intrinsic]
 #[rustc_comptime]
@@ -2981,7 +2969,6 @@ pub fn size_of<T>() -> usize;
 ///
 /// The stabilized version of this intrinsic is [`core::mem::align_of`].
 #[rustc_nounwind]
-#[unstable(feature = "core_intrinsics", issue = "none")]
 #[rustc_intrinsic_const_stable_indirect]
 #[rustc_intrinsic]
 #[rustc_comptime]
@@ -3000,8 +2987,6 @@ pub fn align_of<T>() -> usize;
 /// The stabilized version of this intrinsic is [`core::mem::offset_of`].
 /// This intrinsic is also a lang item so `offset_of!` can desugar to calls to it.
 #[rustc_nounwind]
-#[unstable(feature = "core_intrinsics", issue = "none")]
-#[rustc_const_unstable(feature = "core_intrinsics", issue = "none")]
 #[rustc_intrinsic_const_stable_indirect]
 #[rustc_intrinsic]
 #[lang = "offset_of"]
@@ -3018,8 +3003,6 @@ pub fn offset_of<T: PointeeSized>(variant: u32, field: u32) -> usize;
 /// There should be no need to call this intrinsic manually, as its value is used to define
 /// [`Field::OFFSET`](crate::field::Field::OFFSET), which is publicly accessible.
 #[rustc_intrinsic]
-#[unstable(feature = "field_projections", issue = "145383")]
-#[rustc_const_unstable(feature = "field_projections", issue = "145383")]
 #[rustc_comptime]
 pub fn field_offset<F: crate::field::Field>() -> usize;
 
@@ -3031,9 +3014,8 @@ pub fn field_offset<F: crate::field::Field>() -> usize;
 /// stable counterpart) wraps this intrinsic call in a `const` block so that
 /// backends only see an evaluated constant.
 ///
-/// The to-be-stabilized version of this intrinsic is [`crate::mem::variant_count`].
+/// The public version of this intrinsic is [`core::mem::variant_count`].
 #[rustc_nounwind]
-#[unstable(feature = "core_intrinsics", issue = "none")]
 #[rustc_intrinsic]
 #[rustc_comptime]
 pub fn variant_count<T>() -> usize;
@@ -3044,9 +3026,8 @@ pub fn variant_count<T>() -> usize;
 ///
 /// # Safety
 ///
-/// See [`crate::mem::size_of_val_raw`] for safety conditions.
+/// See [`core::mem::size_of_val_raw`] for safety conditions.
 #[rustc_nounwind]
-#[unstable(feature = "core_intrinsics", issue = "none")]
 #[rustc_intrinsic]
 #[rustc_intrinsic_const_stable_indirect]
 pub const unsafe fn size_of_val<T: ?Sized>(ptr: *const T) -> usize;
@@ -3057,31 +3038,11 @@ pub const unsafe fn size_of_val<T: ?Sized>(ptr: *const T) -> usize;
 ///
 /// # Safety
 ///
-/// See [`crate::mem::align_of_val_raw`] for safety conditions.
+/// See [`core::mem::align_of_val_raw`] for safety conditions.
 #[rustc_nounwind]
-#[unstable(feature = "core_intrinsics", issue = "none")]
 #[rustc_intrinsic]
 #[rustc_intrinsic_const_stable_indirect]
 pub const unsafe fn align_of_val<T: ?Sized>(ptr: *const T) -> usize;
-
-#[rustc_intrinsic]
-#[rustc_comptime]
-#[unstable(feature = "core_intrinsics", issue = "none")]
-/// Check if a type represented by a `TypeId` implements a trait represented by a `TypeId`.
-/// It can only be called at compile time, the backends do
-/// not implement it. If it implements the trait the dyn metadata gets returned for vtable access.
-pub fn type_id_vtable(
-    _id: crate::any::TypeId,
-    _trait: crate::any::TypeId,
-) -> Option<ptr::DynMetadata<*const ()>>;
-
-/// Compute the type information of a concrete type.
-/// It can only be called at compile time, the backends do
-/// not implement it.
-#[rustc_intrinsic]
-#[unstable(feature = "core_intrinsics", issue = "none")]
-#[rustc_comptime]
-pub fn type_of(_id: crate::any::TypeId) -> crate::mem::type_info::Type;
 
 /// Gets a static string slice containing the name of a type.
 ///
@@ -3092,124 +3053,9 @@ pub fn type_of(_id: crate::any::TypeId) -> crate::mem::type_info::Type;
 ///
 /// The stabilized version of this intrinsic is [`core::any::type_name`].
 #[rustc_nounwind]
-#[unstable(feature = "core_intrinsics", issue = "none")]
 #[rustc_intrinsic]
 #[rustc_comptime]
 pub fn type_name<T: ?Sized>() -> &'static str;
-
-/// Gets an identifier which is globally unique to the specified type. This
-/// function will return the same value for a type regardless of whichever
-/// crate it is invoked in.
-///
-/// Note that, unlike most intrinsics, this can only be called at compile-time
-/// as backends do not have an implementation for it. The only caller (its
-/// stable counterpart) wraps this intrinsic call in a `const` block so that
-/// backends only see an evaluated constant.
-///
-/// The stabilized version of this intrinsic is [`core::any::TypeId::of`].
-#[rustc_nounwind]
-#[unstable(feature = "core_intrinsics", issue = "none")]
-#[rustc_intrinsic]
-#[rustc_comptime]
-pub fn type_id<T: ?Sized>() -> crate::any::TypeId;
-
-/// Tests (at compile-time) if two [`crate::any::TypeId`] instances identify the
-/// same type. This is necessary because at const-eval time the actual discriminating
-/// data is opaque and cannot be inspected directly.
-///
-/// The stabilized version of this intrinsic is the [PartialEq] impl for [`core::any::TypeId`].
-#[rustc_nounwind]
-#[unstable(feature = "core_intrinsics", issue = "none")]
-#[rustc_intrinsic]
-#[rustc_do_not_const_check]
-pub const fn type_id_eq(a: crate::any::TypeId, b: crate::any::TypeId) -> bool {
-    // SAFETY: we know `TypeId` is 16 bytes of initialized data.
-    // This is runtime-only code so we do not have to worry about provenance.
-    unsafe { crate::mem::transmute::<_, u128>(a) == crate::mem::transmute::<_, u128>(b) }
-}
-
-/// Gets the size of the type represented by this `TypeId`.
-///
-/// The more user-friendly version of this intrinsic is [`core::any::TypeId::size`].
-#[rustc_intrinsic]
-#[unstable(feature = "core_intrinsics", issue = "none")]
-#[rustc_comptime]
-pub fn size_of_type_id(_id: crate::any::TypeId) -> Option<usize>;
-
-/// Gets the number of variants of the type represented by this `TypeId`.
-///
-/// The more user-friendly version of this intrinsic is [`core::any::TypeId::variants`].
-#[rustc_intrinsic]
-#[unstable(feature = "core_intrinsics", issue = "none")]
-#[rustc_comptime]
-pub fn type_id_variants(_id: crate::any::TypeId) -> usize;
-
-/// Gets the number of fields at the given `variant_index` represented by this `TypeId`.
-///
-/// The more user-friendly version of this intrinsic is [`core::any::TypeId::fields`].
-#[rustc_intrinsic]
-#[unstable(feature = "core_intrinsics", issue = "none")]
-#[rustc_comptime]
-pub fn type_id_fields(_id: crate::any::TypeId, _variant_index: usize) -> usize;
-
-/// Gets the [`FieldRepresentingType`]'s `TypeId` at the given index of the type represented by this `TypeId`.
-///
-/// The more user-friendly version of this intrinsic is [`core::any::TypeId::field`].
-///
-/// [`FieldRepresentingType`]: crate::field::FieldRepresentingType
-#[rustc_intrinsic]
-#[unstable(feature = "core_intrinsics", issue = "none")]
-#[rustc_comptime]
-pub fn type_id_field_representing_type(
-    _id: crate::any::TypeId,
-    _variant_index: usize,
-    _field_index: usize,
-) -> crate::any::TypeId;
-
-/// Gets the actual field `TypeId` of the [`FieldRepresentingType`]'s `TypeId`.
-///
-/// The more user-friendly version of this intrinsic is [`core::mem::type_info::FieldId::type_id`].
-///
-/// [`FieldRepresentingType`]: crate::field::FieldRepresentingType
-#[rustc_intrinsic]
-#[unstable(feature = "core_intrinsics", issue = "none")]
-#[rustc_comptime]
-pub fn field_representing_type_actual_type_id(
-    _frt_type_id: crate::any::TypeId,
-) -> crate::any::TypeId;
-
-/// Gets the name of the field represented by the [`FieldRepresentingType`]'s `TypeId`.
-///
-/// The more user-friendly version of this intrinsic is [`core::mem::type_info::FieldId::name`].
-///
-/// [`FieldRepresentingType`]: crate::field::FieldRepresentingType
-#[rustc_intrinsic]
-#[unstable(feature = "core_intrinsics", issue = "none")]
-#[rustc_comptime]
-pub fn field_representing_type_name(_frt_type_id: crate::any::TypeId) -> &'static str;
-
-/// Gets the name of the field represented by the [`FieldRepresentingType`]'s `TypeId`.
-///
-/// The more user-friendly version of this intrinsic is [`core::mem::type_info::FieldId::name`].
-///
-/// [`FieldRepresentingType`]: crate::field::FieldRepresentingType
-#[rustc_intrinsic]
-#[unstable(feature = "core_intrinsics", issue = "none")]
-#[rustc_comptime]
-pub fn field_representing_type_offset(_frt_type_id: crate::any::TypeId) -> usize;
-
-/// Checks whether this type is non-exhaustive.
-#[rustc_intrinsic]
-#[unstable(feature = "core_intrinsics", issue = "none")]
-#[rustc_comptime]
-pub fn non_exhaustive(_id: crate::any::TypeId) -> bool;
-
-/// Returns the list of generic args on this type.
-/// Only meaningful for Adts, closures, ... Everything else returns an empty slice.
-#[rustc_intrinsic]
-#[unstable(feature = "core_intrinsics", issue = "none")]
-#[rustc_comptime]
-pub fn type_id_generics(_id: crate::any::TypeId) -> &'static [crate::mem::type_info::Generic];
 
 /// Lowers in MIR to `Rvalue::Aggregate` with `AggregateKind::RawPtr`.
 ///
@@ -3217,7 +3063,6 @@ pub fn type_id_generics(_id: crate::any::TypeId) -> &'static [crate::mem::type_i
 /// `ptr::from_raw_parts` in a way compatible with the compiler being able to
 /// change the possible layouts of pointers.
 #[rustc_nounwind]
-#[unstable(feature = "core_intrinsics", issue = "none")]
 #[rustc_intrinsic_const_stable_indirect]
 #[rustc_intrinsic]
 pub const fn aggregate_raw_ptr<P: bounds::BuiltinDeref, D, M>(data: D, meta: M) -> P
@@ -3228,7 +3073,6 @@ where
 ///
 /// This is used to implement functions like `ptr::metadata`.
 #[rustc_nounwind]
-#[unstable(feature = "core_intrinsics", issue = "none")]
 #[rustc_intrinsic_const_stable_indirect]
 #[rustc_intrinsic]
 pub const fn ptr_metadata<P: ptr::Pointee<Metadata = M> + PointeeSized, M>(ptr: *const P) -> M;
@@ -3238,7 +3082,10 @@ pub const fn ptr_metadata<P: ptr::Pointee<Metadata = M> + PointeeSized, M>(ptr: 
 // debug assertions; if you are writing compiler tests or code inside the standard library
 // that wants to avoid those debug assertions, directly call this intrinsic instead.
 #[stable(feature = "rust1", since = "1.0.0")]
-#[rustc_allowed_through_unstable_modules = "import this function via `std::ptr` instead"]
+#[rustc_allowed_through_unstable_modules(
+    message = "import this function via the `ptr` module instead",
+    module = "ptr"
+)]
 #[rustc_const_stable(feature = "const_intrinsic_copy", since = "1.83.0")]
 #[rustc_nounwind]
 #[rustc_intrinsic]
@@ -3249,7 +3096,10 @@ pub const unsafe fn copy_nonoverlapping<T>(src: *const T, dst: *mut T, count: us
 // debug assertions; if you are writing compiler tests or code inside the standard library
 // that wants to avoid those debug assertions, directly call this intrinsic instead.
 #[stable(feature = "rust1", since = "1.0.0")]
-#[rustc_allowed_through_unstable_modules = "import this function via `std::ptr` instead"]
+#[rustc_allowed_through_unstable_modules(
+    message = "import this function via the `ptr` module instead",
+    module = "ptr"
+)]
 #[rustc_const_stable(feature = "const_intrinsic_copy", since = "1.83.0")]
 #[rustc_nounwind]
 #[rustc_intrinsic]
@@ -3260,13 +3110,16 @@ pub const unsafe fn copy<T>(src: *const T, dst: *mut T, count: usize);
 // debug assertions; if you are writing compiler tests or code inside the standard library
 // that wants to avoid those debug assertions, directly call this intrinsic instead.
 #[stable(feature = "rust1", since = "1.0.0")]
-#[rustc_allowed_through_unstable_modules = "import this function via `std::ptr` instead"]
+#[rustc_allowed_through_unstable_modules(
+    message = "import this function via the `ptr` module instead",
+    module = "ptr"
+)]
 #[rustc_const_stable(feature = "const_intrinsic_copy", since = "1.83.0")]
 #[rustc_nounwind]
 #[rustc_intrinsic]
 pub const unsafe fn write_bytes<T>(dst: *mut T, val: u8, count: usize);
 
-/// Returns the minimum of two `f16` values, ignoring NaN.
+/// Returns the minimum of two floating-point values, ignoring NaN.
 ///
 /// This behaves like IEEE 754-2019 minimumNumber, *except* that it does not order signed
 /// zeros deterministically. In particular:
@@ -3279,36 +3132,13 @@ pub const unsafe fn write_bytes<T>(dst: *mut T, val: u8, count: usize);
 /// Therefore, implementations must not require the user to uphold
 /// any safety invariants.
 ///
-/// The stabilized version of this intrinsic is [`f16::min`].
-#[rustc_nounwind]
-#[rustc_intrinsic]
-pub const fn minimum_number_nsz_f16(x: f16, y: f16) -> f16 {
-    if x.is_nan() || y <= x {
-        y
-    } else {
-        // Either y > x or y is a NaN.
-        x
-    }
-}
-
-/// Returns the minimum of two `f32` values, ignoring NaN.
-///
-/// This behaves like IEEE 754-2019 minimumNumber, *except* that it does not order signed
-/// zeros deterministically. In particular:
-/// If one of the arguments is NaN (quiet or signaling), then the other argument is returned. If
-/// both arguments are NaN, returns NaN. If the inputs compare equal (such as for the case of `+0.0`
-/// and `-0.0`), either input may be returned non-deterministically.
-///
-/// Note that, unlike most intrinsics, this is safe to call;
-/// it does not require an `unsafe` block.
-/// Therefore, implementations must not require the user to uphold
-/// any safety invariants.
-///
-/// The stabilized version of this intrinsic is [`f32::min`].
+/// The stabilized versions of this intrinsic are available on the float primitives via the
+/// `min` method. For example, [`f32::min`].
 #[rustc_nounwind]
 #[rustc_intrinsic_const_stable_indirect]
 #[rustc_intrinsic]
-pub const fn minimum_number_nsz_f32(x: f32, y: f32) -> f32 {
+#[rustc_do_not_const_check]
+pub const fn minimum_number_nsz<T: bounds::FloatPrimitive>(x: T, y: T) -> T {
     if x.is_nan() || y <= x {
         y
     } else {
@@ -3317,158 +3147,7 @@ pub const fn minimum_number_nsz_f32(x: f32, y: f32) -> f32 {
     }
 }
 
-/// Returns the minimum of two `f64` values, ignoring NaN.
-///
-/// This behaves like IEEE 754-2019 minimumNumber, *except* that it does not order signed
-/// zeros deterministically. In particular:
-/// If one of the arguments is NaN (quiet or signaling), then the other argument is returned. If
-/// both arguments are NaN, returns NaN. If the inputs compare equal (such as for the case of `+0.0`
-/// and `-0.0`), either input may be returned non-deterministically.
-///
-/// Note that, unlike most intrinsics, this is safe to call;
-/// it does not require an `unsafe` block.
-/// Therefore, implementations must not require the user to uphold
-/// any safety invariants.
-///
-/// The stabilized version of this intrinsic is [`f64::min`].
-#[rustc_nounwind]
-#[rustc_intrinsic_const_stable_indirect]
-#[rustc_intrinsic]
-pub const fn minimum_number_nsz_f64(x: f64, y: f64) -> f64 {
-    if x.is_nan() || y <= x {
-        y
-    } else {
-        // Either y > x or y is a NaN.
-        x
-    }
-}
-
-/// Returns the minimum of two `f128` values, ignoring NaN.
-///
-/// This behaves like IEEE 754-2019 minimumNumber, *except* that it does not order signed
-/// zeros deterministically. In particular:
-/// If one of the arguments is NaN (quiet or signaling), then the other argument is returned. If
-/// both arguments are NaN, returns NaN. If the inputs compare equal (such as for the case of `+0.0`
-/// and `-0.0`), either input may be returned non-deterministically.
-///
-/// Note that, unlike most intrinsics, this is safe to call;
-/// it does not require an `unsafe` block.
-/// Therefore, implementations must not require the user to uphold
-/// any safety invariants.
-///
-/// The stabilized version of this intrinsic is [`f128::min`].
-#[rustc_nounwind]
-#[rustc_intrinsic]
-pub const fn minimum_number_nsz_f128(x: f128, y: f128) -> f128 {
-    if x.is_nan() || y <= x {
-        y
-    } else {
-        // Either y > x or y is a NaN.
-        x
-    }
-}
-
-/// Returns the minimum of two `f16` values, propagating NaN.
-///
-/// This behaves like IEEE 754-2019 minimum. In particular:
-/// If one of the arguments is NaN, then a NaN is returned using the usual NaN propagation rules.
-/// For this operation, -0.0 is considered to be strictly less than +0.0.
-///
-/// Note that, unlike most intrinsics, this is safe to call;
-/// it does not require an `unsafe` block.
-/// Therefore, implementations must not require the user to uphold
-/// any safety invariants.
-#[rustc_nounwind]
-#[rustc_intrinsic]
-pub const fn minimumf16(x: f16, y: f16) -> f16 {
-    if x < y {
-        x
-    } else if y < x {
-        y
-    } else if x == y {
-        if x.is_sign_negative() && y.is_sign_positive() { x } else { y }
-    } else {
-        // At least one input is NaN. Use `+` to perform NaN propagation and quieting.
-        x + y
-    }
-}
-
-/// Returns the minimum of two `f32` values, propagating NaN.
-///
-/// This behaves like IEEE 754-2019 minimum. In particular:
-/// If one of the arguments is NaN, then a NaN is returned using the usual NaN propagation rules.
-/// For this operation, -0.0 is considered to be strictly less than +0.0.
-///
-/// Note that, unlike most intrinsics, this is safe to call;
-/// it does not require an `unsafe` block.
-/// Therefore, implementations must not require the user to uphold
-/// any safety invariants.
-#[rustc_nounwind]
-#[rustc_intrinsic]
-pub const fn minimumf32(x: f32, y: f32) -> f32 {
-    if x < y {
-        x
-    } else if y < x {
-        y
-    } else if x == y {
-        if x.is_sign_negative() && y.is_sign_positive() { x } else { y }
-    } else {
-        // At least one input is NaN. Use `+` to perform NaN propagation and quieting.
-        x + y
-    }
-}
-
-/// Returns the minimum of two `f64` values, propagating NaN.
-///
-/// This behaves like IEEE 754-2019 minimum. In particular:
-/// If one of the arguments is NaN, then a NaN is returned using the usual NaN propagation rules.
-/// For this operation, -0.0 is considered to be strictly less than +0.0.
-///
-/// Note that, unlike most intrinsics, this is safe to call;
-/// it does not require an `unsafe` block.
-/// Therefore, implementations must not require the user to uphold
-/// any safety invariants.
-#[rustc_nounwind]
-#[rustc_intrinsic]
-pub const fn minimumf64(x: f64, y: f64) -> f64 {
-    if x < y {
-        x
-    } else if y < x {
-        y
-    } else if x == y {
-        if x.is_sign_negative() && y.is_sign_positive() { x } else { y }
-    } else {
-        // At least one input is NaN. Use `+` to perform NaN propagation and quieting.
-        x + y
-    }
-}
-
-/// Returns the minimum of two `f128` values, propagating NaN.
-///
-/// This behaves like IEEE 754-2019 minimum. In particular:
-/// If one of the arguments is NaN, then a NaN is returned using the usual NaN propagation rules.
-/// For this operation, -0.0 is considered to be strictly less than +0.0.
-///
-/// Note that, unlike most intrinsics, this is safe to call;
-/// it does not require an `unsafe` block.
-/// Therefore, implementations must not require the user to uphold
-/// any safety invariants.
-#[rustc_nounwind]
-#[rustc_intrinsic]
-pub const fn minimumf128(x: f128, y: f128) -> f128 {
-    if x < y {
-        x
-    } else if y < x {
-        y
-    } else if x == y {
-        if x.is_sign_negative() && y.is_sign_positive() { x } else { y }
-    } else {
-        // At least one input is NaN. Use `+` to perform NaN propagation and quieting.
-        x + y
-    }
-}
-
-/// Returns the maximum of two `f16` values, ignoring NaN.
+/// Returns the maximum of two floating-point values, ignoring NaN.
 ///
 /// This behaves like IEEE 754-2019 maximumNumber, *except* that it does not order signed
 /// zeros deterministically. In particular:
@@ -3481,36 +3160,13 @@ pub const fn minimumf128(x: f128, y: f128) -> f128 {
 /// Therefore, implementations must not require the user to uphold
 /// any safety invariants.
 ///
-/// The stabilized version of this intrinsic is [`f16::max`].
-#[rustc_nounwind]
-#[rustc_intrinsic]
-pub const fn maximum_number_nsz_f16(x: f16, y: f16) -> f16 {
-    if x.is_nan() || y >= x {
-        y
-    } else {
-        // Either y < x or y is a NaN.
-        x
-    }
-}
-
-/// Returns the maximum of two `f32` values, ignoring NaN.
-///
-/// This behaves like IEEE 754-2019 maximumNumber, *except* that it does not order signed
-/// zeros deterministically. In particular:
-/// If one of the arguments is NaN (quiet or signaling), then the other argument is returned. If
-/// both arguments are NaN, returns NaN. If the inputs compare equal (such as for the case of `+0.0`
-/// and `-0.0`), either input may be returned non-deterministically.
-///
-/// Note that, unlike most intrinsics, this is safe to call;
-/// it does not require an `unsafe` block.
-/// Therefore, implementations must not require the user to uphold
-/// any safety invariants.
-///
-/// The stabilized version of this intrinsic is [`f32::max`].
+/// The stabilized versions of this intrinsic are available on the float primitives via the
+/// `max` method. For example, [`f32::max`].
 #[rustc_nounwind]
 #[rustc_intrinsic_const_stable_indirect]
 #[rustc_intrinsic]
-pub const fn maximum_number_nsz_f32(x: f32, y: f32) -> f32 {
+#[rustc_do_not_const_check]
+pub const fn maximum_number_nsz<T: bounds::FloatPrimitive>(x: T, y: T) -> T {
     if x.is_nan() || y >= x {
         y
     } else {
@@ -3519,60 +3175,9 @@ pub const fn maximum_number_nsz_f32(x: f32, y: f32) -> f32 {
     }
 }
 
-/// Returns the maximum of two `f64` values, ignoring NaN.
+/// Returns the minimum of two floating-point values, propagating NaN.
 ///
-/// This behaves like IEEE 754-2019 maximumNumber, *except* that it does not order signed
-/// zeros deterministically. In particular:
-/// If one of the arguments is NaN (quiet or signaling), then the other argument is returned. If
-/// both arguments are NaN, returns NaN. If the inputs compare equal (such as for the case of `+0.0`
-/// and `-0.0`), either input may be returned non-deterministically.
-///
-/// Note that, unlike most intrinsics, this is safe to call;
-/// it does not require an `unsafe` block.
-/// Therefore, implementations must not require the user to uphold
-/// any safety invariants.
-///
-/// The stabilized version of this intrinsic is [`f64::max`].
-#[rustc_nounwind]
-#[rustc_intrinsic_const_stable_indirect]
-#[rustc_intrinsic]
-pub const fn maximum_number_nsz_f64(x: f64, y: f64) -> f64 {
-    if x.is_nan() || y >= x {
-        y
-    } else {
-        // Either y < x or y is a NaN.
-        x
-    }
-}
-
-/// Returns the maximum of two `f128` values, ignoring NaN.
-///
-/// This behaves like IEEE 754-2019 maximumNumber, *except* that it does not order signed
-/// zeros deterministically. In particular:
-/// If one of the arguments is NaN (quiet or signaling), then the other argument is returned. If
-/// both arguments are NaN, returns NaN. If the inputs compare equal (such as for the case of `+0.0`
-/// and `-0.0`), either input may be returned non-deterministically.
-///
-/// Note that, unlike most intrinsics, this is safe to call;
-/// it does not require an `unsafe` block.
-/// Therefore, implementations must not require the user to uphold
-/// any safety invariants.
-///
-/// The stabilized version of this intrinsic is [`f128::max`].
-#[rustc_nounwind]
-#[rustc_intrinsic]
-pub const fn maximum_number_nsz_f128(x: f128, y: f128) -> f128 {
-    if x.is_nan() || y >= x {
-        y
-    } else {
-        // Either y < x or y is a NaN.
-        x
-    }
-}
-
-/// Returns the maximum of two `f16` values, propagating NaN.
-///
-/// This behaves like IEEE 754-2019 maximum. In particular:
+/// This behaves like IEEE 754-2019 minimum. In particular:
 /// If one of the arguments is NaN, then a NaN is returned using the usual NaN propagation rules.
 /// For this operation, -0.0 is considered to be strictly less than +0.0.
 ///
@@ -3581,20 +3186,23 @@ pub const fn maximum_number_nsz_f128(x: f128, y: f128) -> f128 {
 /// Therefore, implementations must not require the user to uphold
 /// any safety invariants.
 #[rustc_nounwind]
+#[rustc_const_unstable(feature = "core_intrinsics", issue = "none")]
 #[rustc_intrinsic]
-pub const fn maximumf16(x: f16, y: f16) -> f16 {
-    if x > y {
+#[rustc_do_not_const_check]
+pub const fn minimum<T: bounds::FloatPrimitive>(x: T, y: T) -> T {
+    if x < y {
         x
-    } else if y > x {
+    } else if y < x {
         y
     } else if x == y {
-        if x.is_sign_positive() && y.is_sign_negative() { x } else { y }
+        if x.is_sign_negative() && y.is_sign_positive() { x } else { y }
     } else {
+        // At least one input is NaN. Use `+` to perform NaN propagation and quieting.
         x + y
     }
 }
 
-/// Returns the maximum of two `f32` values, propagating NaN.
+/// Returns the maximum of two floating-point values, propagating NaN.
 ///
 /// This behaves like IEEE 754-2019 maximum. In particular:
 /// If one of the arguments is NaN, then a NaN is returned using the usual NaN propagation rules.
@@ -3605,8 +3213,10 @@ pub const fn maximumf16(x: f16, y: f16) -> f16 {
 /// Therefore, implementations must not require the user to uphold
 /// any safety invariants.
 #[rustc_nounwind]
+#[rustc_const_unstable(feature = "core_intrinsics", issue = "none")]
 #[rustc_intrinsic]
-pub const fn maximumf32(x: f32, y: f32) -> f32 {
+#[rustc_do_not_const_check]
+pub const fn maximum<T: bounds::FloatPrimitive>(x: T, y: T) -> T {
     if x > y {
         x
     } else if y > x {
@@ -3614,54 +3224,7 @@ pub const fn maximumf32(x: f32, y: f32) -> f32 {
     } else if x == y {
         if x.is_sign_positive() && y.is_sign_negative() { x } else { y }
     } else {
-        x + y
-    }
-}
-
-/// Returns the maximum of two `f64` values, propagating NaN.
-///
-/// This behaves like IEEE 754-2019 maximum. In particular:
-/// If one of the arguments is NaN, then a NaN is returned using the usual NaN propagation rules.
-/// For this operation, -0.0 is considered to be strictly less than +0.0.
-///
-/// Note that, unlike most intrinsics, this is safe to call;
-/// it does not require an `unsafe` block.
-/// Therefore, implementations must not require the user to uphold
-/// any safety invariants.
-#[rustc_nounwind]
-#[rustc_intrinsic]
-pub const fn maximumf64(x: f64, y: f64) -> f64 {
-    if x > y {
-        x
-    } else if y > x {
-        y
-    } else if x == y {
-        if x.is_sign_positive() && y.is_sign_negative() { x } else { y }
-    } else {
-        x + y
-    }
-}
-
-/// Returns the maximum of two `f128` values, propagating NaN.
-///
-/// This behaves like IEEE 754-2019 maximum. In particular:
-/// If one of the arguments is NaN, then a NaN is returned using the usual NaN propagation rules.
-/// For this operation, -0.0 is considered to be strictly less than +0.0.
-///
-/// Note that, unlike most intrinsics, this is safe to call;
-/// it does not require an `unsafe` block.
-/// Therefore, implementations must not require the user to uphold
-/// any safety invariants.
-#[rustc_nounwind]
-#[rustc_intrinsic]
-pub const fn maximumf128(x: f128, y: f128) -> f128 {
-    if x > y {
-        x
-    } else if y > x {
-        y
-    } else if x == y {
-        if x.is_sign_positive() && y.is_sign_negative() { x } else { y }
-    } else {
+        // At least one input is NaN. Use `+` to perform NaN propagation and quieting.
         x + y
     }
 }
@@ -3671,57 +3234,26 @@ pub const fn maximumf128(x: f128, y: f128) -> f128 {
 /// The stabilized versions of this intrinsic are available on the float
 /// primitives via the `abs` method. For example, [`f32::abs`].
 #[rustc_nounwind]
-#[rustc_const_unstable(feature = "core_intrinsics", issue = "none")]
-#[rustc_intrinsic_const_stable_indirect]
 #[rustc_intrinsic]
+#[rustc_intrinsic_const_stable_indirect]
+#[rustc_do_not_const_check] // Use built-in impl to avoid const-checks in the fallback body.
 #[miri::intrinsic_fallback_is_spec]
-pub const fn fabs<T: const bounds::FloatPrimitive>(x: T) -> T {
+pub const fn fabs<T: bounds::FloatPrimitive>(x: T) -> T {
     T::from_bits(x.to_bits() & !T::SIGN_MASK)
 }
 
-/// Copies the sign from `y` to `x` for `f16` values.
+/// Copies the sign from `y` to `x` for floating-point values.
 ///
-/// The stabilized version of this intrinsic is
-/// [`f16::copysign`](../../std/primitive.f16.html#method.copysign)
-#[inline]
-#[rustc_nounwind]
-#[rustc_intrinsic]
-pub const fn copysignf16(x: f16, y: f16) -> f16 {
-    f16::from_bits((x.to_bits() & !f16::SIGN_MASK) | (y.to_bits() & f16::SIGN_MASK))
-}
-
-/// Copies the sign from `y` to `x` for `f32` values.
-///
-/// The stabilized version of this intrinsic is
-/// [`f32::copysign`](../../std/primitive.f32.html#method.copysign)
+/// The stabilized versions of this intrinsic are available on the float
+/// primitives via the `copysign` method. For example, [`f32::copysign`].
 #[inline]
 #[rustc_nounwind]
 #[rustc_intrinsic_const_stable_indirect]
 #[rustc_intrinsic]
-pub const fn copysignf32(x: f32, y: f32) -> f32 {
-    f32::from_bits((x.to_bits() & !f32::SIGN_MASK) | (y.to_bits() & f32::SIGN_MASK))
-}
-/// Copies the sign from `y` to `x` for `f64` values.
-///
-/// The stabilized version of this intrinsic is
-/// [`f64::copysign`](../../std/primitive.f64.html#method.copysign)
-#[inline]
-#[rustc_nounwind]
-#[rustc_intrinsic_const_stable_indirect]
-#[rustc_intrinsic]
-pub const fn copysignf64(x: f64, y: f64) -> f64 {
-    f64::from_bits((x.to_bits() & !f64::SIGN_MASK) | (y.to_bits() & f64::SIGN_MASK))
-}
-
-/// Copies the sign from `y` to `x` for `f128` values.
-///
-/// The stabilized version of this intrinsic is
-/// [`f128::copysign`](../../std/primitive.f128.html#method.copysign)
-#[inline]
-#[rustc_nounwind]
-#[rustc_intrinsic]
-pub const fn copysignf128(x: f128, y: f128) -> f128 {
-    f128::from_bits((x.to_bits() & !f128::SIGN_MASK) | (y.to_bits() & f128::SIGN_MASK))
+#[rustc_do_not_const_check]
+#[miri::intrinsic_fallback_is_spec]
+pub const fn copysign<T: bounds::FloatPrimitive>(x: T, y: T) -> T {
+    T::from_bits((x.to_bits() & !T::SIGN_MASK) | (y.to_bits() & T::SIGN_MASK))
 }
 
 /// Generates the LLVM body for the automatic differentiation of `f` using Enzyme,
@@ -3773,13 +3305,15 @@ pub const fn autodiff<F, G, T: crate::marker::Tuple, R>(f: F, df: G, args: T) ->
 /// - `f`: The kernel function to offload.
 /// - `workgroup_dim`: A 3D size specifying the number of workgroups to launch.
 /// - `thread_dim`: A 3D size specifying the number of threads per workgroup.
+/// - `dyn_cache`: The amount of dynamic shared memory to request for the kernel.
+/// - `device_id`: The device to offload to. Use `-1` to select the default device.
 /// - `args`: A tuple of arguments forwarded to `f`.
 ///
 /// Example usage (pseudocode):
 ///
 /// ```rust,ignore (pseudocode)
 /// fn kernel(x: *mut [f64; 128]) {
-///     core::intrinsics::offload(kernel_1, [256, 1, 1], [32, 1, 1], (x,))
+///     core::intrinsics::offload(kernel_1, [256, 1, 1], [32, 1, 1], 0, -1, (x,))
 /// }
 ///
 /// #[cfg(target_os = "linux")]
@@ -3803,10 +3337,21 @@ pub const fn offload<F, T: crate::marker::Tuple, R>(
     workgroup_dim: [u32; 3],
     thread_dim: [u32; 3],
     dyn_cache: u32,
+    device_id: i32,
     args: T,
 ) -> R;
 
-/// Inform Miri that a given pointer definitely has a certain alignment.
+/// Returns the number of offload devices available on the system.
+///
+/// Use this to discover which `device_id` values are valid to pass to
+/// [`offload`]. Devices are numbered from `0` to the returned value minus one.
+///
+/// Returns `0` if no offloading devices are present.
+#[rustc_nounwind]
+#[rustc_intrinsic]
+pub const fn offload_get_num_devices() -> i32;
+
+/// Informs Miri that a given pointer definitely has a certain alignment.
 #[cfg(miri)]
 #[rustc_allow_const_fn_unstable(const_eval_select)]
 pub(crate) const fn miri_promise_symbolic_alignment(ptr: *const (), align: usize) {
@@ -3830,7 +3375,7 @@ pub(crate) const fn miri_promise_symbolic_alignment(ptr: *const (), align: usize
     )
 }
 
-/// Loads an argument of type `T` from the `va_list` `ap` and increment the
+/// Loads an argument of type `T` from the `va_list` `ap` and increments the
 /// argument `ap` points to.
 ///
 /// # Safety
@@ -3866,7 +3411,7 @@ pub const fn va_copy<'f>(src: &VaList<'f>) -> VaList<'f> {
     src.duplicate()
 }
 
-/// Destroy the variable argument list `ap` after initialization with `va_start` (part of the
+/// Destroys the variable argument list `ap` after initialization with `va_start` (part of the
 /// desugaring of `...`) or `va_copy`.
 ///
 /// Code generation backends should not provide a custom implementation for this intrinsic. This

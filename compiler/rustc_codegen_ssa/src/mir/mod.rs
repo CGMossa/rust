@@ -3,12 +3,12 @@ use std::iter;
 use rustc_index::IndexVec;
 use rustc_index::bit_set::DenseBitSet;
 use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags;
+use rustc_middle::mir;
 use rustc_middle::mir::{Body, Local, UnwindTerminateReason, traversal};
 use rustc_middle::ty::layout::{FnAbiOf, HasTyCtxt, HasTypingEnv, TyAndLayout};
 use rustc_middle::ty::{self, Instance, Ty, TyCtxt, TypeFoldable, TypeVisitableExt};
-use rustc_middle::{bug, mir, span_bug};
-use rustc_span::ErrorGuaranteed;
-use rustc_target::callconv::{FnAbi, PassMode};
+use rustc_span::{ErrorGuaranteed, bug, span_bug};
+use rustc_target::callconv::{FnAbi, IndirectMode, PassMode};
 use tracing::{debug, instrument};
 
 use crate::base;
@@ -27,8 +27,9 @@ pub mod place;
 mod retag;
 mod rvalue;
 mod statement;
+mod va_arg;
 
-pub use self::block::store_cast;
+pub use self::block::{intrinsic_return_struct_fields, store_cast, store_intrinsic_return_struct};
 use self::debuginfo::{FunctionDebugContext, PerLocalVarDebugInfo};
 use self::operand::{OperandRef, OperandValue};
 use self::place::PlaceRef;
@@ -54,7 +55,7 @@ pub struct FunctionCx<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> {
 
     mir: &'tcx mir::Body<'tcx>,
 
-    debug_context: Option<FunctionDebugContext<'tcx, Bx::DIScope, Bx::DILocation>>,
+    debug_context: Option<FunctionDebugContext<Bx::DIScope, Bx::DILocation>>,
 
     llfn: Bx::Function,
 
@@ -98,9 +99,8 @@ pub struct FunctionCx<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> {
     /// block, indexed by the cleanup block that is the funclet's head.
     terminate_blocks: IndexVec<mir::BasicBlock, Option<(Bx::BasicBlock, UnwindTerminateReason)>>,
 
-    /// A bool flag for each basic block indicating whether it is a cold block.
     /// A cold block is a block that is unlikely to be executed at runtime.
-    cold_blocks: IndexVec<mir::BasicBlock, bool>,
+    cold_blocks: DenseBitSet<mir::BasicBlock>,
 
     nop_landing_pads: DenseBitSet<mir::BasicBlock>,
 
@@ -161,6 +161,7 @@ enum LocalRef<'tcx, V> {
     PendingOperand,
 }
 
+#[derive(Debug)]
 pub enum IntrinsicResult<'tcx, V> {
     /// This intrinsic created an operand without using the `result_place` argument.
     ///
@@ -217,19 +218,12 @@ pub fn codegen_mir<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>>(
     let fn_abi = cx.fn_abi_of_instance(instance, ty::List::empty());
     debug!("fn_abi: {:?}", fn_abi);
 
-    let nop_landing_pads = rustc_mir_transform::remove_noop_landing_pads::find_noop_landing_pads(
-        mir,
-        Some(rustc_mir_transform::remove_noop_landing_pads::ExtraInfo {
-            tcx,
-            instance,
-            typing_env: cx.typing_env(),
-        }),
-    );
+    let nop_landing_pads = tcx.find_noop_landing_pads_for_instance(mir, instance, cx.typing_env());
 
     if tcx.features().ergonomic_clones() {
         let monomorphized_mir = instance.instantiate_mir_and_normalize_erasing_regions(
             tcx,
-            ty::TypingEnv::fully_monomorphized(),
+            cx.typing_env(),
             ty::EarlyBinder::bind(tcx, mir.clone()),
         );
         mir = tcx.arena.alloc(optimize_use_clone::<Bx>(cx, monomorphized_mir));
@@ -240,12 +234,12 @@ pub fn codegen_mir<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>>(
 
     if mir::traversal::mono_reachable(&mir, tcx, instance).any(|(bb, block)| {
         (block.is_cleanup && !nop_landing_pads.contains(bb))
-            || matches!(block.terminator().unwind(), Some(mir::UnwindAction::Terminate(_)))
+            || matches!(block.terminator.unwind(), Some(mir::UnwindAction::Terminate(_)))
     }) {
         start_bx.set_personality_fn(cx.eh_personality());
     }
 
-    let cleanup_kinds = base::wants_new_eh_instructions(tcx.sess)
+    let cleanup_kinds = base::wants_new_eh_instructions(&tcx.sess.target)
         .then(|| analyze::cleanup_kinds(&mir, &nop_landing_pads));
 
     let cached_llbbs: IndexVec<mir::BasicBlock, CachedLlbb<Bx::BasicBlock>> =
@@ -288,11 +282,17 @@ pub fn codegen_mir<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>>(
         fx.compute_per_local_var_debug_info(&mut start_bx).unzip();
     fx.per_local_var_debug_info = per_local_var_debug_info;
 
+    // `traversal_order` initially contains every block reachable through `mono_successors`. This
+    // is an overestimate of the blocks that are actually reachable in practice.
     let mut traversal_order = traversal::mono_reachable_reverse_postorder(mir, tcx, instance);
 
     // Filter out blocks that won't be codegen'd because of nop_landing_pads optimization.
     // FIXME: We might want to integrate the nop_landing_pads analysis into mono reachability.
-    {
+    //
+    // Note: the main loop below would also filter these out via the `CachedLlbb::None` handling.
+    // We filter here in advance because `non_ssa_locals` benefits from a smaller
+    // `traversal_order`.
+    let in_traversal_order = {
         let mut reachable = DenseBitSet::new_empty(mir.basic_blocks.len());
         let mut to_visit = vec![mir::START_BLOCK];
         while let Some(next) = to_visit.pop() {
@@ -303,10 +303,10 @@ pub fn codegen_mir<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>>(
             let block = &mir.basic_blocks[next];
             let successors = block.mono_successors(tcx, instance);
 
-            if let Some(mir::UnwindAction::Cleanup(target)) = block.terminator().unwind()
+            if let Some(mir::UnwindAction::Cleanup(target)) = block.terminator.unwind()
                 && fx.nop_landing_pads.contains(*target)
             {
-                // This edge will not be followed when we actually codegen, so skip generating it here.
+                // This edge will not be followed when we codegen, so skip generating it here.
                 //
                 // It's guaranteed that the cleanup block (`target`) occurs only in
                 // UnwindAction::Cleanup(...) -- i.e., we can't incorrectly filter too much here --
@@ -317,8 +317,14 @@ pub fn codegen_mir<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>>(
             }
         }
 
+        // At this point `reachable` is a subset of `traversal_order`, and we can filter
+        // `traversal_order` further using `reachable`. After the filtering the two contain
+        // identical basic blocks (`traversal_order` being an ordered list, `reachable` being a
+        // bitset).
         traversal_order.retain(|bb| reachable.contains(*bb));
-    }
+
+        reachable
+    };
 
     let memory_locals = analyze::non_ssa_locals(&fx, &traversal_order);
 
@@ -343,6 +349,7 @@ pub fn codegen_mir<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>>(
                         let size = cast.size(&start_bx).max(layout.size);
                         return LocalRef::Place(PlaceRef::alloca_size(&mut start_bx, size, layout));
                     }
+                    PassMode::IndirectUnsized { .. } => bug!("unsized returns are not supported"),
                     _ => {}
                 };
             }
@@ -375,20 +382,67 @@ pub fn codegen_mir<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>>(
     // So drop the builder of `start_llbb` to avoid having two at the same time.
     drop(start_bx);
 
+    // Despite the filtering above, `traversal_order` is still an overestimate of the reachable
+    // blocks, and codegen ignores some edges. An incomplete list of examples:
+    // - For calls that can't unwind, the unwind edge is ignored.
+    // - For drops of types with no drop glue, the unwind edge is ignored.
+    // - For two-target `SwitchInt`s with an unreachable `otherwise`, the `otherwise` block is
+    //   ignored.
+    // - Any blocks that are only reachable via blocks reachable from these ignored edges will also
+    //   be skipped.
+    //
+    // Therefore, if we reach a block that is still `CachedLlbb::None` it has no known predecessors
+    // and we don't need to generate anything for it. However, in very rare cases we can have
+    // irreducible control flow such that we find out a block does have predecessors after we dealt
+    // with it. So we have this outer loop to catch such cases, and iterate until we reach a
+    // fixpoint.
     let mut unreached_blocks = DenseBitSet::new_filled(mir.basic_blocks.len());
-    // Codegen the body of each reachable block using our reverse postorder list.
-    for bb in traversal_order {
-        fx.codegen_block(bb);
-        unreached_blocks.remove(bb);
+    loop {
+        let mut did_something = false;
+        for &bb in traversal_order.iter() {
+            match fx.cached_llbbs[bb] {
+                // The block has no predecessors so far: skip.
+                CachedLlbb::None => {}
+
+                // The block has already been codegen'd as part of its predecessor due to the
+                // successor-merging: skip.
+                CachedLlbb::Skip => {}
+
+                // The block has at least one predecessor.
+                CachedLlbb::Some(llbb) => {
+                    if unreached_blocks.contains(bb) {
+                        // We haven't already codegen'd this block.
+                        fx.codegen_block(bb, llbb);
+                        unreached_blocks.remove(bb);
+                        did_something = true;
+                    }
+                }
+            }
+        }
+        if !did_something {
+            break;
+        }
     }
 
-    // FIXME: These empty unreachable blocks are *mostly* a waste. They are occasionally
-    // targets for a SwitchInt terminator, but the reimplementation of the mono-reachable
-    // simplification in SwitchInt lowering sometimes misses cases that
-    // mono_reachable_reverse_postorder manages to figure out.
-    // The solution is to do something like post-mono GVN. But for now we have this hack.
+    // Furthermore, `unreached_blocks` also contains some blocks that are *referenced* but are
+    // *unreachable*. For these we need to generate a block but it can simply contain
+    // `unreachable`.
     for bb in unreached_blocks.iter() {
-        fx.codegen_block_as_unreachable(bb);
+        match fx.cached_llbbs[bb] {
+            CachedLlbb::None | CachedLlbb::Skip => {}
+            CachedLlbb::Some(llbb) => {
+                // This holds because the `loop` above should have generated code for every `Some`
+                // block in `traversal_order`.
+                assert!(!in_traversal_order.contains(bb));
+
+                // FIXME: These unreachable blocks are occasionally targets for a SwitchInt
+                // terminator, but the reimplementation of the mono-reachable simplification in
+                // SwitchInt lowering sometimes misses cases that
+                // mono_reachable_reverse_postorder manages to figure out. The solution is to
+                // do something like post-mono GVN. But for now we have this hack.
+                fx.codegen_block_as_unreachable(llbb);
+            }
+        }
     }
 }
 
@@ -408,7 +462,7 @@ fn optimize_use_clone<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>>(
                 target,
                 call_source: mir::CallSource::Use,
                 ..
-            } = &bb.terminator().kind
+            } = &bb.terminator.kind
             else {
                 continue;
             };
@@ -421,7 +475,7 @@ fn optimize_use_clone<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>>(
             // doing DefId lookups to figure out what we're actually calling.
             let arg_ty = arg.node.ty(&mir.local_decls, tcx);
 
-            let ty::Ref(_region, inner_ty, mir::Mutability::Not) = *arg_ty.kind() else { continue };
+            let ty::Ref(_region, inner_ty, mir::Mutability::Not) = arg_ty.kind() else { continue };
 
             if !tcx.type_is_copy_modulo_regions(cx.typing_env(), inner_ty) {
                 continue;
@@ -432,7 +486,7 @@ fn optimize_use_clone<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>>(
             let destination_block = target.unwrap();
 
             bb.statements.push(mir::Statement::new(
-                bb.terminator().source_info,
+                bb.terminator.source_info,
                 mir::StatementKind::Assign(Box::new((
                     *destination,
                     mir::Rvalue::Use(
@@ -444,7 +498,7 @@ fn optimize_use_clone<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>>(
                 ))),
             ));
 
-            bb.terminator_mut().kind = mir::TerminatorKind::Goto { target: destination_block };
+            bb.terminator.kind = mir::TerminatorKind::goto(destination_block);
         }
     }
 
@@ -501,8 +555,8 @@ fn arg_local_refs<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>>(
                 for i in 0..tupled_arg_tys.len() {
                     let arg = &fx.fn_abi.args[idx];
                     idx += 1;
-                    if let PassMode::Cast { pad_i32: true, .. } = arg.mode {
-                        llarg_idx += 1;
+                    if let PassMode::Cast { pad_i32_count, .. } = arg.mode {
+                        llarg_idx += usize::from(pad_i32_count);
                     }
                     let pr_field = place.project_field(bx, i);
                     bx.store_fn_arg(arg, &mut llarg_idx, pr_field);
@@ -529,8 +583,8 @@ fn arg_local_refs<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>>(
 
             let arg = &fx.fn_abi.args[idx];
             idx += 1;
-            if let PassMode::Cast { pad_i32: true, .. } = arg.mode {
-                llarg_idx += 1;
+            if let PassMode::Cast { pad_i32_count, .. } = arg.mode {
+                llarg_idx += usize::from(pad_i32_count);
             }
 
             if !memory_locals.contains(local) {
@@ -568,15 +622,21 @@ fn arg_local_refs<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>>(
 
             match arg.mode {
                 // Sized indirect arguments
-                PassMode::Indirect { attrs, meta_attrs: None, on_stack: _ } => {
+                PassMode::Indirect { attrs, address_space: _, mode } => {
                     // Don't copy an indirect argument to an alloca, the caller already put it
                     // in a temporary alloca and gave it up.
+                    // AmdgpuKernelArg/byref arguments must not be modified, so always create a
+                    // local alloca for them.
+                    // If the argument is underaligned, then we need to copy it to a higher-aligned
+                    // alloca.
                     // FIXME: lifetimes
+                    let mut needs_alloca = mode == IndirectMode::AmdgpuKernelArg;
                     if let Some(pointee_align) = attrs.pointee_align
-                        && pointee_align < arg.layout.align.abi
+                        && pointee_align < arg.layout.align
                     {
-                        // ...unless the argument is underaligned, then we need to copy it to
-                        // a higher-aligned alloca.
+                        needs_alloca = true;
+                    }
+                    if needs_alloca {
                         let tmp = PlaceRef::alloca(bx, arg.layout);
                         bx.store_fn_arg(arg, &mut llarg_idx, tmp);
                         LocalRef::Place(tmp)
@@ -587,7 +647,7 @@ fn arg_local_refs<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>>(
                     }
                 }
                 // Unsized indirect arguments
-                PassMode::Indirect { attrs: _, meta_attrs: Some(_), on_stack: _ } => {
+                PassMode::IndirectUnsized { attrs: _, meta_attrs: _ } => {
                     // As the storage for the indirect argument lives during
                     // the whole function call, we just copy the wide pointer.
                     let llarg = bx.get_param(llarg_idx);
@@ -668,31 +728,31 @@ fn arg_local_refs<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>>(
 fn find_cold_blocks<'tcx>(
     tcx: TyCtxt<'tcx>,
     mir: &mir::Body<'tcx>,
-) -> IndexVec<mir::BasicBlock, bool> {
+) -> DenseBitSet<mir::BasicBlock> {
     let local_decls = &mir.local_decls;
 
-    let mut cold_blocks: IndexVec<mir::BasicBlock, bool> =
-        IndexVec::from_elem(false, &mir.basic_blocks);
+    let mut cold_blocks: DenseBitSet<mir::BasicBlock> =
+        DenseBitSet::new_empty(mir.basic_blocks.len());
 
     // Traverse all basic blocks from end of the function to the start.
     for (bb, bb_data) in traversal::postorder(mir) {
-        let terminator = bb_data.terminator();
+        let terminator = &bb_data.terminator;
 
         match terminator.kind {
             // If a BB ends with a call to a cold function, mark it as cold.
             mir::TerminatorKind::Call { ref func, .. }
             | mir::TerminatorKind::TailCall { ref func, .. }
-                if let ty::FnDef(def_id, ..) = *func.ty(local_decls, tcx).kind()
+                if let ty::FnDef(def_id, ..) = func.ty(local_decls, tcx).kind()
                     && let attrs = tcx.codegen_fn_attrs(def_id)
                     && attrs.flags.contains(CodegenFnAttrFlags::COLD) =>
             {
-                cold_blocks[bb] = true;
+                cold_blocks.insert(bb);
                 continue;
             }
 
             // If a BB ends with an `unreachable`, also mark it as cold.
             mir::TerminatorKind::Unreachable => {
-                cold_blocks[bb] = true;
+                cold_blocks.insert(bb);
                 continue;
             }
 
@@ -702,10 +762,10 @@ fn find_cold_blocks<'tcx>(
         // If all successors of a BB are cold and there's at least one of them, mark this BB as cold
         let mut succ = terminator.successors();
         if let Some(first) = succ.next()
-            && cold_blocks[first]
-            && succ.all(|s| cold_blocks[s])
+            && cold_blocks.contains(first)
+            && succ.all(|s| cold_blocks.contains(s))
         {
-            cold_blocks[bb] = true;
+            cold_blocks.insert(bb);
         }
     }
 

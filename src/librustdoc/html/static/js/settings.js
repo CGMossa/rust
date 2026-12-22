@@ -81,18 +81,21 @@
      */
     function setEvents(settingsElement) {
         updateLightAndDark();
-        onEachLazy(settingsElement.querySelectorAll("input[type=\"checkbox\"]"), toggle => {
-            const settingId = toggle.id;
-            const settingValue = getSettingValue(settingId);
-            if (settingValue !== null) {
-                toggle.checked = settingValue === "true";
-            }
-            toggle.onchange = () => {
-                changeSetting(toggle.id, toggle.checked);
-            };
-        });
         onEachLazy(
-            settingsElement.querySelectorAll("input[type=\"radio\"]"),
+            settingsElement.querySelectorAll(".setting-check input[type=\"checkbox\"]"),
+            toggle => {
+                const settingId = toggle.id;
+                const settingValue = getSettingValue(settingId);
+                if (settingValue !== null) {
+                    toggle.checked = settingValue === "true";
+                }
+                toggle.onchange = () => {
+                    changeSetting(toggle.id, toggle.checked);
+                };
+            },
+        );
+        onEachLazy(
+            settingsElement.querySelectorAll(".setting-radio input[type=\"radio\"]"),
             /** @param {HTMLInputElement} elem */
             elem => {
                 const settingId = elem.name;
@@ -115,54 +118,78 @@
     }
 
     /**
-     * This function builds the sections inside the "settings page". It takes a `settings` list
-     * as argument which describes each setting and how to render it. It returns a string
-     * representing the raw HTML.
+     * This function builds the sections inside the "settings page". It takes a `tabs` list
+     * as argument which describes each setting and how to render it. It returns an HTMLElement
+     * representing the headers and an HTML string representing the tabs content.
      *
-     * @param {Array<rustdoc.Setting>} settings
+     * @param {Array<rustdoc.SettingsTab>} tabs
      *
-     * @return {string}
+     * @return {(string | HTMLDivElement)[]}
      */
-    function buildSettingsPageSections(settings) {
-        let output = "";
+    function buildSettingsPageSections(tabs) {
+        let output = "<section class='content'>";
+        const headers = document.createElement("div");
+        headers.className = "tabs-header";
 
-        for (const setting of settings) {
-            const js_data_name = setting["js_name"];
-            const setting_name = setting["name"];
+        for (const [index, tab] of tabs.entries()) {
+            const input = document.createElement("input");
+            const settingId = `setting-tab-${tab.name}`;
+            input.id = settingId;
+            input.setAttribute("type", "radio");
+            input.setAttribute("name", "setting-radio");
+            // We prevent the `input` to be focusable so we can handle the `tab` through the label.
+            input.setAttribute("tabindex", "-1");
+            if (index === 0) {
+                input.setAttribute("checked", "");
+            }
+            headers.appendChild(input);
+            const label = document.createElement("label");
+            label.setAttribute("for", settingId);
+            label.setAttribute("tabindex", "0");
+            label.innerText = tab.name;
+            headers.appendChild(label);
 
-            if (setting["options"] !== undefined) {
-                // This is a select setting.
-                output += `\
+            output += "<div>";
+            for (const setting of tab.settings) {
+                const js_data_name = setting["js_name"];
+                const setting_name = setting["name"];
+
+                if (setting["options"] !== undefined) {
+                    // This is a select setting.
+                    output += `\
 <div class="setting-line" id="${js_data_name}">
     <div class="setting-radio-name">${setting_name}</div>
     <div class="setting-radio-choices">`;
-                onEach(setting["options"], option => {
-                    const checked = option === setting["default"] ? " checked" : "";
-                    const full = `${js_data_name}-${option.replace(/ /g,"-")}`;
+                    onEach(setting["options"], option => {
+                        const checked = option === setting["default"] ? " checked" : "";
+                        const full = `${js_data_name}-${option.replace(/ /g,"-")}`;
 
-                    output += `\
+                        output += `\
         <label for="${full}" class="setting-radio">
             <input type="radio" name="${js_data_name}"
                 id="${full}" value="${option}"${checked}>
             <span>${option}</span>
         </label>`;
-                });
-                output += `\
+                    });
+                    output += `\
     </div>
 </div>`;
-            } else {
-                // This is a checkbox toggle.
-                const checked = setting["default"] === true ? " checked" : "";
-                output += `\
+                } else {
+                    // This is a checkbox toggle.
+                    const checked = setting["default"] === true ? " checked" : "";
+                    output += `\
 <div class="setting-line">\
     <label class="setting-check">\
         <input type="checkbox" id="${js_data_name}"${checked}>\
         <span>${setting_name}</span>\
     </label>\
 </div>`;
+                }
             }
+            output += "</div>";
         }
-        return output;
+        output += "</section>";
+        return [headers, output];
     }
 
     /**
@@ -176,96 +203,118 @@
               .split(",").filter(t => t);
         theme_names.push("light", "dark", "ayu");
 
-        const settings = [
+        const tabs = [
             {
-                "name": "Theme",
-                "js_name": "theme",
-                "default": "system preference",
-                "options": theme_names.concat("system preference"),
+                name: "Appearance",
+                settings: [
+                    {
+                        "name": "Theme",
+                        "js_name": "theme",
+                        "default": "system preference",
+                        "options": theme_names.concat("system preference"),
+                    },
+                    {
+                        "name": "Preferred light theme",
+                        "js_name": "preferred-light-theme",
+                        "default": "light",
+                        "options": theme_names,
+                    },
+                    {
+                        "name": "Preferred dark theme",
+                        "js_name": "preferred-dark-theme",
+                        "default": "dark",
+                        "options": theme_names,
+                    },
+                    {
+                        "name": "Use sans serif fonts",
+                        "js_name": "sans-serif-fonts",
+                        "default": false,
+                    },
+                ],
             },
             {
-                "name": "Preferred light theme",
-                "js_name": "preferred-light-theme",
-                "default": "light",
-                "options": theme_names,
+                name: "Interface",
+                settings: [
+                    {
+                        "name": "Hide persistent navigation bar",
+                        "js_name": "hide-sidebar",
+                        "default": false,
+                    },
+                    {
+                        "name": "Hide table of contents",
+                        "js_name": "hide-toc",
+                        "default": false,
+                    },
+                    {
+                        "name": "Hide module navigation",
+                        "js_name": "hide-modnav",
+                        "default": false,
+                    },
+                    {
+                        "name": "Disable keyboard shortcuts",
+                        "js_name": "disable-shortcuts",
+                        "default": false,
+                    },
+                    {
+                        "name": "Directly go to item in search if there is only one result",
+                        "js_name": "go-to-only-result",
+                        "default": false,
+                    },
+                ],
             },
             {
-                "name": "Preferred dark theme",
-                "js_name": "preferred-dark-theme",
-                "default": "dark",
-                "options": theme_names,
-            },
-            {
-                "name": "Auto-hide item contents for large items",
-                "js_name": "auto-hide-large-items",
-                "default": true,
-            },
-            {
-                "name": "Auto-hide item methods' documentation",
-                "js_name": "auto-hide-method-docs",
-                "default": false,
-            },
-            {
-                "name": "Auto-hide trait implementation documentation",
-                "js_name": "auto-hide-trait-implementations",
-                "default": false,
-            },
-            {
-                "name": "Directly go to item in search if there is only one result",
-                "js_name": "go-to-only-result",
-                "default": false,
-            },
-            {
-                "name": "Show line numbers on code examples",
-                "js_name": "line-numbers",
-                "default": false,
-            },
-            {
-                "name": "Hide persistent navigation bar",
-                "js_name": "hide-sidebar",
-                "default": false,
-            },
-            {
-                "name": "Hide table of contents",
-                "js_name": "hide-toc",
-                "default": false,
-            },
-            {
-                "name": "Hide module navigation",
-                "js_name": "hide-modnav",
-                "default": false,
-            },
-            {
-                "name": "Disable keyboard shortcuts",
-                "js_name": "disable-shortcuts",
-                "default": false,
-            },
-            {
-                "name": "Use sans serif fonts",
-                "js_name": "sans-serif-fonts",
-                "default": false,
-            },
-            {
-                "name": "Word wrap source code",
-                "js_name": "word-wrap-source-code",
-                "default": false,
-            },
-            {
-                "name": "Hide deprecated items",
-                "js_name": "hide-deprecated-items",
-                "default": false,
+                name: "Content",
+                settings: [
+                    {
+                        "name": "Show line numbers on code examples",
+                        "js_name": "line-numbers",
+                        "default": false,
+                    },
+                    {
+                        "name": "Word wrap source code",
+                        "js_name": "word-wrap-source-code",
+                        "default": false,
+                    },
+                    {
+                        "name": "Auto-hide item contents for large items",
+                        "js_name": "auto-hide-large-items",
+                        "default": true,
+                    },
+                    {
+                        "name": "Auto-hide item methods' documentation",
+                        "js_name": "auto-hide-method-docs",
+                        "default": false,
+                    },
+                    {
+                        "name": "Auto-hide trait implementation documentation",
+                        "js_name": "auto-hide-trait-implementations",
+                        "default": false,
+                    },
+                    {
+                        "name": "Hide deprecated items",
+                        "js_name": "hide-deprecated-items",
+                        "default": false,
+                    },
+                ],
             },
         ];
 
         // Then we build the DOM.
+        const settings = document.createElement("div");
+        settings.className = "settings tabs";
+        const [headers, settingsTabs] = buildSettingsPageSections(tabs);
+        // @ts-expect-error
+        settings.appendChild(headers);
+        // @ts-expect-error
+        settings.insertAdjacentHTML("beforeend", settingsTabs);
+
         const elementKind = isSettingsPage ? "section" : "div";
-        const innerHTML = `<div class="settings">${buildSettingsPageSections(settings)}</div>`;
         const el = document.createElement(elementKind);
         el.id = "settings";
         if (!isSettingsPage) {
             el.className = "popover";
         }
-        el.innerHTML = innerHTML;
+        el.appendChild(settings);
 
         if (isSettingsPage) {
             const mainElem = document.getElementById(MAIN_ID);
@@ -274,7 +323,7 @@
             }
         } else {
             el.setAttribute("tabindex", "-1");
-            onEachLazy(document.querySelectorAll(".settings-menu"), menu => {
+            onEachLazy(document.getElementsByClassName("settings-menu"), menu => {
                 if (menu.offsetWidth !== 0) {
                     menu.appendChild(el);
                     return true;
@@ -288,7 +337,7 @@
 
     function displaySettings() {
         settingsMenu.style.display = "";
-        onEachLazy(document.querySelectorAll(".settings-menu"), menu => {
+        onEachLazy(document.getElementsByClassName("settings-menu"), menu => {
             if (menu.offsetWidth !== 0) {
                 if (!menu.contains(settingsMenu) && settingsMenu.parentElement) {
                     settingsMenu.parentElement.removeChild(settingsMenu);

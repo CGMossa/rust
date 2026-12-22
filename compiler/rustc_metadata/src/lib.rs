@@ -5,10 +5,11 @@
 #![feature(gen_blocks)]
 #![feature(macro_metavar_expr)]
 #![feature(min_specialization)]
-#![feature(never_type)]
 #![feature(option_into_flat_iter)]
 #![feature(proc_macro_internals)]
+#![feature(register_tool)]
 #![feature(trusted_len)]
+#![register_tool(lint)]
 // tidy-alphabetical-end
 
 pub use rmeta::provide;

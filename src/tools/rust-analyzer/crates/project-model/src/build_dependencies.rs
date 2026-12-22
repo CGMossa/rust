@@ -211,7 +211,10 @@ impl WorkspaceBuildScripts {
             let proc_macro_dylibs: Vec<(String, AbsPathBuf)> = std::fs::read_dir(target_libdir)?
                 .filter_map(|entry| {
                     let dir_entry = entry.ok()?;
-                    if dir_entry.file_type().ok()?.is_file() {
+                    // Use `fs::metadata` rather than `DirEntry::file_type` so that symlinks
+                    // are followed; sysroots assembled out of symlinks (e.g. by nix) link
+                    // the proc-macro dylibs into the target libdir.
+                    if std::fs::metadata(dir_entry.path()).ok()?.is_file() {
                         let path = dir_entry.path();
                         let extension = path.extension()?;
                         if extension == std::env::consts::DLL_EXTENSION {
@@ -253,7 +256,8 @@ impl WorkspaceBuildScripts {
                     if package.targets.iter().any(|&it| {
                         matches!(rustc[it].kind, TargetKind::Lib { is_proc_macro: true })
                     }) {
-                        match proc_macro_dylibs.iter().find(|(name, _)| *name == package.name) {
+                        let normalized_name = package.name.replace('-', "_");
+                        match proc_macro_dylibs.iter().find(|(name, _)| *name == normalized_name) {
                             Some((_, path)) => ProcMacroDylibPath::Path(path.clone()),
                             _ => ProcMacroDylibPath::DylibNotFound,
                         }
@@ -462,9 +466,7 @@ impl WorkspaceBuildScripts {
                     cmd.arg(target_dir.as_ref());
                 }
 
-                if let Some(target) = &config.target {
-                    cmd.args(["--target", target]);
-                }
+                toolchain::cargo_use_targets(toolchain, &mut cmd, config.target.as_slice());
                 let mut lockfile_copy = None;
                 if let Some(toolchain) = toolchain {
                     let lockfile_path =

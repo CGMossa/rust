@@ -12,12 +12,12 @@
 //! * [`discriminant`]
 //!   allows comparing the variants of [`enum`] values while ignoring their fields.
 //!
-//! * [`forget`] and [`ManuallyDrop`]
-//!   prevent destructors from running, which is used in certain kinds of ownership transfer.
-//!   [`needs_drop`]
-//!   tells you whether a type’s destructor even does anything.
+//! * [`DropGuard`] adds ad-hoc destructors;
+//!   [`forget`] and [`ManuallyDrop`] prevent destructors from running,
+//!   which is used in certain kinds of ownership transfer; and
+//!   [`needs_drop`]  tells you whether a type’s destructor even does anything.
 //!
-//! * [`transmute`], [`transmute_copy`], and [`MaybeUninit`]
+//! * [`transmute`], [`transmute_copy`], [`MaybeUninit`], and [`conjure_zst`]
 //!   convert and construct values in [`unsafe`] ways.
 //!
 //! See also the [`alloc`] and [`ptr`] modules for more primitive operations on memory.
@@ -39,7 +39,7 @@ use crate::ub_checks::assert_unsafe_precondition;
 use crate::{clone, cmp, fmt, hash, intrinsics, ptr};
 
 mod alignment;
-#[unstable(feature = "ptr_alignment_type", issue = "102070")]
+#[stable(feature = "alignment_type", since = "CURRENT_RUSTC_VERSION")]
 pub use alignment::Alignment;
 
 mod manually_drop;
@@ -59,7 +59,7 @@ mod transmutability;
 pub use transmutability::{Assume, TransmuteFrom};
 
 mod drop_guard;
-#[unstable(feature = "drop_guard", issue = "144426")]
+#[stable(feature = "drop_guard", since = "1.100.0")]
 pub use drop_guard::DropGuard;
 
 // This one has to be a re-export (rather than wrapping the underlying intrinsic) so that we can do
@@ -290,7 +290,8 @@ pub fn forget_unsized<T: ?Sized>(t: T) {
 ///
 /// ## Size of Unions
 ///
-/// The size of a union is the size of its largest field.
+/// The size of a union is the size of its largest field, rounded up to the union's
+/// alignment (which is the largest of the alignments of its fields).
 ///
 /// Unlike `C`, zero sized unions are not rounded up to one byte in size.
 ///
@@ -461,8 +462,8 @@ pub const fn size_of_val<T: ?Sized>(val: &T) -> usize {
 /// ```
 #[inline]
 #[must_use]
-#[stable(feature = "layout_for_ptr", since = "CURRENT_RUSTC_VERSION")]
-#[rustc_const_stable(feature = "layout_for_ptr", since = "CURRENT_RUSTC_VERSION")]
+#[stable(feature = "layout_for_ptr", since = "1.99.0")]
+#[rustc_const_stable(feature = "layout_for_ptr", since = "1.99.0")]
 pub const unsafe fn size_of_val_raw<T: ?Sized>(val: *const T) -> usize {
     // SAFETY: the caller must provide a valid raw pointer
     unsafe { intrinsics::size_of_val(val) }
@@ -635,8 +636,8 @@ pub const fn align_of_val<T: ?Sized>(val: &T) -> usize {
 /// [type-layout]: ../../reference/type-layout.html#r-layout.primitive
 #[inline]
 #[must_use]
-#[stable(feature = "layout_for_ptr", since = "CURRENT_RUSTC_VERSION")]
-#[rustc_const_stable(feature = "layout_for_ptr", since = "CURRENT_RUSTC_VERSION")]
+#[stable(feature = "layout_for_ptr", since = "1.99.0")]
+#[rustc_const_stable(feature = "layout_for_ptr", since = "1.99.0")]
 pub const unsafe fn align_of_val_raw<T: ?Sized>(val: *const T) -> usize {
     // SAFETY: the caller must provide a valid raw pointer
     unsafe { intrinsics::align_of_val(val) }
@@ -712,15 +713,17 @@ pub const fn needs_drop<T: ?Sized>() -> bool {
 /// This means that, for example, the padding byte in `(u8, u16)` is not
 /// necessarily zeroed.
 ///
-/// There is no guarantee that an all-zero byte-pattern represents a valid value
-/// of some type `T`. For example, the all-zero byte-pattern is not a valid value
-/// for reference types (`&T`, `&mut T`) and function pointers. Using `zeroed`
-/// on such types causes immediate [undefined behavior][ub] because [the Rust
-/// compiler assumes][inv] that there always is a valid value in a variable it
-/// considers initialized.
-///
 /// This has the same effect as [`MaybeUninit::zeroed().assume_init()`][zeroed].
 /// It is useful for FFI sometimes, but should generally be avoided.
+///
+///
+/// # Safety
+///
+/// The all-zero byte-pattern must represent a valid value of type `T`.
+/// For example, it is not valid for reference types (`&T`, `&mut T`) or function
+/// pointers. Using `zeroed` on such types causes immediate [undefined behavior][ub]
+/// because [the Rust compiler assumes][inv] that there always is a valid value in a
+/// variable it considers initialized.
 ///
 /// [zeroed]: MaybeUninit::zeroed
 /// [ub]: ../../reference/behavior-considered-undefined.html
@@ -835,7 +838,7 @@ pub const fn swap<T>(x: &mut T, y: &mut T) {
 
 /// Replaces `dest` with the default value of `T`, returning the previous `dest` value.
 ///
-/// * If you want to replace the values of two variables, see [`swap`].
+/// * If you want to switch the values of two variables, see [`swap`].
 /// * If you want to replace with a passed value instead of the default value, see [`replace`].
 ///
 /// # Examples
@@ -1243,6 +1246,13 @@ pub const unsafe fn transmute_prefix<Src, Dst>(src: Src) -> Dst {
 ///
 /// It will not be stabilized under this name.
 ///
+/// # Safety
+///
+/// Refer to [`transmute`] for safety requirements.
+/// This function is semantically identical to `transmute`.
+///
+/// [`transmute`]: crate::mem::transmute
+///
 /// # Examples
 ///
 /// ```
@@ -1275,6 +1285,82 @@ pub const unsafe fn transmute_neo<Src, Dst>(src: Src) -> Dst {
 /// See the [`discriminant`] function in this module for more information.
 #[stable(feature = "discriminant_value", since = "1.21.0")]
 pub struct Discriminant<T>(<T as DiscriminantKind>::Discriminant);
+
+/// Implementation detail for [`Discriminant::ord`].
+#[unstable(feature = "discriminant_ord", issue = "165438")]
+pub struct DiscriminantOrd<T>(<T as DiscriminantKind>::Discriminant);
+
+impl<T> Discriminant<T> {
+    /// Returns an ordering key for this [`Discriminant`] that has an unstable
+    /// implementation with regards to *semantic versioning*. This is not to be
+    /// confused with an [*"unstable sort"*].
+    ///
+    /// Because all types have a publicly accessible [`Discriminant`], regardless
+    /// of whether the order of said type is a part of its stability guarantees,
+    /// the exact ordering of the returned [`DiscriminantOrd`] cannot be relied on
+    /// for stability across crate boundaries. This is similar to the stability
+    /// of the size of a type as returned by [`size_of`].
+    ///
+    /// Discriminants from enums will be ordered based on the source declaration
+    /// and assigned values of their variants, consistent with derived implementations
+    /// of [`PartialOrd`] and [`Ord`]. All other kinds of discriminants have an
+    /// *unspecified*  ordering, but will _typically_ be trivially ordered as equivalent.
+    ///
+    /// Users of this function should instead rely on the [`Ord`] implementation
+    /// of `T` wherever possible.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// #![feature(discriminant_ord)]
+    ///
+    /// use std::cmp::Ordering;
+    /// use std::mem::discriminant;
+    /// # use std::assert_matches;
+    ///
+    /// enum Foo { A(i32), B(i32) }
+    ///
+    /// // Equivalent variants will compare equal regardless of contained data
+    /// assert_matches!(
+    ///     discriminant(&Foo::A(1)).ord().cmp(&discriminant(&Foo::A(2)).ord()),
+    ///     Ordering::Equal,
+    /// );
+    ///
+    /// // Non-equivalent variants will compare not-equal
+    /// assert_matches!(
+    ///     discriminant(&Foo::A(1)).ord().cmp(&discriminant(&Foo::B(1)).ord()),
+    ///     Ordering::Less | Ordering::Greater,
+    /// );
+    /// ```
+    ///
+    /// Upstream libraries and the compiler are free to change the exact ordering
+    /// of discriminants unless they are explicitly documented as stable.
+    /// The below _may_ break at any time:
+    ///
+    /// ```should_panic
+    /// # #![feature(discriminant_ord)]
+    /// #
+    /// # use std::cmp::Ordering;
+    /// # use std::mem::discriminant;
+    /// # use std::assert_matches;
+    /// #
+    /// # enum Foo { B(i32), A(i32) } // Deliberately swapped so this example panics
+    /// #
+    /// // Foo::A is declared before Foo::B, but that ordering is not stable
+    /// assert_matches!(
+    ///     discriminant(&Foo::A(0)).ord().cmp(&discriminant(&Foo::B(0)).ord()),
+    ///     Ordering::Less,
+    /// );
+    /// ```
+    ///
+    /// ["unstable sort"]: slice::sort_unstable
+    #[unstable(feature = "discriminant_ord", issue = "165438")]
+    #[must_use]
+    #[inline]
+    pub const fn ord(&self) -> DiscriminantOrd<T> {
+        DiscriminantOrd::<T>(self.0)
+    }
+}
 
 // N.B. These trait implementations cannot be derived because we don't want any bounds on T.
 
@@ -1313,6 +1399,58 @@ impl<T> hash::Hash for Discriminant<T> {
 impl<T> fmt::Debug for Discriminant<T> {
     fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt.debug_tuple("Discriminant").field(&self.0).finish()
+    }
+}
+
+#[unstable(feature = "discriminant_ord", issue = "165438")]
+impl<T> Copy for DiscriminantOrd<T> {}
+
+#[unstable(feature = "discriminant_ord", issue = "165438")]
+impl<T> clone::Clone for DiscriminantOrd<T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+#[doc(hidden)]
+#[unstable(feature = "trivial_clone", issue = "none")]
+unsafe impl<T> TrivialClone for DiscriminantOrd<T> {}
+
+#[unstable(feature = "discriminant_ord", issue = "165438")]
+impl<T> cmp::PartialEq for DiscriminantOrd<T> {
+    fn eq(&self, rhs: &Self) -> bool {
+        self.0 == rhs.0
+    }
+}
+
+#[unstable(feature = "discriminant_ord", issue = "165438")]
+impl<T> cmp::Eq for DiscriminantOrd<T> {}
+
+#[unstable(feature = "discriminant_ord", issue = "165438")]
+impl<T> hash::Hash for DiscriminantOrd<T> {
+    fn hash<H: hash::Hasher>(&self, state: &mut H) {
+        self.0.hash(state);
+    }
+}
+
+#[unstable(feature = "discriminant_ord", issue = "165438")]
+impl<T> fmt::Debug for DiscriminantOrd<T> {
+    fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt.debug_tuple("DiscriminantOrd").field(&self.0).finish()
+    }
+}
+
+#[unstable(feature = "discriminant_ord", issue = "165438")]
+impl<T> cmp::PartialOrd for DiscriminantOrd<T> {
+    fn partial_cmp(&self, other: &Self) -> Option<cmp::Ordering> {
+        self.0.partial_cmp(&other.0)
+    }
+}
+
+#[unstable(feature = "discriminant_ord", issue = "165438")]
+impl<T> cmp::Ord for DiscriminantOrd<T> {
+    fn cmp(&self, other: &Self) -> cmp::Ordering {
+        self.0.cmp(&other.0)
     }
 }
 
@@ -1427,7 +1565,6 @@ pub const fn discriminant<T>(v: &T) -> Discriminant<T> {
 /// # Examples
 ///
 /// ```
-/// # #![feature(never_type)]
 /// # #![feature(variant_count)]
 ///
 /// use std::mem;
@@ -1469,7 +1606,7 @@ pub trait SizedTypeProperties: Sized {
     const ALIGN: usize = intrinsics::align_of::<Self>();
 
     #[doc(hidden)]
-    #[unstable(feature = "ptr_alignment_type", issue = "102070")]
+    #[unstable(feature = "sized_type_properties", issue = "none")]
     const ALIGNMENT: Alignment = {
         // This can't panic since type alignment is always a power of two.
         Alignment::new(Self::ALIGN).unwrap()
@@ -1656,10 +1793,10 @@ impl<T> SizedTypeProperties for T {}
     note = "this macro expects a container type and a (nested) field path, like `offset_of!(Type, field)`"
 )]
 #[doc(alias = "memoffset")]
-#[allow_internal_unstable(builtin_syntax, core_intrinsics)]
+#[allow_internal_unstable(core_intrinsics, internal_syntax)]
 #[diagnostic::opaque]
 pub macro offset_of($Container:ty, $($fields:expr)+ $(,)?) {
-    const { builtin # offset_of($Container, $($fields)+) }
+    const { k#offset_of($Container, $($fields)+) }
 }
 
 /// Create a fresh instance of the inhabited ZST type `T`.
@@ -1693,7 +1830,6 @@ pub macro offset_of($Container:ty, $($fields:expr)+ $(,)?) {
 /// # Examples
 ///
 /// ```
-/// #![feature(mem_conjure_zst)]
 /// use std::mem::conjure_zst;
 ///
 /// assert_eq!(unsafe { conjure_zst::<()>() }, ());
@@ -1701,8 +1837,9 @@ pub macro offset_of($Container:ty, $($fields:expr)+ $(,)?) {
 /// ```
 ///
 /// [inhabited]: https://doc.rust-lang.org/reference/glossary.html#inhabited
-#[unstable(feature = "mem_conjure_zst", issue = "95383")]
-#[rustc_const_unstable(feature = "mem_conjure_zst", issue = "95383")]
+#[stable(feature = "mem_conjure_zst", since = "1.100.0")]
+#[rustc_const_stable(feature = "mem_conjure_zst", since = "1.100.0")]
+#[rustc_allow_const_fn_unstable(const_type_name)] // type_name() called only at run time
 pub const unsafe fn conjure_zst<T>() -> T {
     const_assert!(
         T::IS_ZST,

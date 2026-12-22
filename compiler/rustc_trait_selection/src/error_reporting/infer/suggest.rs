@@ -48,8 +48,8 @@ impl<'tcx> TypeErrCtxt<'_, 'tcx> {
         second_span: Span,
     ) -> Option<SuggestRemoveSemiOrReturnBinding> {
         let remove_semicolon = [
-            (first_id, self.resolve_vars_if_possible(second_ty)),
-            (second_id, self.resolve_vars_if_possible(first_ty)),
+            (first_id, self.deeply_resolve_ignoring_regions(second_ty)),
+            (second_id, self.deeply_resolve_ignoring_regions(first_ty)),
         ]
         .into_iter()
         .find_map(|(id, ty)| {
@@ -109,7 +109,9 @@ impl<'tcx> TypeErrCtxt<'_, 'tcx> {
                         let variant_path =
                             with_no_trimmed_paths!(self.tcx.def_path_str(variant.def_id));
                         // FIXME #56861: DRYer prelude filtering
-                        if let Some(path) = variant_path.strip_prefix("std::prelude::")
+                        if let Some(path) = variant_path
+                            .strip_prefix("std::prelude::")
+                            .or_else(|| variant_path.strip_prefix("core::prelude::"))
                             && let Some((_, path)) = path.split_once("::")
                         {
                             return Some(path.to_string());
@@ -159,8 +161,9 @@ impl<'tcx> TypeErrCtxt<'_, 'tcx> {
     /// ```
     ///
     /// This routine checks if the found type `T` implements `Future<Output=U>` where `U` is the
-    /// expected type. If this is the case, and we are inside of an async body, it suggests adding
-    /// `.await` to the tail of the expression.
+    /// expected type. In an async body, it suggests adding `.await` to the expression. For a
+    /// return expression in a synchronous function, it suggests making the function async and
+    /// awaiting the expression together.
     pub(super) fn suggest_await_on_expect_found(
         &self,
         cause: &ObligationCause<'tcx>,
@@ -178,11 +181,14 @@ impl<'tcx> TypeErrCtxt<'_, 'tcx> {
                 hir::CoroutineDesugaring::Async | hir::CoroutineDesugaring::AsyncGen,
                 _,
             )) => (),
-            None
-            | Some(
+            Some(
                 hir::CoroutineKind::Coroutine(_)
                 | hir::CoroutineKind::Desugared(hir::CoroutineDesugaring::Gen, _),
             ) => return,
+            None => {
+                self.suggest_add_async_for_tail_return_expr(cause, exp_span, exp_found, diag);
+                return;
+            }
         }
 
         if let ObligationCauseCode::CompareImplItem { .. } = cause.code() {
@@ -265,6 +271,64 @@ impl<'tcx> TypeErrCtxt<'_, 'tcx> {
         };
         if let Some(subdiag) = subdiag {
             diag.subdiagnostic(subdiag);
+        }
+    }
+
+    fn suggest_add_async_for_tail_return_expr(
+        &self,
+        cause: &ObligationCause<'tcx>,
+        exp_span: Span,
+        exp_found: &ty::error::ExpectedFound<Ty<'tcx>>,
+        diag: &mut Diag<'_>,
+    ) {
+        let (ObligationCauseCode::BlockTailExpression(return_hir_id, ..)
+        | ObligationCauseCode::ReturnValue(return_hir_id)) = cause.code()
+        else {
+            return;
+        };
+
+        let body_def_id = cause.body_def_id;
+        if !self.tcx.sess.at_least_rust_2018() || self.tcx.is_entrypoint(body_def_id.to_def_id()) {
+            return;
+        }
+
+        let node = self.tcx.hir_node_by_def_id(body_def_id);
+        let (item_span, vis_span) = match node {
+            Node::Item(item) if matches!(item.kind, hir::ItemKind::Fn { .. }) => {
+                (item.span, item.vis_span)
+            }
+            Node::ImplItem(item) if matches!(item.kind, hir::ImplItemKind::Fn(..)) => {
+                let Some(vis_span) = item.vis_span() else { return };
+                (item.span, vis_span)
+            }
+            _ => return,
+        };
+        let Some(sig) = node.fn_sig() else {
+            return;
+        };
+        if sig.header.asyncness.is_async()
+            || sig.header.constness != hir::Constness::NotConst
+            || item_span.from_expansion()
+        {
+            return;
+        }
+
+        let (async_span, async_prefix) = if vis_span.is_empty() {
+            (item_span.shrink_to_lo(), "async ".to_string())
+        } else {
+            (vis_span.shrink_to_hi(), " async".to_string())
+        };
+        let body_hir_id = self.tcx.local_def_id_to_hir_id(body_def_id);
+        if self.tcx.hir_get_fn_id_for_return_block(*return_hir_id) == Some(body_hir_id)
+            && let Some(found) = self.tcx.get_impl_future_output_ty(exp_found.found)
+            && self.same_type_modulo_infer(exp_found.expected, found)
+            && exp_span.can_be_used_for_suggestions()
+        {
+            diag.subdiagnostic(ConsiderAddingAwait::MakeFunctionAsync {
+                async_span,
+                async_prefix,
+                await_span: exp_span.shrink_to_hi(),
+            });
         }
     }
 
@@ -384,7 +448,7 @@ impl<'tcx> TypeErrCtxt<'_, 'tcx> {
                     Applicability::HasPlaceholders,
                 );
             } else {
-                diag.span_suggestion_short(
+                diag.span_suggestion_label(
                     span_semi,
                     "remove this semicolon to return this value",
                     "",
@@ -413,16 +477,16 @@ impl<'tcx> TypeErrCtxt<'_, 'tcx> {
             (ty::FnPtr(sig_tys, hdr), ty::FnDef(did, args)) => {
                 let args = args.no_bound_vars().unwrap();
 
-                let sig = sig_tys.with(*hdr);
+                let sig = sig_tys.with(hdr);
                 let expected_sig = self.normalize_fn_sig(Unnormalized::new_wip(sig));
                 let found_sig =
-                    self.normalize_fn_sig(self.tcx.fn_sig(*did).instantiate(self.tcx, args));
+                    self.normalize_fn_sig(self.tcx.fn_sig(did).instantiate(self.tcx, args));
 
-                let fn_name = self.tcx.def_path_str_with_args(*did, args);
+                let fn_name = self.tcx.def_path_str_with_args(did, args);
 
                 if !self.same_type_modulo_infer(found_sig, expected_sig)
                     || !sig.is_suggestable(self.tcx, true)
-                    || self.tcx.intrinsic(*did).is_some()
+                    || self.tcx.intrinsic(did).is_some()
                 {
                     return;
                 }
@@ -455,24 +519,26 @@ impl<'tcx> TypeErrCtxt<'_, 'tcx> {
                 let args2 = args2.no_bound_vars().unwrap();
 
                 let expected_sig =
-                    self.normalize_fn_sig(self.tcx.fn_sig(*did1).instantiate(self.tcx, args1));
+                    self.normalize_fn_sig(self.tcx.fn_sig(did1).instantiate(self.tcx, args1));
                 let found_sig =
-                    self.normalize_fn_sig(self.tcx.fn_sig(*did2).instantiate(self.tcx, args2));
+                    self.normalize_fn_sig(self.tcx.fn_sig(did2).instantiate(self.tcx, args2));
 
-                if self.same_type_modulo_infer(expected_sig, found_sig) {
+                let expected_sig_anon = self.tcx.anonymize_bound_vars(expected_sig);
+                let found_sig_anon = self.tcx.anonymize_bound_vars(found_sig);
+                if self.same_type_modulo_infer(expected_sig_anon, found_sig_anon) {
                     diag.subdiagnostic(FnUniqTypes);
                 }
 
                 if !self.same_type_modulo_infer(found_sig, expected_sig)
                     || !found_sig.is_suggestable(self.tcx, true)
                     || !expected_sig.is_suggestable(self.tcx, true)
-                    || self.tcx.intrinsic(*did1).is_some()
-                    || self.tcx.intrinsic(*did2).is_some()
+                    || self.tcx.intrinsic(did1).is_some()
+                    || self.tcx.intrinsic(did2).is_some()
                 {
                     return;
                 }
 
-                let fn_name = self.tcx.def_path_str_with_args(*did2, args2);
+                let fn_name = self.tcx.def_path_str_with_args(did2, args2);
 
                 let Some(span) = span else {
                     diag.subdiagnostic(FnConsiderCastingBoth { sig: expected_sig });
@@ -500,14 +566,14 @@ impl<'tcx> TypeErrCtxt<'_, 'tcx> {
                 let args = args.no_bound_vars().unwrap();
 
                 let expected_sig =
-                    self.normalize_fn_sig(self.tcx.fn_sig(*did).instantiate(self.tcx, args));
-                let found_sig = self.normalize_fn_sig(Unnormalized::new_wip(sig_tys.with(*hdr)));
+                    self.normalize_fn_sig(self.tcx.fn_sig(did).instantiate(self.tcx, args));
+                let found_sig = self.normalize_fn_sig(Unnormalized::new_wip(sig_tys.with(hdr)));
 
                 if !self.same_type_modulo_infer(found_sig, expected_sig) {
                     return;
                 }
 
-                let fn_name = self.tcx.def_path_str_with_args(*did, args);
+                let fn_name = self.tcx.def_path_str_with_args(did, args);
 
                 let casting = if expected.is_ref() {
                     format!("&({fn_name} as {found_sig})")
@@ -547,9 +613,9 @@ impl<'tcx> TypeErrCtxt<'_, 'tcx> {
     ) -> Option<SuggestAsRefKind> {
         if let (ty::Adt(exp_def, exp_args), ty::Ref(_, found_ty, _)) =
             (expected.kind(), found.kind())
-            && let ty::Adt(found_def, found_args) = *found_ty.kind()
+            && let ty::Adt(found_def, found_args) = found_ty.kind()
         {
-            if exp_def == &found_def {
+            if exp_def == found_def {
                 let have_as_ref = &[
                     (sym::Option, SuggestAsRefKind::Option),
                     (sym::Result, SuggestAsRefKind::Result),
@@ -559,7 +625,7 @@ impl<'tcx> TypeErrCtxt<'_, 'tcx> {
                 }) {
                     let mut show_suggestion = true;
                     for (exp_ty, found_ty) in std::iter::zip(exp_args.types(), found_args.types()) {
-                        match *exp_ty.kind() {
+                        match exp_ty.kind() {
                             ty::Ref(_, exp_ty, _) => {
                                 match (exp_ty.kind(), found_ty.kind()) {
                                     (_, ty::Param(_))
@@ -617,7 +683,7 @@ impl<'tcx> TypeErrCtxt<'_, 'tcx> {
                 match ex.kind {
                     hir::ExprKind::If(cond, _, _) => {
                         self.found_if = true;
-                        walk_expr(self, cond)?;
+                        self.visit_expr(cond)?;
                         self.found_if = false;
                         ControlFlow::Continue(())
                     }
@@ -864,7 +930,7 @@ impl<'tcx> TypeErrCtxt<'_, 'tcx> {
                     .as_ref()
                     .and_then(|typeck_results| typeck_results.node_type_opt(*hir_id))
             {
-                let pat_ty = self.resolve_vars_if_possible(pat_ty);
+                let pat_ty = self.deeply_resolve_ignoring_regions(pat_ty);
                 if self.same_type_modulo_infer(pat_ty, expected_ty)
                     && !(pat_ty, expected_ty).references_error()
                     && shadowed.insert(ident.name)

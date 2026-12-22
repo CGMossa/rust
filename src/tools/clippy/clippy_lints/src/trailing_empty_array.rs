@@ -1,9 +1,8 @@
 use clippy_utils::diagnostics::span_lint_and_help;
 use clippy_utils::{has_repr_attr, is_in_test};
 use rustc_hir::{Item, ItemKind};
-use rustc_lint::{LateContext, LateLintPass};
+use rustc_lint::{LateContext, LateLintPass, declare_lint_pass};
 use rustc_middle::ty;
-use rustc_session::declare_lint_pass;
 
 declare_clippy_lint! {
     /// ### What it does
@@ -64,7 +63,7 @@ fn is_struct_with_trailing_zero_sized_array<'tcx>(cx: &LateContext<'tcx>, item: 
             cx.typing_env(),
             cx.tcx.type_of(last_field.def_id).instantiate_identity(),
         )
-        && let ty::Array(_, array_len) = *field_ty.kind()
+        && let ty::Array(_, array_len) = field_ty.kind()
         && let Some(0) = array_len.try_to_target_usize(cx.tcx)
     {
         true

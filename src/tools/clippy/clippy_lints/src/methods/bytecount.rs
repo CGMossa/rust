@@ -1,5 +1,5 @@
 use clippy_utils::diagnostics::span_lint_and_sugg;
-use clippy_utils::res::{MaybeDef, MaybeResPath};
+use clippy_utils::res::{MaybeDef as _, MaybeResPath as _};
 use clippy_utils::source::snippet_with_applicability;
 use clippy_utils::visitors::is_local_used;
 use clippy_utils::{peel_blocks, peel_ref_operators, strip_pat_refs, sym};
@@ -38,7 +38,7 @@ pub(super) fn check<'tcx>(
         } else {
             return;
         }
-        && ty::Uint(UintTy::U8) == *cx.typeck_results().expr_ty(needle).peel_refs().kind()
+        && ty::Uint(UintTy::U8) == cx.typeck_results().expr_ty(needle).peel_refs().kind()
         && !is_local_used(cx, needle, arg_id)
     {
         let haystack = if let ExprKind::MethodCall(path, receiver, [], _) = filter_recv.kind {

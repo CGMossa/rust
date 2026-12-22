@@ -13,11 +13,20 @@ allow-unauthenticated = [
     "E-*",
     "F-*",
     "I-*",
+    "O-*",
     "S-*",
     "SO-*",
+    "T-*",
     "UO-*",
-    "needs-triage",
+    "X-*",
+    "beta-nominated",
+    "llm-assisted",
+    "needs-*",
+    "new-unstable-option",
     "regression-*",
+    "stable-nominated",
+    "unstable-language-feature",
+    "unstable-option",
 ]
 
 # ------------------------------------------------------------------------------
@@ -28,6 +37,7 @@ allow-unauthenticated = [
 new_issue = true
 exclude_labels = [
     "C-tracking-issue",
+    "C-discussion",
 ]
 
 # By default, we will tag merged PRs with `release-notes`; they can be removed
@@ -51,13 +61,24 @@ exclude_labels = [
 [autolabel."A-CI"]
 trigger_files = [
     ".github/workflows",
-    "check_diff",
     "ci",
+    "diff_check",
 ]
 
 [autolabel."A-meta"]
 trigger_files = [
     "triagebot.toml",
+]
+
+[autolabel."A-dependencies"]
+trigger_files = [
+    "Cargo.lock",
+    "Cargo.toml",
+]
+
+[autolabel."A-diff-check"]
+trigger_files = [
+    "diff_check",
 ]
 
 # ------------------------------------------------------------------------------
@@ -102,3 +123,15 @@ add_labels = ["S-waiting-on-review"]
 # ------------------------------------------------------------------------------
 
 [assign]
+
+# ------------------------------------------------------------------------------
+# Misc
+# ------------------------------------------------------------------------------
+
+# Canonicalize issue numbers to avoid closing the wrong issue
+# when commits are included in subtrees, as well as warning links in commits.
+# Documentation at: https://forge.rust-lang.org/triagebot/issue-links.html
+[issue-links]
+# This prevents links from resolving to the wrong repository when the subtree is
+# merged upstream while still allowing issue links in commits.
+check-commits = "uncanonicalized"

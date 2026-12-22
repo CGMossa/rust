@@ -4,6 +4,7 @@ use crate::os::raw::{c_char, c_uint, c_void};
 
 pub const SOLID_NET_ERR_BASE: c_int = -2000;
 pub const EINPROGRESS: c_int = SOLID_NET_ERR_BASE - libc::EINPROGRESS;
+pub const EMSGSIZE: c_int = SOLID_NET_ERR_BASE - libc::EMSGSIZE;
 
 pub const AF_INET6: i32 = 10;
 pub const AF_INET: i32 = 2;
@@ -119,7 +120,10 @@ pub struct sockaddr_storage {
     pub ss_family: sa_family_t,
     pub s2_data1: [c_char; 2usize],
     pub s2_data2: [u32; 3usize],
+    pub s2_data3: [u32; 3usize],
 }
+
+const _: () = assert!(size_of::<sockaddr_storage>() >= size_of::<sockaddr_in6>());
 
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]

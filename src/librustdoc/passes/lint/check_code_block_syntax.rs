@@ -41,8 +41,8 @@ fn check_rust_syntax(
         is_precise_span: bool,
     }
 
-    impl<'a, 'b> Diagnostic<'a, ()> for CodeblockError<'b> {
-        fn into_diag(self, dcx: DiagCtxtHandle<'a>, level: Level) -> Diag<'a, ()> {
+    impl<'a, 'b> Diagnostic<'a> for CodeblockError<'b> {
+        fn into_diag(self, dcx: DiagCtxtHandle<'a>, level: Level) -> Diag<'a> {
             let Self { buffer, code_block, span, is_precise_span } = self;
 
             let mut lint = Diag::new(
@@ -74,7 +74,7 @@ fn check_rust_syntax(
                         format!("{explanation}: ```text"),
                     );
                 } else if empty_block {
-                    lint.span_suggestion(
+                    lint.span_suggestion_verbose(
                         span.from_inner(InnerSpan::new(0, 3)).shrink_to_hi(),
                         explanation,
                         "text",

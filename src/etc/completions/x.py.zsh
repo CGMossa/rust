@@ -335,6 +335,7 @@ _arguments "${_arguments_options[@]}" : \
 '*--reproducible-artifact=[Additional reproducible artifacts that should be added to the reproducible artifacts archive]:REPRODUCIBLE_ARTIFACT:_default' \
 '*--set=[override options in bootstrap.toml]:section.option=value:' \
 '--ci=[Make bootstrap to behave as it'\''s running on the CI environment or not]:bool:(true false)' \
+'--allow-dirty[Pass \`--allow-dirty\` to \`cargo fix\`, allowing it to run even if the current git checkout has uncommitted changes]' \
 '(-q --quiet)*-v[use verbose output (-vv for very verbose)]' \
 '(-q --quiet)*--verbose[use verbose output (-vv for very verbose)]' \
 '(-v --verbose)-q[use quiet output]' \
@@ -1118,10 +1119,13 @@ _arguments "${_arguments_options[@]}" : \
         case $line[3] in
             (eprintln)
 _arguments "${_arguments_options[@]}" : \
-'*--include=[Select the benchmarks that you want to run (separated by commas). If unspecified, all benchmarks will be executed]:INCLUDE:_default' \
-'*--exclude=[Select the benchmarks matching a prefix in this comma-separated list that you don'\''t want to run]:EXCLUDE:_default' \
+'*--exact-match=[Only benchmarks that exactly match the given name(s) will be executed. You can pass multiple names separated by commas]:EXACT_MATCH:_default' \
+'*--include=[Only benchmarks starting with the given prefix(es) will be executed. You can pass multiple prefixes separated by commas. If unspecified, all benchmarks will be executed]:INCLUDE:_default' \
+'*--exclude=[Benchmarks starting with the given prefix(es) will NOT be executed. You can pass multiple prefixes separated by commas]:EXCLUDE:_default' \
 '*--scenarios=[Select the scenarios that should be benchmarked]:SCENARIOS:(Full IncrFull IncrUnchanged IncrPatched)' \
-'*--profiles=[Select the profiles that should be benchmarked]:PROFILES:(Check Debug Doc Opt Clippy)' \
+'*--profiles=[Select the profiles that should be benchmarked]:PROFILES:(Check Debug Doc DocJson Opt Clippy)' \
+'--database-path=[]:DATABASE_PATH:_default' \
+'*--frontend-threads=[Comma-separated list of thread counts for the parallel frontend. Maps directly to the \`-Zthreads\` rustc option. If unspecified, \`rustc-perf\` uses only 1]:FRONTEND_THREADS:_default' \
 '--config=[TOML configuration file for build]:FILE:_files' \
 '--build-dir=[Build directory, overrides \`build.build-dir\` in \`bootstrap.toml\`]:DIR:_files -/' \
 '--build=[host target of the stage0 compiler]:BUILD:' \
@@ -1144,6 +1148,7 @@ _arguments "${_arguments_options[@]}" : \
 '*--reproducible-artifact=[Additional reproducible artifacts that should be added to the reproducible artifacts archive]:REPRODUCIBLE_ARTIFACT:_default' \
 '*--set=[override options in bootstrap.toml]:section.option=value:' \
 '--ci=[Make bootstrap to behave as it'\''s running on the CI environment or not]:bool:(true false)' \
+'--purge[Purge previously computed benchmark results matching the given parameters]' \
 '(-q --quiet)*-v[use verbose output (-vv for very verbose)]' \
 '(-q --quiet)*--verbose[use verbose output (-vv for very verbose)]' \
 '(-v --verbose)-q[use quiet output]' \
@@ -1167,10 +1172,13 @@ _arguments "${_arguments_options[@]}" : \
 ;;
 (samply)
 _arguments "${_arguments_options[@]}" : \
-'*--include=[Select the benchmarks that you want to run (separated by commas). If unspecified, all benchmarks will be executed]:INCLUDE:_default' \
-'*--exclude=[Select the benchmarks matching a prefix in this comma-separated list that you don'\''t want to run]:EXCLUDE:_default' \
+'*--exact-match=[Only benchmarks that exactly match the given name(s) will be executed. You can pass multiple names separated by commas]:EXACT_MATCH:_default' \
+'*--include=[Only benchmarks starting with the given prefix(es) will be executed. You can pass multiple prefixes separated by commas. If unspecified, all benchmarks will be executed]:INCLUDE:_default' \
+'*--exclude=[Benchmarks starting with the given prefix(es) will NOT be executed. You can pass multiple prefixes separated by commas]:EXCLUDE:_default' \
 '*--scenarios=[Select the scenarios that should be benchmarked]:SCENARIOS:(Full IncrFull IncrUnchanged IncrPatched)' \
-'*--profiles=[Select the profiles that should be benchmarked]:PROFILES:(Check Debug Doc Opt Clippy)' \
+'*--profiles=[Select the profiles that should be benchmarked]:PROFILES:(Check Debug Doc DocJson Opt Clippy)' \
+'--database-path=[]:DATABASE_PATH:_default' \
+'*--frontend-threads=[Comma-separated list of thread counts for the parallel frontend. Maps directly to the \`-Zthreads\` rustc option. If unspecified, \`rustc-perf\` uses only 1]:FRONTEND_THREADS:_default' \
 '--config=[TOML configuration file for build]:FILE:_files' \
 '--build-dir=[Build directory, overrides \`build.build-dir\` in \`bootstrap.toml\`]:DIR:_files -/' \
 '--build=[host target of the stage0 compiler]:BUILD:' \
@@ -1193,6 +1201,7 @@ _arguments "${_arguments_options[@]}" : \
 '*--reproducible-artifact=[Additional reproducible artifacts that should be added to the reproducible artifacts archive]:REPRODUCIBLE_ARTIFACT:_default' \
 '*--set=[override options in bootstrap.toml]:section.option=value:' \
 '--ci=[Make bootstrap to behave as it'\''s running on the CI environment or not]:bool:(true false)' \
+'--purge[Purge previously computed benchmark results matching the given parameters]' \
 '(-q --quiet)*-v[use verbose output (-vv for very verbose)]' \
 '(-q --quiet)*--verbose[use verbose output (-vv for very verbose)]' \
 '(-v --verbose)-q[use quiet output]' \
@@ -1216,10 +1225,13 @@ _arguments "${_arguments_options[@]}" : \
 ;;
 (cachegrind)
 _arguments "${_arguments_options[@]}" : \
-'*--include=[Select the benchmarks that you want to run (separated by commas). If unspecified, all benchmarks will be executed]:INCLUDE:_default' \
-'*--exclude=[Select the benchmarks matching a prefix in this comma-separated list that you don'\''t want to run]:EXCLUDE:_default' \
+'*--exact-match=[Only benchmarks that exactly match the given name(s) will be executed. You can pass multiple names separated by commas]:EXACT_MATCH:_default' \
+'*--include=[Only benchmarks starting with the given prefix(es) will be executed. You can pass multiple prefixes separated by commas. If unspecified, all benchmarks will be executed]:INCLUDE:_default' \
+'*--exclude=[Benchmarks starting with the given prefix(es) will NOT be executed. You can pass multiple prefixes separated by commas]:EXCLUDE:_default' \
 '*--scenarios=[Select the scenarios that should be benchmarked]:SCENARIOS:(Full IncrFull IncrUnchanged IncrPatched)' \
-'*--profiles=[Select the profiles that should be benchmarked]:PROFILES:(Check Debug Doc Opt Clippy)' \
+'*--profiles=[Select the profiles that should be benchmarked]:PROFILES:(Check Debug Doc DocJson Opt Clippy)' \
+'--database-path=[]:DATABASE_PATH:_default' \
+'*--frontend-threads=[Comma-separated list of thread counts for the parallel frontend. Maps directly to the \`-Zthreads\` rustc option. If unspecified, \`rustc-perf\` uses only 1]:FRONTEND_THREADS:_default' \
 '--config=[TOML configuration file for build]:FILE:_files' \
 '--build-dir=[Build directory, overrides \`build.build-dir\` in \`bootstrap.toml\`]:DIR:_files -/' \
 '--build=[host target of the stage0 compiler]:BUILD:' \
@@ -1242,6 +1254,7 @@ _arguments "${_arguments_options[@]}" : \
 '*--reproducible-artifact=[Additional reproducible artifacts that should be added to the reproducible artifacts archive]:REPRODUCIBLE_ARTIFACT:_default' \
 '*--set=[override options in bootstrap.toml]:section.option=value:' \
 '--ci=[Make bootstrap to behave as it'\''s running on the CI environment or not]:bool:(true false)' \
+'--purge[Purge previously computed benchmark results matching the given parameters]' \
 '(-q --quiet)*-v[use verbose output (-vv for very verbose)]' \
 '(-q --quiet)*--verbose[use verbose output (-vv for very verbose)]' \
 '(-v --verbose)-q[use quiet output]' \
@@ -1265,10 +1278,13 @@ _arguments "${_arguments_options[@]}" : \
 ;;
 (benchmark)
 _arguments "${_arguments_options[@]}" : \
-'*--include=[Select the benchmarks that you want to run (separated by commas). If unspecified, all benchmarks will be executed]:INCLUDE:_default' \
-'*--exclude=[Select the benchmarks matching a prefix in this comma-separated list that you don'\''t want to run]:EXCLUDE:_default' \
+'*--exact-match=[Only benchmarks that exactly match the given name(s) will be executed. You can pass multiple names separated by commas]:EXACT_MATCH:_default' \
+'*--include=[Only benchmarks starting with the given prefix(es) will be executed. You can pass multiple prefixes separated by commas. If unspecified, all benchmarks will be executed]:INCLUDE:_default' \
+'*--exclude=[Benchmarks starting with the given prefix(es) will NOT be executed. You can pass multiple prefixes separated by commas]:EXCLUDE:_default' \
 '*--scenarios=[Select the scenarios that should be benchmarked]:SCENARIOS:(Full IncrFull IncrUnchanged IncrPatched)' \
-'*--profiles=[Select the profiles that should be benchmarked]:PROFILES:(Check Debug Doc Opt Clippy)' \
+'*--profiles=[Select the profiles that should be benchmarked]:PROFILES:(Check Debug Doc DocJson Opt Clippy)' \
+'--database-path=[]:DATABASE_PATH:_default' \
+'*--frontend-threads=[Comma-separated list of thread counts for the parallel frontend. Maps directly to the \`-Zthreads\` rustc option. If unspecified, \`rustc-perf\` uses only 1]:FRONTEND_THREADS:_default' \
 '--config=[TOML configuration file for build]:FILE:_files' \
 '--build-dir=[Build directory, overrides \`build.build-dir\` in \`bootstrap.toml\`]:DIR:_files -/' \
 '--build=[host target of the stage0 compiler]:BUILD:' \
@@ -1291,6 +1307,7 @@ _arguments "${_arguments_options[@]}" : \
 '*--reproducible-artifact=[Additional reproducible artifacts that should be added to the reproducible artifacts archive]:REPRODUCIBLE_ARTIFACT:_default' \
 '*--set=[override options in bootstrap.toml]:section.option=value:' \
 '--ci=[Make bootstrap to behave as it'\''s running on the CI environment or not]:bool:(true false)' \
+'--purge[Purge previously computed benchmark results matching the given parameters]' \
 '(-q --quiet)*-v[use verbose output (-vv for very verbose)]' \
 '(-q --quiet)*--verbose[use verbose output (-vv for very verbose)]' \
 '(-v --verbose)-q[use quiet output]' \
@@ -1315,6 +1332,7 @@ _arguments "${_arguments_options[@]}" : \
 ;;
 (compare)
 _arguments "${_arguments_options[@]}" : \
+'--database-path=[]:DATABASE_PATH:_default' \
 '--config=[TOML configuration file for build]:FILE:_files' \
 '--build-dir=[Build directory, overrides \`build.build-dir\` in \`bootstrap.toml\`]:DIR:_files -/' \
 '--build=[host target of the stage0 compiler]:BUILD:' \
@@ -1456,7 +1474,7 @@ _x.py__miri_commands() {
 _x.py__perf_commands() {
     local commands; commands=(
 'eprintln:Run \`profile_local eprintln\`. This executes the compiler on the given benchmarks and stores its stderr output' \
-'samply:Run \`profile_local samply\` This executes the compiler on the given benchmarks and profiles it with \`samply\`. You need to install \`samply\`, e.g. using \`cargo install samply\`' \
+'samply:Run \`profile_local samply\` This executes the compiler on the given benchmarks and profiles it with \`samply\`. You need to install \`samply\`, e.g. using \`cargo install --locked samply\`' \
 'cachegrind:Run \`profile_local cachegrind\`. This executes the compiler on the given benchmarks under \`Cachegrind\`' \
 'benchmark:Run compile benchmarks with a locally built compiler' \
 'compare:Compare the results of two previously executed benchmark runs' \

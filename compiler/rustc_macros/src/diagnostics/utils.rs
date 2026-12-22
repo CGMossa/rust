@@ -13,7 +13,6 @@ use syn::spanned::Spanned;
 use syn::{Attribute, Field, LitStr, Meta, Path, Token, Type, TypeTuple, parenthesized};
 use synstructure::{BindingInfo, VariantInfo};
 
-use super::error::invalid_attr;
 use crate::diagnostics::error::{
     DiagnosticDeriveError, span_err, throw_invalid_attr, throw_span_err,
 };
@@ -488,8 +487,8 @@ pub(super) fn build_suggestion_code(
 /// Possible styles for suggestion subdiagnostics.
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum SuggestionKind {
-    Normal,
     Short,
+    Label,
     Hidden,
     Verbose,
     ToolOnly,
@@ -500,8 +499,8 @@ impl FromStr for SuggestionKind {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
-            "normal" => Ok(SuggestionKind::Normal),
             "short" => Ok(SuggestionKind::Short),
+            "label" => Ok(SuggestionKind::Label),
             "hidden" => Ok(SuggestionKind::Hidden),
             "verbose" => Ok(SuggestionKind::Verbose),
             "tool-only" => Ok(SuggestionKind::ToolOnly),
@@ -513,8 +512,8 @@ impl FromStr for SuggestionKind {
 impl fmt::Display for SuggestionKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            SuggestionKind::Normal => write!(f, "normal"),
             SuggestionKind::Short => write!(f, "short"),
+            SuggestionKind::Label => write!(f, "label"),
             SuggestionKind::Hidden => write!(f, "hidden"),
             SuggestionKind::Verbose => write!(f, "verbose"),
             SuggestionKind::ToolOnly => write!(f, "tool-only"),
@@ -525,10 +524,10 @@ impl fmt::Display for SuggestionKind {
 impl SuggestionKind {
     pub(crate) fn to_suggestion_style(&self) -> TokenStream {
         match self {
-            SuggestionKind::Normal => {
+            SuggestionKind::Short => {
                 quote! { rustc_errors::SuggestionStyle::ShowCode }
             }
-            SuggestionKind::Short => {
+            SuggestionKind::Label => {
                 quote! { rustc_errors::SuggestionStyle::HideCodeInline }
             }
             SuggestionKind::Hidden => {
@@ -540,16 +539,6 @@ impl SuggestionKind {
             SuggestionKind::ToolOnly => {
                 quote! { rustc_errors::SuggestionStyle::CompletelyHidden }
             }
-        }
-    }
-
-    fn from_suffix(s: &str) -> Option<Self> {
-        match s {
-            "" => Some(SuggestionKind::Normal),
-            "_short" => Some(SuggestionKind::Short),
-            "_hidden" => Some(SuggestionKind::Hidden),
-            "_verbose" => Some(SuggestionKind::Verbose),
-            _ => None,
         }
     }
 }
@@ -569,7 +558,7 @@ pub(super) enum SubdiagnosticKind {
     HelpOnce,
     /// `#[warning(...)]`
     Warn,
-    /// `#[suggestion{,_short,_hidden,_verbose}]`
+    /// `#[suggestion(..)]`
     Suggestion {
         suggestion_kind: SuggestionKind,
         applicability: SpannedOption<Applicability>,
@@ -580,7 +569,7 @@ pub(super) enum SubdiagnosticKind {
         /// `let __formatted_code = /* whatever */;`
         code_init: TokenStream,
     },
-    /// `#[multipart_suggestion{,_short,_hidden,_verbose}]`
+    /// `#[multipart_suggestion(..)]`
     MultipartSuggestion {
         suggestion_kind: SuggestionKind,
         applicability: SpannedOption<Applicability>,
@@ -618,44 +607,20 @@ impl SubdiagnosticVariant {
             "help" => SubdiagnosticKind::Help,
             "help_once" => SubdiagnosticKind::HelpOnce,
             "warning" => SubdiagnosticKind::Warn,
+            "suggestion" => SubdiagnosticKind::Suggestion {
+                suggestion_kind: SuggestionKind::Short,
+                // suggestion_kind: SuggestionKind::Verbose,
+                applicability: None,
+                code_field: new_code_ident(),
+                code_init: TokenStream::new(),
+            },
+            "multipart_suggestion" => SubdiagnosticKind::MultipartSuggestion {
+                // suggestion_kind: SuggestionKind::Verbose,
+                suggestion_kind: SuggestionKind::Short,
+                applicability: None,
+            },
             _ => {
-                // Recover old `#[(multipart_)suggestion_*]` syntaxes
-                // FIXME(#100717): remove
-                if let Some(suggestion_kind) =
-                    name.strip_prefix("suggestion").and_then(SuggestionKind::from_suffix)
-                {
-                    if suggestion_kind != SuggestionKind::Normal {
-                        invalid_attr(attr)
-                            .help(format!(
-                                r#"Use `#[suggestion(..., style = "{suggestion_kind}")]` instead"#
-                            ))
-                            .emit();
-                    }
-
-                    SubdiagnosticKind::Suggestion {
-                        suggestion_kind: SuggestionKind::Normal,
-                        applicability: None,
-                        code_field: new_code_ident(),
-                        code_init: TokenStream::new(),
-                    }
-                } else if let Some(suggestion_kind) =
-                    name.strip_prefix("multipart_suggestion").and_then(SuggestionKind::from_suffix)
-                {
-                    if suggestion_kind != SuggestionKind::Normal {
-                        invalid_attr(attr)
-                            .help(format!(
-                                r#"Use `#[multipart_suggestion(..., style = "{suggestion_kind}")]` instead"#
-                            ))
-                            .emit();
-                    }
-
-                    SubdiagnosticKind::MultipartSuggestion {
-                        suggestion_kind: SuggestionKind::Normal,
-                        applicability: None,
-                    }
-                } else {
-                    throw_invalid_attr!(attr);
-                }
+                throw_invalid_attr!(attr);
             }
         };
 
@@ -763,7 +728,8 @@ impl SubdiagnosticVariant {
                             span_err(value.span().unwrap(), "invalid suggestion style")
                                 .help("valid styles are `normal`, `short`, `hidden`, `verbose` and `tool-only`")
                                 .emit();
-                            SuggestionKind::Normal
+                            SuggestionKind::Short
+                            // SuggestionKind::Verbose
                         });
 
                         suggestion_kind.set_once(value, span);

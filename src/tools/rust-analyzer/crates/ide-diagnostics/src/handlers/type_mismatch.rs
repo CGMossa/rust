@@ -167,7 +167,7 @@ fn add_or_fix_reference(
 
     let ampersands = format!("&{}", expected_mutability.as_keyword_for_ref());
 
-    let edit = TextEdit::insert(range.range.start(), ampersands);
+    let edit = insert_prefix(&expr, range.range, &ampersands);
     let source_change = SourceChange::from_text_edit(range.file_id, edit);
     acc.push(fix("add_reference_here", "Add reference here", source_change, range.range));
     Some(())
@@ -198,7 +198,7 @@ fn add_missing_ok_or_some(
 
     let variant_name = if Some(expected_enum) == core_result { "Ok" } else { "Some" };
 
-    let wrapped_actual_ty = expected_adt.ty(ctx.db()).instantiate([d.actual.clone()]);
+    let wrapped_actual_ty = expected_adt.ty(ctx.db()).instantiate(ctx.db(), [d.actual.clone()]);
 
     if !d.expected.could_unify_with(ctx.db(), &wrapped_actual_ty) {
         return None;
@@ -296,7 +296,7 @@ fn remove_unnecessary_wrapper(
         return None;
     }
 
-    let inner_type = variant.fields(db).first()?.ty(db).instantiate(d.actual.type_arguments());
+    let inner_type = variant.fields(db).first()?.ty(db).instantiate(db, d.actual.type_arguments());
     if !d.expected.could_unify_with(db, &inner_type) {
         return None;
     }
@@ -397,9 +397,7 @@ fn str_ref_to_owned(
     let expr = expr_ptr.value.to_node(&root);
     let hir::FileRange { file_id, range } = ctx.sema.original_range_opt(expr.syntax())?;
 
-    let to_owned = ".to_owned()".to_owned();
-
-    let edit = TextEdit::insert(range.end(), to_owned);
+    let edit = insert_postfix(&expr, range, ".to_owned()");
     let source_change = SourceChange::from_text_edit(file_id.file_id(ctx.db()), edit);
     acc.push(fix("str_ref_to_owned", "Add .to_owned() here", source_change, range));
 
@@ -423,7 +421,7 @@ fn add_await(
     let expr = expr_ptr.value.to_node(&root);
     let hir::FileRange { file_id, range } = ctx.sema.original_range_opt(expr.syntax())?;
 
-    let edit = TextEdit::insert(range.end(), ".await".to_owned());
+    let edit = insert_postfix(&expr, range, ".await");
     let source_change = SourceChange::from_text_edit(file_id.file_id(ctx.db()), edit);
     acc.push(fix("add_await", "Add .await here", source_change, range));
 
@@ -483,12 +481,87 @@ fn array_length(
     Some(())
 }
 
+fn insert_prefix(expr: &Expr, range: syntax::TextRange, text: &str) -> TextEdit {
+    if expr.precedence().needs_parentheses_in(ast::prec::ExprPrecedence::Prefix) {
+        let mut builder = TextEdit::builder();
+        builder.insert(range.start(), format!("{text}("));
+        builder.insert(range.end(), ")".to_owned());
+        builder.finish()
+    } else {
+        TextEdit::insert(range.start(), text.to_owned())
+    }
+}
+
+fn insert_postfix(expr: &Expr, range: syntax::TextRange, text: &str) -> TextEdit {
+    if expr.precedence().needs_parentheses_in(ast::prec::ExprPrecedence::Postfix) {
+        let mut builder = TextEdit::builder();
+        builder.insert(range.start(), "(".to_owned());
+        builder.insert(range.end(), format!("){text}"));
+        builder.finish()
+    } else {
+        TextEdit::insert(range.end(), text.to_owned())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::tests::{
         check_diagnostics, check_diagnostics_with_disabled, check_fix, check_fix_with_disabled,
         check_has_fix, check_no_fix,
     };
+
+    #[test]
+    fn add_reference_when_tail_expr_of_block() {
+        check_fix(
+            r#"
+fn main() {
+    let a = 0;
+    let b = 1;
+    if false { &a } else { b$0 };
+}
+            "#,
+            r#"
+fn main() {
+    let a = 0;
+    let b = 1;
+    if false { &a } else { &b };
+}
+            "#,
+        );
+    }
+
+    #[test]
+    fn str_ref_to_owned_in_block() {
+        check_has_fix(
+            r#"
+struct String;
+fn main() {
+    if true { String } else { ""$0 };
+}
+            "#,
+            r#"
+struct String;
+fn main() {
+    if true { String } else { "".to_owned() };
+}
+            "#,
+        );
+
+        check_has_fix(
+            r#"
+struct String;
+fn main() {
+    if true { String } else { { ""$0 } };
+}
+            "#,
+            r#"
+struct String;
+fn main() {
+    if true { String } else { { "".to_owned() } };
+}
+            "#,
+        );
+    }
 
     #[test]
     fn missing_reference() {
@@ -711,6 +784,37 @@ fn test(_arg: &Bar) {}
     }
 
     #[test]
+    fn add_reference_needs_parentheses() {
+        check_fix(
+            r#"
+//- minicore: add
+struct Foo;
+impl core::ops::Add<i32> for Foo {
+    type Output = Foo;
+    fn add(self, rhs: i32) -> Self::Output { loop {} }
+}
+
+fn main() {
+    test($0Foo + 2);
+}
+fn test(_arg: &Foo) {}
+            "#,
+            r#"
+struct Foo;
+impl core::ops::Add<i32> for Foo {
+    type Output = Foo;
+    fn add(self, rhs: i32) -> Self::Output { loop {} }
+}
+
+fn main() {
+    test(&(Foo + 2));
+}
+fn test(_arg: &Foo) {}
+            "#,
+        );
+    }
+
+    #[test]
     // FIXME: this should suggest making the reference mutable instead: `&Foo -> &mut Foo`.
     // Currently it doesn't, as the logic for that assist strips away references, and thus checks
     // whether `Foo` can be coerced to `Bar` (which it can't), instead of checking `&mut Foo` to
@@ -778,7 +882,7 @@ impl Test {
     }
 
     #[test]
-    fn add_reference_to_let_stmt() {
+    fn add_reference_in_let_stmt() {
         check_fix(
             r#"
 fn main() {
@@ -794,7 +898,7 @@ fn main() {
     }
 
     #[test]
-    fn add_mutable_reference_to_let_stmt() {
+    fn add_mutable_reference_in_let_stmt() {
         check_fix(
             r#"
 fn main() {
@@ -810,7 +914,7 @@ fn main() {
     }
 
     #[test]
-    fn fix_reference_to_let_stmt() {
+    fn fix_reference_in_let_stmt() {
         check_fix(
             r#"
 fn main() {
@@ -1478,6 +1582,25 @@ fn test() -> String {
 
         check_fix(
             r#"
+struct String;
+
+fn test() -> String {
+    let s = &"a";
+    *s$0
+}
+            "#,
+            r#"
+struct String;
+
+fn test() -> String {
+    let s = &"a";
+    (*s).to_owned()
+}
+            "#,
+        );
+
+        check_fix(
+            r#"
 macro_rules! identity { ($($t:tt)*) => ($($t)*) }
 struct String;
 
@@ -1945,6 +2068,72 @@ fn make() -> Result<bar::T, qux::E> { loop {} }
 fn test(_: Result<foo::T, baz::E>) {
     test(make());
        //^^^^^^ error: expected Result<foo::T, baz::E>, found Result<bar::T, qux::E>
+}
+"#,
+        );
+    }
+
+    #[test]
+    fn type_match_cfg_macros() {
+        check_diagnostics(
+            r#"
+//- minicore: cfg
+fn main() {
+    let _: bool = cfg!(true);
+    match true {
+        cfg!(true) => (),
+        false => (),
+    }
+}
+"#,
+        );
+    }
+
+    #[test]
+    fn regression_23313() {
+        check_diagnostics(
+            r#"
+fn hello_world() {}
+
+struct Wrapper<const call: fn() -> ()>;
+
+impl<const F: fn() -> ()> Wrapper<{
+    Wrapper::<{hello_world}>::call();
+ // ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ error: no such associated item
+  }> {
+//^ 💡 error: expected fn(), found ()
+    fn hello_world() {
+        F();
+    }
+}
+        "#,
+        );
+    }
+
+    #[test]
+    fn issue_23528() {
+        check_diagnostics(
+            r#"
+//- minicore: derive, clone
+pub struct Marker;
+
+trait AssocTrait {
+    type AssocItem;
+}
+
+struct Foo<T>(T);
+
+impl<T> AssocTrait for Foo<T> {
+    type AssocItem = T;
+}
+
+
+#[derive(Clone)]
+pub struct Holder(&'static <Foo<Marker> as AssocTrait>::AssocItem);
+
+
+pub fn clone_holder(holder: &Holder) -> Holder {
+    holder.clone()
 }
 "#,
         );

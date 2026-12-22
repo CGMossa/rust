@@ -7,10 +7,11 @@ use super::{
 };
 use crate::error::TypeError;
 use crate::inherent::*;
+use crate::predicates::Predicate;
 use crate::relate::VarianceDiagInfo;
 use crate::solve::Goal;
 use crate::visit::TypeVisitableExt as _;
-use crate::{self as ty, InferCtxtLike, Interner, TypingMode, Upcast};
+use crate::{self as ty, Const, InferCtxtLike, Interner, TypingMode, Upcast};
 
 pub trait PredicateEmittingRelation<Infcx, I = <Infcx as InferCtxtLike>::Interner>:
     TypeRelation<I>
@@ -23,13 +24,13 @@ where
     fn param_env(&self) -> I::ParamEnv;
 
     /// Register obligations that must hold in order for this relation to hold
-    fn register_goals(&mut self, obligations: impl IntoIterator<Item = Goal<I, I::Predicate>>);
+    fn register_goals(&mut self, obligations: impl IntoIterator<Item = Goal<I, Predicate<I>>>);
 
     /// Register predicates that must hold in order for this relation to hold.
     /// This uses the default `param_env` of the obligation.
     fn register_predicates(
         &mut self,
-        obligations: impl IntoIterator<Item: Upcast<I, I::Predicate>>,
+        obligations: impl IntoIterator<Item: Upcast<I, Predicate<I>>>,
     );
 }
 
@@ -129,7 +130,7 @@ where
                 }
                 TypingMode::Typeck { .. }
                 | TypingMode::Reflection
-                | TypingMode::PostTypeckUntilBorrowck { .. }
+                | TypingMode::PostTypeckThroughBorrowck { .. }
                 | TypingMode::PostBorrowck { .. }
                 | TypingMode::PostAnalysis
                 | TypingMode::Codegen => structurally_relate_tys(relation, a, b),
@@ -143,9 +144,9 @@ where
 pub fn super_combine_consts<Infcx, I, R>(
     infcx: &Infcx,
     relation: &mut R,
-    a: I::Const,
-    b: I::Const,
-) -> RelateResult<I, I::Const>
+    a: Const<I>,
+    b: Const<I>,
+) -> RelateResult<I, Const<I>>
 where
     Infcx: InferCtxtLike<Interner = I>,
     I: Interner,
@@ -180,14 +181,14 @@ where
         }
 
         (ty::ConstKind::Alias(ty::IsRigid::No, alias), _) if infcx.next_trait_solver() => {
-            relation.register_predicates([ty::ProjectionPredicate {
+            relation.register_predicates([ty::ProjectionClause {
                 projection_term: alias.into(),
                 term: b.into(),
             }]);
             Ok(b)
         }
         (_, ty::ConstKind::Alias(ty::IsRigid::No, alias)) if infcx.next_trait_solver() => {
-            relation.register_predicates([ty::ProjectionPredicate {
+            relation.register_predicates([ty::ProjectionClause {
                 projection_term: alias.into(),
                 term: a.into(),
             }]);
@@ -243,7 +244,7 @@ where
             ty::Bivariant => {
                 let has_non_region_infer = |arg: I::GenericArg| {
                     arg.has_non_region_infer()
-                        && infcx.resolve_vars_if_possible(arg).has_non_region_infer()
+                        && infcx.deeply_resolve_ignoring_regions(arg).has_non_region_infer()
                 };
                 if has_non_region_infer(a) || has_non_region_infer(b) {
                     has_unconstrained_bivariant_arg = true;

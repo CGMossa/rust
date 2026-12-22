@@ -4,7 +4,7 @@ use std::ops::Range;
 
 use rustc_errors::Diag;
 use rustc_hir::HirId;
-use rustc_lint_defs::Applicability;
+use rustc_lint::Applicability;
 use rustc_resolve::rustdoc::pulldown_cmark::{BrokenLink, Event, Parser};
 use rustc_resolve::rustdoc::source_span_for_markdown_range;
 
@@ -413,7 +413,7 @@ fn suggest_insertion(
     cx: &DocContext<'_>,
     item: &Item,
     dox: &str,
-    lint: &mut Diag<'_, ()>,
+    lint: &mut Diag<'_>,
     insert_index: usize,
     suggestion: char,
     message: &'static str,
@@ -427,7 +427,7 @@ fn suggest_insertion(
         &(insert_index..insert_index),
         &item.attrs.doc_strings,
     ) {
-        lint.span_suggestion(span, message, suggestion, Applicability::MaybeIncorrect);
+        lint.span_suggestion_verbose(span, message, suggestion, Applicability::MaybeIncorrect);
     } else {
         let line_start = dox[..insert_index].rfind('\n').map_or(0, |idx| idx + 1);
         let line_end = dox[insert_index..].find('\n').map_or(dox.len(), |idx| idx + insert_index);

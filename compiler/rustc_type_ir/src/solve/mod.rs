@@ -13,15 +13,16 @@ use rustc_type_ir_macros::{
 use thin_vec::ThinVec;
 use tracing::debug;
 
+use crate::inherent::*;
 use crate::lang_items::SolverTraitLangItem;
+use crate::predicates::Predicate;
 use crate::region_constraint::RegionConstraint;
-use crate::search_graph::PathKind;
 use crate::{
-    self as ty, Canonical, CanonicalVarValues, CantBeErased, Interner, TyVid, TypingMode, Upcast,
+    self as ty, Canonical, CantBeErased, Const, ConstVid, FloatVid, GenericArgKind, InferConst,
+    IntVid, Interner, TermKind, TyVid, TypingMode, Upcast,
 };
 
-pub type CanonicalInput<I, T = <I as Interner>::Predicate> =
-    ty::CanonicalQueryInput<I, QueryInput<I, T>>;
+pub type CanonicalInputData<I> = ty::CanonicalQueryInput<I, QueryInput<I, Predicate<I>>>;
 pub type CanonicalResponse<I> = Canonical<I, Response<I>>;
 /// The result of evaluating a canonical query.
 ///
@@ -79,65 +80,6 @@ impl From<RerunNonErased> for NoSolutionOrRerunNonErased {
     }
 }
 
-#[derive(Copy, Clone, Debug, Hash, PartialEq, Eq)]
-#[derive(TypeVisitable_Generic, TypeFoldable_Generic, GenericTypeVisitable)]
-#[cfg_attr(feature = "nightly", derive(StableHash_NoContext))]
-pub enum SmallCopyList<T: Copy + Debug + Hash + Eq> {
-    Empty,
-    One([T; 1]),
-    Two([T; 2]),
-    Three([T; 3]),
-}
-
-impl<T: Copy + Debug + Hash + Eq> SmallCopyList<T> {
-    fn empty() -> Self {
-        Self::Empty
-    }
-
-    fn new(first: T) -> Self {
-        Self::One([first])
-    }
-
-    /// Computes the union of two lists. Duplicates are removed.
-    fn union(self, other: Self) -> Option<Self> {
-        match (self, other) {
-            (Self::Empty, other) | (other, Self::Empty) => Some(other),
-
-            (Self::One([a]), Self::One([b])) if a == b => Some(Self::One([a])),
-            (Self::One([a]), Self::One([b])) => Some(Self::Two([a, b])),
-            (Self::One([a]), Self::Two([b, c])) | (Self::Two([a, b]), Self::One([c]))
-                if a == b && b == c =>
-            {
-                Some(Self::One([a]))
-            }
-            (Self::One([a]), Self::Two([b, c])) | (Self::Two([a, b]), Self::One([c])) if a == b => {
-                Some(Self::Two([a, c]))
-            }
-            (Self::One([a]), Self::Two([b, c])) | (Self::Two([a, b]), Self::One([c])) if a == c => {
-                Some(Self::Two([a, b]))
-            }
-            (Self::One([a]), Self::Two([b, c])) | (Self::Two([a, b]), Self::One([c])) if b == c => {
-                Some(Self::Two([a, b]))
-            }
-            (Self::One([a]), Self::Two([b, c])) | (Self::Two([a, b]), Self::One([c])) => {
-                Some(Self::Three([a, b, c]))
-            }
-            _ => None,
-        }
-    }
-}
-
-impl<T: Copy + Debug + Hash + Eq> AsRef<[T]> for SmallCopyList<T> {
-    fn as_ref(&self) -> &[T] {
-        match self {
-            Self::Empty => &[],
-            Self::One(l) => l,
-            Self::Two(l) => l,
-            Self::Three(l) => l,
-        }
-    }
-}
-
 /// Information about how we accessed opaque types
 /// This is what the trait solver does when each states is encountered:
 ///
@@ -145,7 +87,7 @@ impl<T: Copy + Debug + Hash + Eq> AsRef<[T]> for SmallCopyList<T> {
 /// | ----------------------- | ----- | -------------------------------------------------------------------------------------------------------------------- |
 /// | never                   | no    | no                                                                                                                   |
 /// | always                  | yes   | yes                                                                                                                  |
-/// | [defid in storage]      | no    | only if any of the defids in the list is in the opaque type storage OR if TypingMode::PostAnalysis                   |
+/// | post-analysis           | no    | only if TypingMode::PostAnalysis                                                                                     |
 /// | opaque with hidden type | no    | only if any of the opaques in the opaque type storage has a hidden type in this list AND if TypingMode::Typeck       |
 ///
 /// - "bail" is implemented with [`should_bail`](Self::should_bail).
@@ -156,79 +98,66 @@ impl<T: Copy + Debug + Hash + Eq> AsRef<[T]> for SmallCopyList<T> {
 /// - Rerun goal is implemented with `should_rerun_after_erased_canonicalization`, on the `EvalCtxt`.
 ///
 /// Some variant names contain an `Or` here. They rerun when any of the two conditions applies
-#[derive_where(Copy, Clone, Debug, Hash, PartialEq, Eq; I: Interner)]
+#[derive(Copy, Clone, Debug, Hash, PartialEq, Eq)]
 #[derive(TypeVisitable_Generic, TypeFoldable_Generic, GenericTypeVisitable)]
 #[cfg_attr(feature = "nightly", derive(StableHash_NoContext))]
-pub enum RerunCondition<I: Interner> {
+pub enum RerunCondition {
     Never,
 
     /// Note that this only reruns according to the condition *if* we are in [`TypingMode::Typeck`].
     AnyOpaqueHasInferAsHidden,
-    /// Note: unconditionally reruns in postanalysis
-    OpaqueInStorage(SmallCopyList<I::LocalDefId>),
+    /// Unconditionally reruns in post-analysis
+    InPostAnalysis,
 
-    /// Merges [`Self::AnyOpaqueHasInferAsHidden`] and [`Self::OpaqueInStorage`].
-    /// Note that just like the unmerged [`Self::OpaqueInStorage`], that part of the
+    /// Merges [`Self::AnyOpaqueHasInferAsHidden`] and [`Self::InPostAnalysis`].
+    /// Note that just like the unmerged [`Self::AnyOpaqueHasInferAsHidden`], that part of the
     /// condition only matters in [`TypingMode::Typeck`]
-    OpaqueInStorageOrAnyOpaqueHasInferAsHidden(SmallCopyList<I::LocalDefId>),
+    InPostAnalysisOrAnyOpaqueHasInferAsHidden,
 
     Always,
 }
 
-impl<I: Interner> RerunCondition<I> {
+impl RerunCondition {
     /// Merge two rerun states according to the following transition diagram
     /// (some cells are empty because the table is symmetric, i.e. `a.merge(b)` == `b.merge(a)`).
     ///
     /// - "self" here means the current state, i.e. the state of the current column
-    /// - square brackets represents that this is a list of things. Even if the state doesn't
-    /// change, we might grow the list to effectively end up in a different state anyway
-    /// - `[o. in s.]` abbreviates "opaque in storage"
     ///
     ///
-    /// |                                 | never  | always | [opaque in storage] | opaque has infer as hidden | [o. in s.] or i. as hidden |
-    /// | ------------------------------- | ------ | ------ | ------------------- | -------------------------- | -------------------------- |
-    /// | never                           | self   | self   | self                | self                       | self                       |
-    /// | always                          |        | always | always              | always                     | always                     |
-    /// | [opaque in storage]             |        |        | concat self         | [o. in s.] or i. as hidden | concat to self             |
-    /// | opaque has infer as hidden type |        |        |                     | self                       | to self                    |
+    /// |                                 | never  | always | post-analysis | opaque has infer as hidden    | post-analysis or i. as hidden |
+    /// | ------------------------------- | ------ | ------ | ------------- | ----------------------------- | ----------------------------- |
+    /// | never                           | self   | self   | self          | self                          | self                          |
+    /// | always                          |        | always | always        | always                        | always                        |
+    /// | post-analysis                   |        |        | self          | post-analysis or i. as hidden | self                          |
+    /// | opaque has infer as hidden type |        |        |               | self                          | to self                       |
     ///
     fn merge(self, other: Self) -> Self {
         let merged = match (self, other) {
             (Self::Never, other) | (other, Self::Never) => other,
             (Self::Always, _) | (_, Self::Always) => Self::Always,
 
-            (Self::OpaqueInStorage(a), Self::OpaqueInStorage(b)) => {
-                a.union(b).map(Self::OpaqueInStorage).unwrap_or(Self::Always)
-            }
+            (Self::InPostAnalysis, Self::InPostAnalysis) => self,
             (Self::AnyOpaqueHasInferAsHidden, Self::AnyOpaqueHasInferAsHidden) => {
                 Self::AnyOpaqueHasInferAsHidden
             }
-            (
-                Self::AnyOpaqueHasInferAsHidden,
-                Self::OpaqueInStorageOrAnyOpaqueHasInferAsHidden(a),
-            )
-            | (
-                Self::OpaqueInStorageOrAnyOpaqueHasInferAsHidden(a),
-                Self::AnyOpaqueHasInferAsHidden,
-            ) => Self::OpaqueInStorage(a),
+            (Self::AnyOpaqueHasInferAsHidden, Self::InPostAnalysisOrAnyOpaqueHasInferAsHidden)
+            | (Self::InPostAnalysisOrAnyOpaqueHasInferAsHidden, Self::AnyOpaqueHasInferAsHidden) => {
+                Self::InPostAnalysisOrAnyOpaqueHasInferAsHidden
+            }
 
             (
-                Self::OpaqueInStorageOrAnyOpaqueHasInferAsHidden(a),
-                Self::OpaqueInStorageOrAnyOpaqueHasInferAsHidden(b),
-            ) => a
-                .union(b)
-                .map(Self::OpaqueInStorageOrAnyOpaqueHasInferAsHidden)
-                .unwrap_or(Self::Always),
+                Self::InPostAnalysisOrAnyOpaqueHasInferAsHidden,
+                Self::InPostAnalysisOrAnyOpaqueHasInferAsHidden,
+            ) => Self::InPostAnalysisOrAnyOpaqueHasInferAsHidden,
 
-            (Self::OpaqueInStorage(a), Self::OpaqueInStorageOrAnyOpaqueHasInferAsHidden(b))
-            | (Self::OpaqueInStorageOrAnyOpaqueHasInferAsHidden(b), Self::OpaqueInStorage(a)) => a
-                .union(b)
-                .map(Self::OpaqueInStorageOrAnyOpaqueHasInferAsHidden)
-                .unwrap_or(Self::Always),
+            (Self::InPostAnalysis, Self::InPostAnalysisOrAnyOpaqueHasInferAsHidden)
+            | (Self::InPostAnalysisOrAnyOpaqueHasInferAsHidden, Self::InPostAnalysis) => {
+                Self::InPostAnalysisOrAnyOpaqueHasInferAsHidden
+            }
 
-            (Self::OpaqueInStorage(a), Self::AnyOpaqueHasInferAsHidden)
-            | (Self::AnyOpaqueHasInferAsHidden, Self::OpaqueInStorage(a)) => {
-                Self::OpaqueInStorageOrAnyOpaqueHasInferAsHidden(a)
+            (Self::InPostAnalysis, Self::AnyOpaqueHasInferAsHidden)
+            | (Self::AnyOpaqueHasInferAsHidden, Self::InPostAnalysis) => {
+                Self::InPostAnalysisOrAnyOpaqueHasInferAsHidden
             }
         };
         debug!("merging rerun state {self:?} + {other:?} => {merged:?}");
@@ -240,8 +169,8 @@ impl<I: Interner> RerunCondition<I> {
         match self {
             Self::Always => Err(RerunNonErased(())),
             Self::Never
-            | Self::OpaqueInStorage(_)
-            | Self::OpaqueInStorageOrAnyOpaqueHasInferAsHidden(_)
+            | Self::InPostAnalysis
+            | Self::InPostAnalysisOrAnyOpaqueHasInferAsHidden
             | Self::AnyOpaqueHasInferAsHidden => Ok(()),
         }
     }
@@ -253,8 +182,8 @@ impl<I: Interner> RerunCondition<I> {
         match self {
             Self::Never => false,
             Self::Always
-            | Self::OpaqueInStorageOrAnyOpaqueHasInferAsHidden(_)
-            | Self::OpaqueInStorage(_)
+            | Self::InPostAnalysisOrAnyOpaqueHasInferAsHidden
+            | Self::InPostAnalysis
             | Self::AnyOpaqueHasInferAsHidden => true,
         }
     }
@@ -277,23 +206,23 @@ pub enum RerunReason {
     TryStallCoroutine,
 }
 
-#[derive_where(Copy, Clone, Debug, Hash, PartialEq, Eq; I: Interner)]
+#[derive(Copy, Clone, Debug, Hash, PartialEq, Eq)]
 #[derive(TypeVisitable_Generic, TypeFoldable_Generic, GenericTypeVisitable)]
 #[cfg_attr(feature = "nightly", derive(StableHash_NoContext))]
-pub struct AccessedOpaques<I: Interner> {
+pub struct AccessedOpaques {
     #[cfg_attr(feature = "nightly", type_visitable(ignore))]
     #[type_foldable(identity)]
     pub reason: Option<RerunReason>,
-    pub rerun: RerunCondition<I>,
+    pub rerun: RerunCondition,
 }
 
-impl<I: Interner> Default for AccessedOpaques<I> {
+impl Default for AccessedOpaques {
     fn default() -> Self {
         Self { reason: None, rerun: RerunCondition::Never }
     }
 }
 
-impl<I: Interner> AccessedOpaques<I> {
+impl AccessedOpaques {
     pub fn update(&mut self, other: Self) -> Result<(), RerunNonErased> {
         *self = Self {
             // prefer the newest reason
@@ -325,22 +254,7 @@ impl<I: Interner> AccessedOpaques<I> {
 
     pub fn rerun_if_in_post_analysis(&mut self, reason: RerunReason) -> Result<(), RerunNonErased> {
         debug!("set rerun if post analysis");
-        self.update(AccessedOpaques {
-            reason: Some(reason),
-            rerun: RerunCondition::OpaqueInStorage(SmallCopyList::empty()),
-        })
-    }
-
-    pub fn rerun_if_opaque_in_opaque_type_storage(
-        &mut self,
-        reason: RerunReason,
-        defid: I::LocalOpaqueTyId,
-    ) -> Result<(), RerunNonErased> {
-        debug!("set rerun if opaque type {defid:?} in storage");
-        self.update(AccessedOpaques {
-            reason: Some(reason),
-            rerun: RerunCondition::OpaqueInStorage(SmallCopyList::new(defid.into())),
-        })
+        self.update(AccessedOpaques { reason: Some(reason), rerun: RerunCondition::InPostAnalysis })
     }
 
     pub fn rerun_if_any_opaque_has_infer_as_hidden_type(
@@ -387,22 +301,15 @@ impl<I: Interner, P> Goal<I, P> {
 
 /// Why a specific goal has to be proven.
 ///
-/// This is necessary as we treat nested goals different depending on
-/// their source. This is used to decide whether a cycle is coinductive.
-/// See the documentation of `EvalCtxt::step_kind_for_source` for more details
-/// about this.
+/// This is used by proof tree visitors, especially for diagnostics purposes.
 ///
-/// It is also used by proof tree visitors, e.g. for diagnostics purposes.
+/// FIXME(-Znext-solver=coinductive): This will also matter in the future when
+/// deciding whether a step in a cycle is coinductive. We're currently still
+/// matching the old solver behavior here for now, so the `GoalSource` is ignored.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "nightly", derive(StableHash))]
 pub enum GoalSource {
     Misc,
-    /// A nested goal required to prove that types are equal/subtypes.
-    /// This is always an unproductive step.
-    ///
-    /// This is also used for all `NormalizesTo` goals as we they are used
-    /// to relate types in `AliasRelate`.
-    TypeRelating,
     /// We're proving a where-bound of an impl.
     ImplWhereBound,
     /// Const conditions that need to hold for `[const]` alias bounds to hold.
@@ -414,12 +321,8 @@ pub enum GoalSource {
     /// 2. for rigid projections's trait goal,
     /// 3. for GAT where clauses.
     AliasWellFormed,
-    /// In case normalizing aliases in nested goals cycles, eagerly normalizing these
-    /// aliases in the context of the parent may incorrectly change the cycle kind.
-    /// Normalizing aliases in goals therefore tracks the original path kind for this
-    /// nested goal. See the comment of the `ReplaceAliasWithInfer` visitor for more
-    /// details.
-    NormalizeGoal(PathKind),
+    /// Normalizing happens in the current context and is unproductive by itself.
+    Normalization,
 }
 
 #[derive_where(Clone, Hash, PartialEq, Debug; I: Interner, Goal<I, P>)]
@@ -449,9 +352,8 @@ pub enum CandidatePreferenceMode {
 impl CandidatePreferenceMode {
     /// Given `trait_def_id`, which candidate preference mode should be used?
     pub fn compute<I: Interner>(cx: I, trait_id: I::TraitId) -> CandidatePreferenceMode {
-        let is_sizedness_or_auto_or_default_goal = cx.is_sizedness_trait(trait_id)
-            || cx.trait_is_auto(trait_id)
-            || cx.is_default_trait(trait_id);
+        let is_sizedness_or_auto_or_default_goal = cx.trait_is_auto(trait_id)
+            || cx.is_implicit_trait(trait_id, ty::IncludeSizedImplicitBounds::Yes);
         if is_sizedness_or_auto_or_default_goal {
             CandidatePreferenceMode::Marker
         } else {
@@ -553,10 +455,12 @@ pub enum BuiltinImplSource {
     /// unless more specific information is necessary.
     Misc,
     /// A built-in impl for trait objects. The index is only used in winnowing.
+    // FIXME(-Znext-solver=no): The new solver does not need this index, remove!
     Object(usize),
     /// A built-in implementation of `Upcast` for trait objects to other trait objects.
     ///
     /// The index is only used for winnowing.
+    // FIXME(-Znext-solver=no): The new solver does not need this index, remove!
     TraitUpcasting(usize),
 }
 
@@ -568,14 +472,69 @@ pub enum FetchEligibleAssocItemResponse<I: Interner> {
     NotFoundBecauseErased,
 }
 
+/// The variant order here matters for the `PartialOrd`/`Ord` impls.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "nightly", derive(StableHash_NoContext))]
+pub enum IsIdentity {
+    No,
+    ModuloRegions,
+    Yes,
+}
+
 #[derive_where(Clone, Copy, Hash, PartialEq, Debug; I: Interner)]
 #[derive(TypeVisitable_Generic, GenericTypeVisitable, TypeFoldable_Generic)]
 #[cfg_attr(feature = "nightly", derive(StableHash_NoContext))]
 pub struct Response<I: Interner> {
     pub certainty: Certainty,
-    pub var_values: CanonicalVarValues<I>,
+    pub var_values: I::GenericArgs,
+    /// Is `var_values` an identity?
+    pub var_values_is_identity: IsIdentity,
     /// Additional constraints returned by this query.
     pub external_constraints: I::ExternalConstraints,
+}
+
+impl<I: Interner> Response<I> {
+    pub fn update_var_values_is_identity(&mut self) {
+        // We start optimistic and downgrade if necessary along the way.
+        self.var_values_is_identity = IsIdentity::Yes;
+
+        let mut bv = ty::BoundVar::ZERO;
+        for arg in self.var_values.iter() {
+            match arg.kind() {
+                ty::GenericArgKind::Lifetime(r) => {
+                    if let ty::ReBound(ty::BoundVarIndexKind::Canonical, br) = r.kind()
+                        && bv == br.var()
+                    {
+                        bv = bv + 1;
+                    } else {
+                        // If this region var isn't an identity variable we can't be
+                        // `IsIdentity::Yes`, but we can still be `IsIdentity::ModuloRegions`.
+                        self.var_values_is_identity = IsIdentity::ModuloRegions;
+                    }
+                }
+                ty::GenericArgKind::Type(ty) => {
+                    if let ty::Bound(ty::BoundVarIndexKind::Canonical, bt) = ty.kind()
+                        && bv == bt.var()
+                    {
+                        bv = bv + 1;
+                    } else {
+                        self.var_values_is_identity = IsIdentity::No;
+                        break;
+                    }
+                }
+                ty::GenericArgKind::Const(ct) => {
+                    if let ty::ConstKind::Bound(ty::BoundVarIndexKind::Canonical, bc) = ct.kind()
+                        && bv == bc.var()
+                    {
+                        bv = bv + 1;
+                    } else {
+                        self.var_values_is_identity = IsIdentity::No;
+                        break;
+                    }
+                }
+            }
+        }
+    }
 }
 
 impl<I: Interner> Eq for Response<I> {}
@@ -614,7 +573,7 @@ impl<I: Interner> Eq for ExternalConstraintsData<I> {}
 
 impl<I: Interner> ExternalConstraintsData<I> {
     pub fn new(cx: I) -> Self {
-        let region_constraints = match cx.assumptions_on_binders() {
+        let region_constraints = match cx.assumptions_on_binders_any() {
             true => ExternalRegionConstraints::NextGen(RegionConstraint::new_true()),
             false => ExternalRegionConstraints::Old(vec![]),
         };
@@ -682,7 +641,7 @@ impl VisibleForLeakCheck {
 #[derive_where(Clone, Hash, PartialEq, Debug, Default; I: Interner)]
 #[derive(TypeVisitable_Generic, GenericTypeVisitable, TypeFoldable_Generic)]
 #[cfg_attr(feature = "nightly", derive(StableHash_NoContext))]
-pub struct NestedNormalizationGoals<I: Interner>(pub Vec<(GoalSource, Goal<I, I::Predicate>)>);
+pub struct NestedNormalizationGoals<I: Interner>(pub Vec<(GoalSource, Goal<I, Predicate<I>>)>);
 
 impl<I: Interner> Eq for NestedNormalizationGoals<I> {}
 
@@ -958,51 +917,116 @@ impl SizedTraitKind {
     }
 }
 
-#[derive_where(Clone, Debug; I: Interner)]
-pub enum SucceededInErased<I: Interner> {
+#[derive(Clone, Debug)]
+pub enum SucceededInErased {
     /// This goal previously succeeded in erased mode, which based on `accessed_opaques`
     /// might make us take a fast path slightly more often.
     Yes {
-        accessed_opaques: AccessedOpaques<I>,
+        accessed_opaques: AccessedOpaques,
     },
     No,
 }
 
-#[derive_where(Clone, Debug; I: Interner)]
-pub enum GoalStalledOnOpaques<I: Interner> {
+#[derive(Clone, Debug)]
+pub enum GoalStalledOnOpaques {
     /// This goal got stalled in `compute_goal_fast_path`. Usually this means
     /// the goal is stalled on not that much, only one or two variables, and
     /// definitely nothing to do with opaque types. So we don't store that information.
     No,
     Yes {
         num_opaques_in_storage: usize,
-        previously_succeeded_in_erased: SucceededInErased<I>,
+        previously_succeeded_in_erased: SucceededInErased,
     },
 }
 
 /// The conditions that must change for a goal to warrant
-#[derive_where(Clone, Debug; I: Interner)]
-pub struct GoalStalledOn<I: Interner> {
+#[derive(Clone, Debug)]
+pub struct GoalStalledOn {
     // `ThinVec` is important for performance. See #160005.
-    pub stalled_vars: ThinVec<I::GenericArg>,
+    pub stalled_vars: ThinVec<TyOrConstInferVar>,
     // `ThinVec` is important for performance. See #160005.
     pub sub_roots: ThinVec<TyVid>,
-    /// The certainty that will be returned on subsequent evaluations if this
+    /// The `MaybeInfo` that will be returned on subsequent evaluations if this
     /// goal remains stalled.
-    pub stalled_certainty: Certainty,
-    pub opaques: GoalStalledOnOpaques<I>,
+    pub stalled_maybe_info: MaybeInfo,
+    pub opaques: GoalStalledOnOpaques,
 }
 
 /// For some goals we can trivially answer some questions without going through
 /// canonicalization. There are three options:
-
 #[derive(Clone, Debug)]
-pub enum ComputeGoalFastPathOutcome<I: Interner> {
+pub enum ComputeGoalFastPathOutcome {
     /// Do not attempt the fast path. Compute as normal.
     NoFastPath,
     /// The goal trivially holds, immediately produce a result with [`Certainty::Yes`]
     TriviallyHolds,
     /// The goal is trivially stalled: we know for sure that it makes no sense to compute it right
     /// now, but can return information about what its stalled on and when it can be computed for real.
-    TriviallyStalled { stalled_on: GoalStalledOn<I> },
+    TriviallyStalled { stalled_on: GoalStalledOn },
+}
+
+/// Helper for `InferCtxt::ty_or_const_infer_var_changed` (see comment on that), used
+/// for `traits::fulfill`'s list of `stalled_on` inference variables and for merging
+/// ambiguity errors caused by the same inference variable during error reporting.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum TyOrConstInferVar {
+    /// Equivalent to `ty::Infer(ty::TyVar(_))`.
+    Ty(TyVid),
+    /// Equivalent to `ty::Infer(ty::IntVar(_))`.
+    TyInt(IntVid),
+    /// Equivalent to `ty::Infer(ty::FloatVar(_))`.
+    TyFloat(FloatVid),
+
+    /// Equivalent to `ty::ConstKind::Infer(ty::InferConst::Var(_))`.
+    Const(ConstVid),
+}
+
+impl TyOrConstInferVar {
+    pub fn as_type<I: Interner>(&self, interner: I) -> Option<I::Ty> {
+        match self {
+            Self::Ty(vid) => Some(I::Ty::new_var(interner, *vid)),
+            Self::TyInt(_) | Self::TyFloat(_) | Self::Const(_) => None,
+        }
+    }
+
+    /// Tries to extract an inference variable from a type or a constant, returns `None`
+    /// for types other than `ty::Infer(_)` (or `InferTy::Fresh*`) and
+    /// for constants other than `ty::ConstKind::Infer(_)` (or `InferConst::Fresh`).
+    pub fn maybe_from_generic_arg<I: Interner>(arg: I::GenericArg) -> Option<Self> {
+        match arg.kind() {
+            GenericArgKind::Type(ty) => Self::maybe_from_ty::<I>(ty),
+            GenericArgKind::Const(ct) => Self::maybe_from_const::<I>(ct),
+            GenericArgKind::Lifetime(_) => None,
+        }
+    }
+
+    /// Tries to extract an inference variable from a type or a constant, returns `None`
+    /// for types other than `ty::Infer(_)` (or `InferTy::Fresh*`) and
+    /// for constants other than `ty::ConstKind::Infer(_)` (or `InferConst::Fresh`).
+    pub fn maybe_from_term<I: Interner>(term: I::Term) -> Option<Self> {
+        match term.kind() {
+            TermKind::Ty(ty) => Self::maybe_from_ty::<I>(ty),
+            TermKind::Const(ct) => Self::maybe_from_const::<I>(ct),
+        }
+    }
+
+    /// Tries to extract an inference variable from a type, returns `None`
+    /// for types other than `ty::Infer(_)` (or `InferTy::Fresh*`).
+    fn maybe_from_ty<I: Interner>(ty: I::Ty) -> Option<Self> {
+        match ty.kind() {
+            ty::Infer(ty::TyVar(v)) => Some(TyOrConstInferVar::Ty(v)),
+            ty::Infer(ty::IntVar(v)) => Some(TyOrConstInferVar::TyInt(v)),
+            ty::Infer(ty::FloatVar(v)) => Some(TyOrConstInferVar::TyFloat(v)),
+            _ => None,
+        }
+    }
+
+    /// Tries to extract an inference variable from a constant, returns `None`
+    /// for constants other than `ty::ConstKind::Infer(_)` (or `InferConst::Fresh`).
+    fn maybe_from_const<I: Interner>(ct: Const<I>) -> Option<Self> {
+        match ct.kind() {
+            ty::ConstKind::Infer(InferConst::Var(v)) => Some(TyOrConstInferVar::Const(v)),
+            _ => None,
+        }
+    }
 }

@@ -13,8 +13,7 @@ use rustc_ast::ast::LitKind;
 use rustc_data_structures::packed::Pu128;
 use rustc_errors::Applicability;
 use rustc_hir::{AssignOpKind, BinOp, BinOpKind, Expr, ExprKind, QPath};
-use rustc_lint::{LateContext, LateLintPass};
-use rustc_session::impl_lint_pass;
+use rustc_lint::{LateContext, LateLintPass, impl_lint_pass};
 use rustc_span::{Span, Symbol};
 
 declare_clippy_lint! {
@@ -90,7 +89,7 @@ pub struct ImplicitSaturatingSub {
 
 impl ImplicitSaturatingSub {
     pub fn new(conf: &'static Conf) -> Self {
-        Self { msrv: conf.msrv }
+        Self { msrv: conf.msrv.into() }
     }
 }
 
@@ -104,7 +103,7 @@ impl<'tcx> LateLintPass<'tcx> for ImplicitSaturatingSub {
             // Check if the conditional expression is a binary operation
             && let ExprKind::Binary(ref cond_op, cond_left, cond_right) = cond.kind
         {
-            check_with_condition(cx, expr, cond_op.node, cond_left, cond_right, then);
+            check_with_condition(cx, expr, cond_op.node, cond_left, cond_right, then, self.msrv);
         } else if let Some(higher::If {
             cond,
             then: if_block,
@@ -131,7 +130,7 @@ fn check_manual_check<'tcx>(
     msrv: Msrv,
 ) {
     let ty = cx.typeck_results().expr_ty(left_hand);
-    if ty.is_numeric() && !ty.is_signed() {
+    if ty.is_numeric() && ty.signedness().is_unsigned() {
         match condition.node {
             BinOpKind::Gt | BinOpKind::Ge => check_gt(
                 cx,
@@ -309,6 +308,7 @@ fn check_with_condition<'tcx>(
     cond_left: &Expr<'tcx>,
     cond_right: &Expr<'tcx>,
     then: &Expr<'tcx>,
+    msrv: Msrv,
 ) {
     // Ensure that the binary operator is >, !=, or <
     if (BinOpKind::Ne == cond_op || BinOpKind::Gt == cond_op || BinOpKind::Lt == cond_op)
@@ -342,14 +342,17 @@ fn check_with_condition<'tcx>(
             return;
         }
 
+        if is_in_const_context(cx) && !msrv.meets(cx, msrvs::SATURATING_SUB_CONST) {
+            return;
+        }
+
         // Get the variable name
         let var_name = ares_path.segments[0].ident.name;
         match cond_num_val.kind {
             ExprKind::Lit(cond_lit) => {
                 // Check if the constant is zero
                 if let LitKind::Int(Pu128(0), _) = cond_lit.node {
-                    if cx.typeck_results().expr_ty(cond_left).is_signed() {
-                    } else {
+                    if cx.typeck_results().expr_ty(cond_left).signedness().is_unsigned() {
                         print_lint_and_sugg(cx, var_name, expr);
                     }
                 }

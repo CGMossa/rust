@@ -3,18 +3,10 @@
 use std::fmt::{self, Debug, Formatter};
 
 use rustc_data_structures::fx::FxIndexMap;
+use rustc_hir::HirId;
 use rustc_index::{Idx, IndexVec};
 use rustc_macros::{StableHash, TyDecodable, TyEncodable};
 use rustc_span::Span;
-
-rustc_index::newtype_index! {
-    /// Used by [`CoverageKind::BlockMarker`] to mark blocks during THIR-to-MIR
-    /// lowering, so that those blocks can be identified later.
-    #[stable_hash]
-    #[encodable]
-    #[debug_format = "BlockMarkerId({})"]
-    pub struct BlockMarkerId {}
-}
 
 rustc_index::newtype_index! {
     /// ID of a coverage counter. Values ascend from 0.
@@ -70,19 +62,34 @@ impl Debug for CovTerm {
     }
 }
 
+/// The specific relationship between [`CoverageKind::Point`] and its [`HirId`].
+#[derive(Clone, Copy, Debug, PartialEq, TyEncodable, TyDecodable, StableHash)]
+pub enum PointKind {
+    /// Inserted just before evaluating an expression.
+    Expr,
+
+    /// Inserted when a one-sided `if` expression generates its synthetic `else {}`.
+    /// The absent `else` has no node, so [`HirId`] is the `if` expression.
+    ImplicitElse,
+
+    /// Inserted at the end of a function's body. [`HirId`] is the function itself.
+    FunctionEnd,
+
+    /// Inserted into the true-outcome and false-outcome blocks after branching on
+    /// a boolean condition or a fallible `let`.
+    ///
+    /// [`HirId`] is one of:
+    /// - The boolean expression being tested
+    /// - The initializer expression (RHS) of a fallible `let`
+    BranchOutcome { outcome: bool },
+}
+
 #[derive(Clone, PartialEq, TyEncodable, TyDecodable, StableHash)]
 pub enum CoverageKind {
-    /// Marks a span that might otherwise not be represented in MIR, so that
-    /// coverage instrumentation can associate it with its enclosing block/BCB.
-    ///
-    /// Should be erased before codegen (at some point after `InstrumentCoverage`).
-    SpanMarker,
-
-    /// Marks its enclosing basic block with an ID that can be referred to by
-    /// side data in [`CoverageInfoHi`].
-    ///
-    /// Should be erased before codegen (at some point after `InstrumentCoverage`).
-    BlockMarker { id: BlockMarkerId },
+    /// Associates a HIR node (such as an expression) with a particular point in
+    /// MIR control-flow. The relationship between the node and the point is
+    /// indicated by [`PointKind`]. Injected during MIR building.
+    Point { point_kind: PointKind, hir_id: HirId },
 
     /// Marks its enclosing basic block with the ID of the coverage graph node
     /// that it was part of during the `InstrumentCoverage` MIR pass.
@@ -94,11 +101,23 @@ pub enum CoverageKind {
 
 impl Debug for CoverageKind {
     fn fmt(&self, fmt: &mut Formatter<'_>) -> fmt::Result {
-        use CoverageKind::*;
         match self {
-            SpanMarker => write!(fmt, "SpanMarker"),
-            BlockMarker { id } => write!(fmt, "BlockMarker({:?})", id.index()),
-            VirtualCounter { bcb } => write!(fmt, "VirtualCounter({bcb:?})"),
+            CoverageKind::Point { point_kind, hir_id } => {
+                write!(fmt, "Point({point_kind:?}, {hir_id:?}")
+            }
+            CoverageKind::VirtualCounter { bcb } => write!(fmt, "VirtualCounter({bcb:?})"),
+        }
+    }
+}
+
+impl CoverageKind {
+    /// Returns true if this kind of coverage statement is a marker inserted during
+    /// MIR building, for use by analysis in the `InstrumentCoverage` pass, and is
+    /// no longer needed after that pass.
+    pub fn is_removed_after_analysis(&self) -> bool {
+        match self {
+            CoverageKind::Point { .. } => true,
+            CoverageKind::VirtualCounter { .. } => false,
         }
     }
 }
@@ -144,12 +163,11 @@ pub struct Mapping {
     pub span: Span,
 }
 
-/// Stores per-function coverage information attached to a `mir::Body`,
-/// to be used in conjunction with the individual coverage statements injected
-/// into the function's basic blocks.
+/// Coverage information for a function, collected during the `InstrumentCoverage`
+/// MIR pass and stored in the `mir::Body` for later use by coverage codegen.
 #[derive(Clone, Debug)]
 #[derive(TyEncodable, TyDecodable, Hash, StableHash)]
-pub struct FunctionCoverageInfo {
+pub struct CoverageMirInfo {
     pub function_source_hash: u64,
 
     /// Used in conjunction with `priority_list` to create physical counters
@@ -160,36 +178,12 @@ pub struct FunctionCoverageInfo {
     pub mappings: Vec<Mapping>,
 }
 
-/// Coverage information for a function, recorded during MIR building and
-/// attached to the corresponding `mir::Body`. Used by the `InstrumentCoverage`
-/// MIR pass.
-///
-/// ("Hi" indicates that this is "high-level" information collected at the
-/// THIR/MIR boundary, before the MIR-based coverage instrumentation pass.)
-#[derive(Clone, Debug)]
-#[derive(TyEncodable, TyDecodable, Hash, StableHash)]
-pub struct CoverageInfoHi {
-    /// 1 more than the highest-numbered [`CoverageKind::BlockMarker`] that was
-    /// injected into the MIR body. This makes it possible to allocate per-ID
-    /// data structures without having to scan the entire body first.
-    pub num_block_markers: usize,
-    pub branch_spans: Vec<BranchSpan>,
-}
-
-#[derive(Clone, Debug)]
-#[derive(TyEncodable, TyDecodable, Hash, StableHash)]
-pub struct BranchSpan {
-    pub span: Span,
-    pub true_marker: BlockMarkerId,
-    pub false_marker: BlockMarkerId,
-}
-
 /// Contains information needed during codegen, obtained by inspecting the
 /// function's MIR after MIR optimizations.
 ///
-/// Returned by the `coverage_ids_info` query.
+/// Returned by the [`coverage_codegen_info`](crate::ty::TyCtxt::coverage_codegen_info) query.
 #[derive(Clone, TyEncodable, TyDecodable, Debug, StableHash)]
-pub struct CoverageIdsInfo {
+pub struct CoverageCodegenInfo {
     pub num_counters: u32,
     pub phys_counter_for_node: FxIndexMap<BasicCoverageBlock, CounterId>,
     pub term_for_bcb: IndexVec<BasicCoverageBlock, Option<CovTerm>>,

@@ -6,15 +6,17 @@
 use std::fmt::Debug;
 use std::hash::Hash;
 
+use rustc_abi::Size;
 use rustc_ast_ir::Mutability;
 
-use crate::elaborate::Elaboratable;
 use crate::fold::{TypeFoldable, TypeSuperFoldable};
+use crate::predicates::Clause;
 use crate::relate::Relate;
 use crate::solve::{AdtDestructorKind, SizedTraitKind};
 use crate::visit::{Flags, TypeSuperVisitable, TypeVisitable};
 use crate::{
-    self as ty, ClauseKind, CollectAndApply, FieldInfo, Interner, PredicateKind, Region, UpcastFrom,
+    self as ty, CallerBoundsAccessor, CollectAndApply, Const, FieldInfo, Interner, NoClauses,
+    Region,
 };
 
 #[rust_analyzer::prefer_underscore_import]
@@ -85,6 +87,8 @@ pub trait Ty<I: Interner<Ty = Self>>:
 
     fn new_adt(interner: I, adt_def: I::AdtDef, args: I::GenericArgs) -> Self;
 
+    fn new_view(interner: I, adt_def: I::AdtDef, args: I::GenericArgs, fields: I::Ty) -> Self;
+
     fn new_foreign(interner: I, def_id: I::ForeignId) -> Self;
 
     fn new_dynamic(interner: I, preds: I::BoundExistentialPredicates, region: Region<I>) -> Self;
@@ -111,7 +115,7 @@ pub trait Ty<I: Interner<Ty = Self>>:
 
     fn new_ref(interner: I, region: Region<I>, ty: Self, mutbl: Mutability) -> Self;
 
-    fn new_array_with_const_len(interner: I, ty: Self, len: I::Const) -> Self;
+    fn new_array_with_const_len(interner: I, ty: Self, len: Const<I>) -> Self;
 
     fn new_slice(interner: I, ty: Self) -> Self;
 
@@ -200,7 +204,14 @@ pub trait Ty<I: Interner<Ty = Self>>:
             | ty::Placeholder(_)
             | ty::Infer(_)
             | ty::Error(_) => false,
+
+            // FIXME(scrabsha)
+            ty::View(..) => unimplemented!(),
         }
+    }
+
+    fn is_unit(self) -> bool {
+        matches!(self.kind(), ty::Tuple(tys) if tys.is_empty())
     }
 }
 
@@ -228,54 +239,12 @@ pub trait Safety<I: Interner<Safety = Self>>: Copy + Debug + Hash + Eq {
     fn prefix_str(self) -> &'static str;
 }
 
-pub trait Const<I: Interner<Const = Self>>:
-    Copy
-    + Debug
-    + Hash
-    + Eq
-    + Into<I::GenericArg>
-    + Into<I::Term>
-    + IntoKind<Kind = ty::ConstKind<I>>
-    + TypeSuperVisitable<I>
-    + TypeSuperFoldable<I>
-    + Relate<I>
-    + Flags
-{
-    fn new_infer(interner: I, var: ty::InferConst) -> Self;
-
-    fn new_var(interner: I, var: ty::ConstVid) -> Self;
-
-    fn new_bound(interner: I, debruijn: ty::DebruijnIndex, bound_const: ty::BoundConst<I>) -> Self;
-
-    fn new_anon_bound(interner: I, debruijn: ty::DebruijnIndex, var: ty::BoundVar) -> Self;
-
-    fn new_canonical_bound(interner: I, var: ty::BoundVar) -> Self;
-
-    fn new_placeholder(interner: I, param: ty::PlaceholderConst<I>) -> Self;
-
-    fn new_alias(interner: I, is_rigid: ty::IsRigid, alias_const: ty::AliasConst<I>) -> Self;
-
-    fn new_expr(interner: I, expr: I::ExprConst) -> Self;
-
-    fn new_error(interner: I, guar: I::ErrorGuaranteed) -> Self;
-
-    fn new_error_with_message(interner: I, msg: impl ToString) -> Self {
-        Self::new_error(interner, interner.delay_bug(msg))
-    }
-
-    fn is_ct_var(self) -> bool {
-        matches!(self.kind(), ty::ConstKind::Infer(ty::InferConst::Var(_)))
-    }
-
-    fn is_ct_error(self) -> bool {
-        matches!(self.kind(), ty::ConstKind::Error(_))
-    }
-}
-
 #[rust_analyzer::prefer_underscore_import]
 pub trait ValueConst<I: Interner<ValueConst = Self>>: Copy + Debug + Hash + Eq {
+    fn new(ty: I::Ty, valtree: I::ValTree) -> Self;
     fn ty(self) -> I::Ty;
     fn valtree(self) -> I::ValTree;
+    fn try_to_target_usize(self, interner: I) -> Option<u64>;
 }
 
 #[rust_analyzer::prefer_underscore_import]
@@ -286,6 +255,7 @@ pub trait ExprConst<I: Interner<ExprConst = Self>>: Copy + Debug + Hash + Eq + R
 #[rust_analyzer::prefer_underscore_import]
 pub trait GenericsOf<I: Interner<GenericsOf = Self>> {
     fn count(&self) -> usize;
+    fn param_region_def_id(self, interner: I, ebr: I::EarlyParamRegion) -> I::DefId;
 }
 
 #[rust_analyzer::prefer_underscore_import]
@@ -299,7 +269,7 @@ pub trait GenericArg<I: Interner<GenericArg = Self>>:
     + Relate<I>
     + From<I::Ty>
     + From<Region<I>>
-    + From<I::Const>
+    + From<Const<I>>
     + From<I::Term>
 {
     fn as_term(&self) -> Option<I::Term> {
@@ -318,11 +288,11 @@ pub trait GenericArg<I: Interner<GenericArg = Self>>:
         self.as_type().expect("expected a type")
     }
 
-    fn as_const(&self) -> Option<I::Const> {
+    fn as_const(&self) -> Option<Const<I>> {
         if let ty::GenericArgKind::Const(c) = self.kind() { Some(c) } else { None }
     }
 
-    fn expect_const(&self) -> I::Const {
+    fn expect_const(&self) -> Const<I> {
         self.as_const().expect("expected a const")
     }
 
@@ -345,7 +315,14 @@ pub trait GenericArg<I: Interner<GenericArg = Self>>:
 
 #[rust_analyzer::prefer_underscore_import]
 pub trait Term<I: Interner<Term = Self>>:
-    Copy + Debug + Hash + Eq + IntoKind<Kind = ty::TermKind<I>> + TypeFoldable<I> + Relate<I>
+    Copy
+    + Debug
+    + Hash
+    + Eq
+    + IntoKind<Kind = ty::TermKind<I>>
+    + TypeFoldable<I>
+    + Relate<I>
+    + From<Const<I>>
 {
     fn as_type(&self) -> Option<I::Ty> {
         if let ty::TermKind::Ty(ty) = self.kind() { Some(ty) } else { None }
@@ -355,11 +332,11 @@ pub trait Term<I: Interner<Term = Self>>:
         self.as_type().expect("expected a type, but found a const")
     }
 
-    fn as_const(&self) -> Option<I::Const> {
+    fn as_const(&self) -> Option<Const<I>> {
         if let ty::TermKind::Const(c) = self.kind() { Some(c) } else { None }
     }
 
-    fn expect_const(&self) -> I::Const {
+    fn expect_const(&self) -> Const<I> {
         self.as_const().expect("expected a const, but found a type")
     }
 
@@ -419,7 +396,7 @@ pub trait GenericArgs<I: Interner<GenericArgs = Self>>:
 
     fn region_at(self, i: usize) -> Region<I>;
 
-    fn const_at(self, i: usize) -> I::Const;
+    fn const_at(self, i: usize) -> Const<I>;
 
     fn identity_for_item(interner: I, def_id: I::DefId) -> I::GenericArgs;
 
@@ -429,9 +406,9 @@ pub trait GenericArgs<I: Interner<GenericArgs = Self>>:
         original_args: &[I::GenericArg],
     ) -> I::GenericArgs;
 
-    fn split_closure_args(self) -> ty::ClosureArgsParts<I>;
-    fn split_coroutine_closure_args(self) -> ty::CoroutineClosureArgsParts<I>;
-    fn split_coroutine_args(self) -> ty::CoroutineArgsParts<I>;
+    fn split_closure_args<'a>(&'a self) -> ty::ClosureArgsParts<'a, I>;
+    fn split_coroutine_closure_args<'a>(&'a self) -> ty::CoroutineClosureArgsParts<'a, I>;
+    fn split_coroutine_args<'a>(&'a self) -> ty::CoroutineArgsParts<'a, I>;
 
     fn as_closure(self) -> ty::ClosureArgs<I> {
         ty::ClosureArgs { args: self }
@@ -445,116 +422,6 @@ pub trait GenericArgs<I: Interner<GenericArgs = Self>>:
 }
 
 #[rust_analyzer::prefer_underscore_import]
-pub trait Predicate<I: Interner<Predicate = Self>>:
-    Copy
-    + Debug
-    + Hash
-    + Eq
-    + TypeSuperVisitable<I>
-    + TypeSuperFoldable<I>
-    + Flags
-    + UpcastFrom<I, ty::PredicateKind<I>>
-    + UpcastFrom<I, ty::Binder<I, ty::PredicateKind<I>>>
-    + UpcastFrom<I, ty::ClauseKind<I>>
-    + UpcastFrom<I, ty::Binder<I, ty::ClauseKind<I>>>
-    + UpcastFrom<I, I::Clause>
-    + UpcastFrom<I, ty::NormalizesTo<I>>
-    + UpcastFrom<I, ty::TraitRef<I>>
-    + UpcastFrom<I, ty::Binder<I, ty::TraitRef<I>>>
-    + UpcastFrom<I, ty::TraitPredicate<I>>
-    + UpcastFrom<I, ty::ProjectionPredicate<I>>
-    + UpcastFrom<I, ty::OutlivesClause<I, I::Ty>>
-    + UpcastFrom<I, ty::OutlivesClause<I, Region<I>>>
-    + IntoKind<Kind = ty::Binder<I, ty::PredicateKind<I>>>
-    + Elaboratable<I>
-{
-    fn as_clause(self) -> Option<I::Clause>;
-
-    fn allow_normalization(self) -> bool {
-        match self.kind().skip_binder() {
-            PredicateKind::Clause(ClauseKind::WellFormed(_)) => false,
-            PredicateKind::Clause(ClauseKind::Trait(_))
-            | PredicateKind::Clause(ClauseKind::HostEffect(..))
-            | PredicateKind::Clause(ClauseKind::RegionOutlives(_))
-            | PredicateKind::Clause(ClauseKind::TypeOutlives(_))
-            | PredicateKind::Clause(ClauseKind::Projection(_))
-            | PredicateKind::Clause(ClauseKind::ConstArgHasType(..))
-            | PredicateKind::Clause(ClauseKind::UnstableFeature(_))
-            | PredicateKind::DynCompatible(_)
-            | PredicateKind::Subtype(_)
-            | PredicateKind::Coerce(_)
-            | PredicateKind::Clause(ClauseKind::ConstEvaluatable(_))
-            | PredicateKind::ConstEquate(_, _)
-            | PredicateKind::NormalizesTo(..)
-            | PredicateKind::Ambiguous => true,
-        }
-    }
-}
-
-#[rust_analyzer::prefer_underscore_import]
-pub trait Clause<I: Interner<Clause = Self>>:
-    Copy
-    + Debug
-    + Hash
-    + Eq
-    + TypeFoldable<I>
-    + Flags
-    + UpcastFrom<I, ty::Binder<I, ty::ClauseKind<I>>>
-    + UpcastFrom<I, ty::TraitRef<I>>
-    + UpcastFrom<I, ty::Binder<I, ty::TraitRef<I>>>
-    + UpcastFrom<I, ty::TraitPredicate<I>>
-    + UpcastFrom<I, ty::Binder<I, ty::TraitPredicate<I>>>
-    + UpcastFrom<I, ty::ProjectionPredicate<I>>
-    + UpcastFrom<I, ty::Binder<I, ty::ProjectionPredicate<I>>>
-    + IntoKind<Kind = ty::Binder<I, ty::ClauseKind<I>>>
-    + Elaboratable<I>
-{
-    fn as_predicate(self) -> I::Predicate;
-
-    fn as_type_outlives_clause(self) -> Option<ty::Binder<I, ty::OutlivesClause<I, I::Ty>>> {
-        self.kind()
-            .map_bound(|clause| {
-                if let ty::ClauseKind::TypeOutlives(outlives) = clause {
-                    Some(outlives)
-                } else {
-                    None
-                }
-            })
-            .transpose()
-    }
-
-    fn as_trait_clause(self) -> Option<ty::Binder<I, ty::TraitPredicate<I>>> {
-        self.kind()
-            .map_bound(|clause| if let ty::ClauseKind::Trait(t) = clause { Some(t) } else { None })
-            .transpose()
-    }
-
-    fn as_host_effect_clause(self) -> Option<ty::Binder<I, ty::HostEffectPredicate<I>>> {
-        self.kind()
-            .map_bound(
-                |clause| if let ty::ClauseKind::HostEffect(t) = clause { Some(t) } else { None },
-            )
-            .transpose()
-    }
-
-    fn as_projection_clause(self) -> Option<ty::Binder<I, ty::ProjectionPredicate<I>>> {
-        self.kind()
-            .map_bound(
-                |clause| {
-                    if let ty::ClauseKind::Projection(p) = clause { Some(p) } else { None }
-                },
-            )
-            .transpose()
-    }
-
-    /// Performs a instantiation suitable for going from a
-    /// poly-trait-ref to supertraits that must hold if that
-    /// poly-trait-ref holds. This is slightly different from a normal
-    /// instantiation in terms of what happens with bound regions.
-    fn instantiate_supertrait(self, cx: I, trait_ref: ty::Binder<I, ty::TraitRef<I>>) -> Self;
-}
-
-#[rust_analyzer::prefer_underscore_import]
 pub trait Clauses<I: Interner<Clauses = Self>>:
     Copy
     + Debug
@@ -563,7 +430,7 @@ pub trait Clauses<I: Interner<Clauses = Self>>:
     + TypeSuperVisitable<I>
     + TypeSuperFoldable<I>
     + Flags
-    + SliceLike<Item = I::Clause>
+    + SliceLike<Item = Clause<I>>
 {
 }
 
@@ -618,16 +485,18 @@ pub trait AdtDef<I: Interner>: Copy + Debug + Hash + Eq {
 
 #[rust_analyzer::prefer_underscore_import]
 pub trait ParamEnv<I: Interner>: Copy + Debug + Hash + Eq + TypeFoldable<I> {
-    fn caller_bounds(self) -> impl SliceLike<Item = I::Clause>;
+    fn caller_bounds(self) -> CallerBoundsAccessor<I, impl Iterator<Item = Clause<I>>, NoClauses>;
 }
 
 #[rust_analyzer::prefer_underscore_import]
 pub trait Features<I: Interner>: Copy {
     fn generic_const_exprs(self) -> bool;
 
-    fn generic_const_args(self) -> bool;
+    fn gca_const_items(self) -> bool;
 
     fn coroutine_clone(self) -> bool;
+
+    fn move_trait(self) -> bool;
 
     fn feature_bound_holds_in_crate(self, symbol: I::Symbol) -> bool;
 }
@@ -768,6 +637,28 @@ impl<'a, S: SliceLike> SliceLike for &'a S {
 }
 
 #[rust_analyzer::prefer_underscore_import]
-pub trait Symbol<I>: Copy + Hash + PartialEq + Eq + Debug {
-    fn is_kw_underscore_lifetime(self) -> bool;
+pub trait Symbol<I: Interner>: Copy + Hash + PartialEq + Eq + Debug {
+    const KW_UNDERSCORE_LIFETIME: Self;
+    const KW_STATIC_LIFETIME: Self;
+    const SYM_ANON: Self;
+}
+
+pub trait RegionName<I: Interner>: Copy + Hash + PartialEq + Eq + Debug {
+    fn get_name(&self, interner: I) -> Option<I::Symbol>;
+    fn is_named(&self, interner: I) -> bool;
+}
+
+pub trait DefIdGetter<I: Interner>: Copy + Hash + PartialEq + Eq + Debug {
+    fn get_def_id(self) -> Option<I::DefId>;
+}
+
+pub trait ScalarInt<I: Interner>: Copy + Debug + Hash + Eq {
+    fn to_scalar(self) -> I::Scalar;
+    fn try_from_uint(i: impl Into<u128>, size: Size) -> Option<Self>;
+}
+
+pub trait TypingEnv<I: Interner>: Copy + Clone + Debug + PartialEq + Eq + Hash {
+    fn fully_monomorphized() -> Self;
+    fn layout_size(self, interner: I, ty: I::Ty) -> Size;
+    fn post_analysis_no_rigid_aliases(interner: I, def_id: I::DefId) -> Self;
 }

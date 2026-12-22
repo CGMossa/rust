@@ -2150,9 +2150,9 @@ Convert `#![doc]` and `#[doc]` attributes to `//!` and `///` doc comments.
 #### `false` (default):
 
 ```rust
-#![doc = "Example documentation"]
+#![doc = " Example documentation"]
 
-#[doc = "Example item documentation"]
+#[doc = " Example item documentation"]
 pub enum Bar {}
 
 /// Example item documentation
@@ -2163,6 +2163,9 @@ pub enum Foo {}
 
 ```rust
 //! Example documentation
+
+/// Example item documentation
+pub enum Bar {}
 
 /// Example item documentation
 pub enum Foo {}
@@ -2290,20 +2293,16 @@ Reorder impl items. `type` and `const` are put first, then macros and methods.
 ```rust
 struct Dummy;
 
-impl Iterator for Dummy {
-    fn next(&mut self) -> Option<Self::Item> {
+impl Example for Dummy {
+    fn bar(&mut self) -> Option<Self::Foo> {
         None
     }
 
-    type Item = i32;
-}
+    foo!();
 
-impl Iterator for Dummy {
-    type Item = i32;
+    const BAR: u32 = 1;
 
-    fn next(&mut self) -> Option<Self::Item> {
-        None
-    }
+    type Foo = i32;
 }
 ```
 
@@ -2312,10 +2311,14 @@ impl Iterator for Dummy {
 ```rust
 struct Dummy;
 
-impl Iterator for Dummy {
-    type Item = i32;
+impl Example for Dummy {
+    type Foo = i32;
 
-    fn next(&mut self) -> Option<Self::Item> {
+    const BAR: u32 = 1;
+
+    foo!();
+
+    fn bar(&mut self) -> Option<Self::Foo> {
         None
     }
 }
@@ -2462,12 +2465,26 @@ specific version of rustfmt is used in your CI, use this option.
 
 - **Default value**: `CARGO_PKG_VERSION`
 - **Possible values**: `semver` compliant values, such as defined on [semver.org](https://semver.org/).
+  A value with no comparator, such as `"1.0.0"`, defaults to a caret (`^`)
+  requirement, matching how Cargo treats dependency version requirements.
 - **Stable**: No (tracking issue: [#3386](https://github.com/rust-lang/rustfmt/issues/3386))
+
+#### New minor or patch versions (default behavior):
+
+```toml
+required_version="^1.0.0"
+```
+
+This is the default behavior, so that is equivalent to:
+
+```toml
+required_version="1.0.0"
+```
 
 #### Match on exact version:
 
 ```toml
-required_version="1.0.0"
+required_version="=1.0.0"
 ```
 
 #### Higher or equal to:
@@ -3284,6 +3301,7 @@ Break comments to fit on the line
 Note that no wrapping will happen if:
 1. The comment is the start of a markdown header doc comment
 2. A URL was found in the comment
+3. An inline link like fragment was found in the comment
 
 - **Default value**: `false`
 - **Possible values**: `true`, `false`

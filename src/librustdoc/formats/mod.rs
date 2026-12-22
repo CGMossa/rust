@@ -4,6 +4,7 @@ pub(crate) mod renderer;
 
 pub(crate) use renderer::{FormatRenderer, run_format};
 use rustc_hir::def_id::DefId;
+use rustc_middle::ty::TyCtxt;
 
 use crate::clean::{self, ItemId};
 use crate::html::render::Context;
@@ -17,13 +18,21 @@ pub(crate) struct Impl {
 impl Impl {
     pub(crate) fn inner_impl(&self) -> &clean::Impl {
         match self.impl_item.kind {
-            clean::ImplItem(ref impl_) => impl_,
+            clean::ItemKind::Impl(ref impl_) => impl_,
             _ => panic!("non-impl item found in impl"),
         }
     }
 
     pub(crate) fn trait_did(&self) -> Option<DefId> {
         self.inner_impl().trait_.as_ref().map(|t| t.def_id())
+    }
+
+    pub(crate) fn is_deref_trait(&self, tcx: TyCtxt<'_>) -> bool {
+        self.trait_did().is_some_and(|did| Some(did) == tcx.lang_items().deref_trait())
+    }
+
+    pub(crate) fn is_deref_mut_trait(&self, tcx: TyCtxt<'_>) -> bool {
+        self.trait_did().is_some_and(|did| Some(did) == tcx.lang_items().deref_mut_trait())
     }
 
     /// This function is used to extract a `DefId` to be used as a key for the `Cache::impls` field.
@@ -44,7 +53,7 @@ impl Impl {
     // the type is in the current crate, or the type and the trait are both
     // re-exported by the current crate.
     pub(crate) fn is_on_local_type(&self, cx: &Context<'_>) -> bool {
-        let cache = cx.cache();
+        let cache = &cx.cache;
         let for_type = &self.inner_impl().for_;
         if let Some(for_type_did) = for_type.def_id(cache) {
             // The "for" type is local if it's in the paths for the current crate.
@@ -67,7 +76,7 @@ impl Impl {
                 // a foreign type. To make sure that confusion doesn't pass on to
                 // the reader, consider all implementations in std, core, and alloc
                 // to be on local types.
-                let crate_name = cx.tcx().crate_name(trait_did.krate);
+                let crate_name = cx.tcx.crate_name(trait_did.krate);
                 if matches!(crate_name.as_str(), "std" | "core" | "alloc") {
                     return true;
                 }

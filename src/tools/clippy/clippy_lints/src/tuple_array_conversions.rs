@@ -2,7 +2,7 @@ use arrayvec::ArrayVec;
 use clippy_config::Conf;
 use clippy_utils::diagnostics::span_lint_and_help;
 use clippy_utils::msrvs::{self, Msrv};
-use clippy_utils::res::MaybeResPath;
+use clippy_utils::res::MaybeResPath as _;
 use clippy_utils::visitors::{Visitable, for_each_expr};
 use clippy_utils::{SpanlessEq, is_from_proc_macro};
 use core::ops::ControlFlow::{Break, Continue};
@@ -12,9 +12,8 @@ use rustc_ast::visit::{VisitorResult, try_visit, visit_opt, walk_list};
 use rustc_data_structures::packed::Pu128;
 use rustc_hir::intravisit::Visitor;
 use rustc_hir::{Arm, Expr, ExprKind, HirId, ImplItemKind, ItemKind, Node, PatKind, Stmt, TraitFn, TraitItemKind};
-use rustc_lint::{LateContext, LateLintPass};
+use rustc_lint::{LateContext, LateLintPass, impl_lint_pass};
 use rustc_middle::ty::{self, TyCtxt};
-use rustc_session::impl_lint_pass;
 use rustc_span::sym;
 
 declare_clippy_lint! {
@@ -53,7 +52,7 @@ pub struct TupleArrayConversions {
 }
 impl TupleArrayConversions {
     pub fn new(conf: &'static Conf) -> Self {
-        Self { msrv: conf.msrv }
+        Self { msrv: conf.msrv.into() }
     }
 }
 
@@ -86,9 +85,9 @@ impl LateLintPass<'_> for TupleArrayConversions {
                         }
                     }).collect::<Option<ArrayVec<_, MAX_CVT_COUNT>>>()
                     // Check that the source and destination types are the same and copyable.
-                    && let ty::Tuple(src_tys) = *cx.typeck_results().expr_ty_adjusted(first_base).kind()
+                    && let ty::Tuple(src_tys) = cx.typeck_results().expr_ty_adjusted(first_base).kind()
                     && src_tys.len() == rest.len() + 1
-                    && let ty::Array(dst_ty, _) = *cx.typeck_results().expr_ty(e).kind()
+                    && let ty::Array(dst_ty, _) = cx.typeck_results().expr_ty(e).kind()
                     && src_tys.iter().all(|ty| ty == dst_ty)
                     && cx.tcx.type_is_copy_modulo_regions(cx.typing_env(), dst_ty)
                     // Check that all accesses are to the same base last as that can be a complex check.
@@ -132,9 +131,9 @@ impl LateLintPass<'_> for TupleArrayConversions {
                         }
                     }).collect::<Option<ArrayVec<_, MAX_CVT_COUNT>>>()
                     // Check that the source and destination types are the same and copyable.
-                    && let ty::Array(src_ty, src_len) = *cx.typeck_results().expr_ty_adjusted(first_base).kind()
+                    && let ty::Array(src_ty, src_len) = cx.typeck_results().expr_ty_adjusted(first_base).kind()
                     && src_len.try_to_target_usize(cx.tcx) == Some((rest.len() + 1) as u64)
-                    && let ty::Tuple(dst_tys) = *cx.typeck_results().expr_ty(e).kind()
+                    && let ty::Tuple(dst_tys) = cx.typeck_results().expr_ty(e).kind()
                     && dst_tys.iter().all(|ty| ty == src_ty)
                     && cx.tcx.type_is_copy_modulo_regions(cx.typing_env(), src_ty)
                     // Check that all accesses are to the same base last as that can be a complex check.
@@ -183,7 +182,7 @@ impl LateLintPass<'_> for TupleArrayConversions {
                     && iter::zip(&ids, rest_pats)
                         .all(|(&id, pat)| id == pat.hir_id && matches!(pat.kind, PatKind::Binding(.., None)))
                     // Check that the source and destination types are the same.
-                    && let Some(src_ty) = match *cx.typeck_results().node_type(id_parent).kind() {
+                    && let Some(src_ty) = match cx.typeck_results().node_type(id_parent).kind() {
                         ty::Array(src_ty, src_len)
                             if matches!(e.kind, ExprKind::Tup(_))
                                 && src_len.try_to_target_usize(cx.tcx) == Some((rest.len() + 1) as u64) =>
@@ -200,10 +199,10 @@ impl LateLintPass<'_> for TupleArrayConversions {
                         },
                         _ => None,
                     }
-                    && match *cx.typeck_results().expr_ty(e).kind() {
+                    && match cx.typeck_results().expr_ty(e).kind() {
                         ty::Array(dst_ty, _) => dst_ty == src_ty,
                         ty::Tuple(dst_tys) => dst_tys.iter().all(|ty| src_ty == ty),
-                        __ => false,
+                        _ => false,
                     }
                     && ctxt == id_parent_pat.span.ctxt()
                     // Check that each binding is used at most once.

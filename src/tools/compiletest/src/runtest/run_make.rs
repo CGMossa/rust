@@ -1,13 +1,13 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::{env, fs};
+use std::{env, fs, iter};
 
 use build_helper::fs::{ignore_not_found, recursive_remove};
 use camino::{Utf8Path, Utf8PathBuf};
 
-use super::{ProcRes, TestCx, disable_error_reporting};
+use super::{ProcRes, TestCx};
 use crate::common::TestSuite;
-use crate::util::{ArgFileCommand, copy_dir_all, dylib_env_var};
+use crate::util::{copy_dir_all, dylib_env_var};
 
 impl TestCx<'_> {
     pub(super) fn run_rmake_test(&self) {
@@ -76,7 +76,12 @@ impl TestCx<'_> {
 
         let tools_bin = host_build_root.join("bootstrap-tools");
         let support_host_path = tools_bin.join(&self.config.host).join("release");
-        let support_lib_path = support_host_path.join("librun_make_support.rlib");
+        let support_lib_rlib_path = self
+            .config
+            .run_make_support_rlib
+            .as_ref()
+            .expect("run-make-support .rlib has to be passed for run-make tests");
+        let support_lib_rmeta_path = self.config.run_make_support_rmeta.as_ref();
 
         let support_lib_deps = discover_out_dirs(support_host_path.join("build"));
         let support_lib_deps_deps = discover_out_dirs(tools_bin.join("release").join("build"));
@@ -101,9 +106,29 @@ impl TestCx<'_> {
             p
         };
 
-        let out_dirs_to_args = |paths: Vec<PathBuf>| {
-            paths.into_iter().map(|p| format!("-Ldependency={}", p.display())).collect::<Vec<_>>()
-        };
+        // The full list of transitive dependencies for `run_make_support` requires
+        // passing a lot of absolute paths, which risks running into command-line length
+        // limits on Windows. Since those arguments aren't very interesting anyway,
+        // sidestep the limit by passing them via an argfile instead.
+        let deps_argfile_path = &base_dir.join("deps_argfile");
+        {
+            use std::fmt::Write;
+            let buf = &mut String::new();
+
+            // Specify library search paths for `run_make_support`.
+            for path in iter::chain(&support_lib_deps, &support_lib_deps_deps) {
+                writeln!(buf, "-Ldependency={}", path.display()).unwrap();
+            }
+
+            // Provide `run_make_support` as extern prelude, so test writers don't need to write
+            // `extern run_make_support;`.
+            writeln!(buf, "--extern=run_make_support={support_lib_rlib_path}",).unwrap();
+            if let Some(support_lib_rmeta_path) = support_lib_rmeta_path {
+                writeln!(buf, "--extern=run_make_support={support_lib_rmeta_path}").unwrap();
+            }
+
+            fs::write(deps_argfile_path, buf).unwrap();
+        }
 
         // run-make-support and run-make tests are compiled using the stage0 compiler
         // If the stage is 0, then the compiler that we test (either bootstrap or an explicitly
@@ -113,7 +138,7 @@ impl TestCx<'_> {
             .stage0_rustc_path
             .as_ref()
             .expect("stage0 rustc is required to run run-make tests");
-        let mut rustc = ArgFileCommand::new(&stage0_rustc);
+        let mut rustc = Command::new(&stage0_rustc);
         rustc
             // `rmake.rs` **must** be buildable by a stable compiler, it may not use *any* unstable
             // library or compiler features. Here, we force the stage 0 rustc to consider itself as
@@ -122,14 +147,7 @@ impl TestCx<'_> {
             .env("RUSTC_BOOTSTRAP", "-1")
             .arg("-o")
             .arg(&recipe_bin)
-            // Specify library search paths for `run_make_support`.
-            .arg(format!("-Ldependency={}", &support_lib_path.parent().unwrap()))
-            .args(out_dirs_to_args(support_lib_deps))
-            .args(out_dirs_to_args(support_lib_deps_deps))
-            // Provide `run_make_support` as extern prelude, so test writers don't need to write
-            // `extern run_make_support;`.
-            .arg("--extern")
-            .arg(format!("run_make_support={}", &support_lib_path))
+            .arg(format!("@{deps_argfile_path}"))
             .arg("--edition=2024")
             .arg(&self.testpaths.file.join("rmake.rs"))
             .arg("-Cprefer-dynamic");
@@ -194,6 +212,11 @@ impl TestCx<'_> {
             // Provide which LLVM components are available (e.g. which LLVM components are provided
             // through a specific CI runner).
             .env("LLVM_COMPONENTS", &self.config.llvm_components);
+
+        if let Some(codegen_backend) = &self.config.override_codegen_backend {
+            // In case it's a different codegen backend than LLVM.
+            cmd.env("RUSTC_CODEGEN_BACKEND", codegen_backend.as_str());
+        }
 
         // The `run-make-cargo` and `build-std` suites need an in-tree `cargo`, `run-make` does not.
         if matches!(self.config.suite, TestSuite::RunMakeCargo | TestSuite::BuildStd) {
@@ -329,7 +352,7 @@ impl TestCx<'_> {
             }
         }
 
-        let proc = disable_error_reporting(|| cmd.spawn().expect("failed to spawn `rmake`"));
+        let proc = cmd.spawn().expect("failed to spawn `rmake`");
         let (Output { stdout, stderr, status }, truncated) = self.read2_abbreviated(proc);
         let stdout = String::from_utf8_lossy(&stdout).into_owned();
         let stderr = String::from_utf8_lossy(&stderr).into_owned();

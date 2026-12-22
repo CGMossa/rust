@@ -4,12 +4,12 @@
 // differ from the time of `rustc` even if the name stays the same.
 
 use crate::msrvs::{self, Msrv};
-use hir::LangItem;
+use rustc_attr_ir::lang_items::LangItem;
+use rustc_attr_ir::{RustcVersion, StableSince};
 use rustc_const_eval::check_consts::ConstCx;
 use rustc_hir::def_id::DefId;
-use rustc_hir::attrs::RustcVersion;
-use rustc_hir::{self as hir, HirId, StableSince};
-use rustc_infer::infer::TyCtxtInferExt;
+use rustc_hir::{self as hir, HirId};
+use rustc_infer::infer::TyCtxtInferExt as _;
 use rustc_infer::traits::Obligation;
 use rustc_lint::LateContext;
 use rustc_middle::mir::{
@@ -18,7 +18,7 @@ use rustc_middle::mir::{
 };
 use rustc_middle::traits::{BuiltinImplSource, ImplSource, ObligationCause};
 use rustc_middle::ty::adjustment::PointerCoercion;
-use rustc_middle::ty::{self, GenericArgKind, Instance, TraitRef, Ty, TyCtxt};
+use rustc_middle::ty::{self, CallerBoundsIterator as _, GenericArgKind, Instance, TraitRef, Ty, TyCtxt};
 use rustc_span::Span;
 use rustc_span::symbol::sym;
 use rustc_trait_selection::traits::{ObligationCtxt, SelectionContext};
@@ -35,12 +35,19 @@ pub fn is_min_const_fn<'tcx>(cx: &LateContext<'tcx>, body: &Body<'tcx>, msrv: Ms
     if !msrv.meets(cx, msrvs::CONST_FN_TRAIT_BOUND)
         && let Some(sized_did) = cx.tcx.lang_items().sized_trait()
         && let Some(meta_sized_did) = cx.tcx.lang_items().meta_sized_trait()
-        && cx.tcx.param_env(def_id).caller_bounds().iter().any(|bound| {
-            bound.as_trait_clause().is_some_and(|clause| {
-                let did = clause.def_id();
-                did != sized_did && did != meta_sized_did
+        && cx
+            .tcx
+            .param_env(def_id)
+            .caller_bounds()
+            .all_clauses(cx.tcx)
+            .iter()
+            .any(|bound| match bound.skip_binder() {
+                ty::ClauseKind::Trait(clause) => {
+                    let did = clause.def_id();
+                    did != sized_did && did != meta_sized_did
+                },
+                _ => false,
             })
-        })
     {
         return Err((
             body.span,
@@ -64,7 +71,7 @@ pub fn is_min_const_fn<'tcx>(cx: &LateContext<'tcx>, body: &Body<'tcx>, msrv: Ms
         // Cleanup blocks are ignored entirely by const eval, so we can too:
         // https://github.com/rust-lang/rust/blob/1dea922ea6e74f99a0e97de5cdb8174e4dea0444/compiler/rustc_const_eval/src/transform/check_consts/check.rs#L382
         if !bb.is_cleanup {
-            check_terminator(cx, body, bb.terminator(), msrv)?;
+            check_terminator(cx, body, &bb.terminator, msrv)?;
             for stmt in &bb.statements {
                 check_statement(cx, body, def_id, stmt, msrv)?;
             }
@@ -98,7 +105,7 @@ fn check_ty<'tcx>(cx: &LateContext<'tcx>, ty: Ty<'tcx>, span: Span, msrv: Msrv) 
                 return Err((span, "function pointers in const fn are unstable".into()));
             },
             ty::Dynamic(preds, _) => {
-                for pred in *preds {
+                for pred in preds {
                     match pred.skip_binder() {
                         ty::ExistentialPredicate::AutoTrait(_) | ty::ExistentialPredicate::Projection(_) => {
                             return Err((
@@ -174,9 +181,10 @@ fn check_rvalue<'tcx>(
                 // We cannot allow this for now.
                 return Err((span, "unsizing casts are only allowed for references right now".into()));
             };
-            let unsized_ty = cx
-                .tcx
-                .struct_tail_for_codegen(pointee_ty, ty::TypingEnv::post_analysis(cx.tcx, def_id));
+            let unsized_ty = cx.tcx.struct_tail_for_codegen(
+                pointee_ty,
+                ty::TypingEnv::post_analysis_no_rigid_aliases(cx.tcx, def_id),
+            );
             if let ty::Slice(_) | ty::Str = unsized_ty.kind() {
                 check_operand(cx, op, span, body, msrv)?;
                 // Casting/coercing things to slices is fine.
@@ -194,7 +202,7 @@ fn check_rvalue<'tcx>(
             "transmute can attempt to turn pointers into integers, so is unstable in const fn".into(),
         )),
         // binops are fine on integers
-        Rvalue::BinaryOp(_, box (lhs, rhs)) => {
+        Rvalue::BinaryOp(_, (lhs, rhs)) => {
             check_operand(cx, lhs, span, body, msrv)?;
             check_operand(cx, rhs, span, body, msrv)?;
             let ty = lhs.ty(body, cx.tcx);
@@ -236,18 +244,18 @@ fn check_statement<'tcx>(
 ) -> McfResult {
     let span = statement.source_info.span;
     match &statement.kind {
-        StatementKind::Assign(box (place, rval)) => {
+        StatementKind::Assign((place, rval)) => {
             check_place(cx, *place, span, body, msrv)?;
             check_rvalue(cx, body, def_id, rval, span, msrv)
         },
 
-        StatementKind::FakeRead(box (_, place)) => check_place(cx, *place, span, body, msrv),
+        StatementKind::FakeRead((_, place)) => check_place(cx, *place, span, body, msrv),
         // just an assignment
         StatementKind::SetDiscriminant { place, .. } => check_place(cx, **place, span, body, msrv),
 
-        StatementKind::Intrinsic(box NonDivergingIntrinsic::Assume(op)) => check_operand(cx, op, span, body, msrv),
+        StatementKind::Intrinsic(NonDivergingIntrinsic::Assume(op)) => check_operand(cx, op, span, body, msrv),
 
-        StatementKind::Intrinsic(box NonDivergingIntrinsic::CopyNonOverlapping(
+        StatementKind::Intrinsic(NonDivergingIntrinsic::CopyNonOverlapping(
             rustc_middle::mir::CopyNonOverlapping { dst, src, count },
         )) => {
             check_operand(cx, dst, span, body, msrv)?;
@@ -255,7 +263,8 @@ fn check_statement<'tcx>(
             check_operand(cx, count, span, body, msrv)
         },
         // These are all NOPs
-        StatementKind::StorageLive(_)
+        StatementKind::StorageAlloc(_)
+        | StatementKind::StorageLive(_)
         | StatementKind::StorageDead(_)
         | StatementKind::AscribeUserType(..)
         | StatementKind::PlaceMention(..)
@@ -323,7 +332,12 @@ fn check_place<'tcx>(
             | ProjectionElem::Downcast(..)
             | ProjectionElem::Subslice { .. }
             | ProjectionElem::Index(_)
-            | ProjectionElem::UnwrapUnsafeBinder(_) => {},
+            | ProjectionElem::UnwrapUnsafeBinder(_)
+            | ProjectionElem::PhantomDeref
+            | ProjectionElem::Wrap(_) => {},
+
+            // FIXME(scrabsha):
+            ProjectionElem::View(_) => unimplemented!(),
         }
     }
 
@@ -371,18 +385,15 @@ fn check_terminator<'tcx>(
             let fn_ty = func.ty(body, cx.tcx);
             if let ty::FnDef(fn_def_id, fn_substs) = fn_ty.kind() {
                 // FIXME: when analyzing a function with generic parameters, we may not have enough information to
-                // resolve to an instance. However, we could check if a host effect predicate can guarantee that
+                // resolve to an instance. However, we could check if a host effect clause can guarantee that
                 // this can be made a `const` call.
-                let fn_def_id = match Instance::try_resolve(
-                    cx.tcx,
-                    cx.typing_env(),
-                    *fn_def_id,
-                    fn_substs.no_bound_vars().unwrap(),
-                ) {
-                    Ok(Some(fn_inst)) => fn_inst.def_id(),
-                    Ok(None) => return Err((span, format!("cannot resolve instance for {func:?}").into())),
-                    Err(_) => return Err((span, format!("error during instance resolution of {func:?}").into())),
-                };
+                let fn_def_id =
+                    match Instance::try_resolve(cx.tcx, cx.typing_env(), fn_def_id, fn_substs.no_bound_vars().unwrap())
+                    {
+                        Ok(Some(fn_inst)) => fn_inst.def_id(),
+                        Ok(None) => return Err((span, format!("cannot resolve instance for {func:?}").into())),
+                        Err(_) => return Err((span, format!("error during instance resolution of {func:?}").into())),
+                    };
                 if !is_stable_const_fn(cx, fn_def_id, msrv) {
                     return Err((
                         span,
@@ -398,7 +409,7 @@ fn check_terminator<'tcx>(
                 // within const fns. `transmute` is allowed in all other const contexts.
                 // This won't really scale to more intrinsics or functions. Let's allow const
                 // transmutes in const fn before we add more hacks to this.
-                if cx.tcx.is_intrinsic(fn_def_id, sym::transmute) {
+                if cx.tcx.is_rustc_intrinsic(fn_def_id, sym::transmute) {
                     return Err((
                         span,
                         "can only call `transmute` from const items, not `const fn`".into(),
@@ -441,7 +452,7 @@ pub fn is_stable_const_fn_at(tcx: TyCtxt<'_>, node: HirId, def_id: DefId, msrv: 
                     .and_then(|trait_def_id| tcx.lookup_const_stability(trait_def_id))
             })
             .is_none_or(|const_stab| {
-                if let rustc_hir::StabilityLevel::Stable { since, .. } = const_stab.level {
+                if let rustc_attr_ir::StabilityLevel::Stable { since, .. } = const_stab.level {
                     // Checking MSRV is manually necessary because `rustc` has no such concept. This entire
                     // function could be removed if `rustc` provided a MSRV-aware version of `is_stable_const_fn`.
                     // as a part of an unimplemented MSRV check https://github.com/rust-lang/rust/issues/65262.
@@ -492,7 +503,7 @@ fn is_ty_const_destruct<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>, body: &Body<'tcx>
 
         let ocx = ObligationCtxt::new(&infcx);
         ocx.register_obligations(impl_src.nested_obligations());
-        ocx.evaluate_obligations_error_on_ambiguity().is_empty()
+        ocx.evaluate_obligations_error_on_ambiguity().no_errors()
     }
 
     !ty.needs_drop(tcx, ConstCx::new(tcx, body).typing_env)

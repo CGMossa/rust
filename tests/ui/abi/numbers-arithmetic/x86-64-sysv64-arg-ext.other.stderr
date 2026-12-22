@@ -5,9 +5,7 @@ error: fn_abi_of(i8) = FnAbi {
                        ty: i8,
                        layout: Layout {
                            size: Size(1 bytes),
-                           align: AbiAlign {
-                               abi: Align(1 bytes),
-                           },
+                           align: Align(1 bytes),
                            backend_repr: Scalar(
                                i8 is ..,
                            ),
@@ -19,13 +17,19 @@ error: fn_abi_of(i8) = FnAbi {
                            },
                            max_repr_align: None,
                            unadjusted_abi_align: Align(1 bytes),
+                           trivial_abi: false,
                            randomization_seed: 71776123356184577,
                        },
                    },
                    mode: Direct(
                        ArgAttributes {
                            regular: NoUndef,
-                           arg_ext: Sext,
+                           arg_ext: Some(
+                               ArgExtension {
+                                   signedness: Signed,
+                                   with_assumption: false,
+                               },
+                           ),
                            pointee_size: Size(0 bytes),
                            pointee_align: None,
                        },
@@ -37,9 +41,7 @@ error: fn_abi_of(i8) = FnAbi {
                    ty: i8,
                    layout: Layout {
                        size: Size(1 bytes),
-                       align: AbiAlign {
-                           abi: Align(1 bytes),
-                       },
+                       align: Align(1 bytes),
                        backend_repr: Scalar(
                            i8 is ..,
                        ),
@@ -51,6 +53,7 @@ error: fn_abi_of(i8) = FnAbi {
                        },
                        max_repr_align: None,
                        unadjusted_abi_align: Align(1 bytes),
+                       trivial_abi: false,
                        randomization_seed: 71776123356184577,
                    },
                },
@@ -82,9 +85,7 @@ error: fn_abi_of(u8) = FnAbi {
                        ty: u8,
                        layout: Layout {
                            size: Size(1 bytes),
-                           align: AbiAlign {
-                               abi: Align(1 bytes),
-                           },
+                           align: Align(1 bytes),
                            backend_repr: Scalar(
                                u8 is ..,
                            ),
@@ -96,13 +97,19 @@ error: fn_abi_of(u8) = FnAbi {
                            },
                            max_repr_align: None,
                            unadjusted_abi_align: Align(1 bytes),
+                           trivial_abi: false,
                            randomization_seed: 71776127651151873,
                        },
                    },
                    mode: Direct(
                        ArgAttributes {
                            regular: NoUndef,
-                           arg_ext: Zext,
+                           arg_ext: Some(
+                               ArgExtension {
+                                   signedness: Unsigned,
+                                   with_assumption: false,
+                               },
+                           ),
                            pointee_size: Size(0 bytes),
                            pointee_align: None,
                        },
@@ -114,9 +121,7 @@ error: fn_abi_of(u8) = FnAbi {
                    ty: u8,
                    layout: Layout {
                        size: Size(1 bytes),
-                       align: AbiAlign {
-                           abi: Align(1 bytes),
-                       },
+                       align: Align(1 bytes),
                        backend_repr: Scalar(
                            u8 is ..,
                        ),
@@ -128,6 +133,7 @@ error: fn_abi_of(u8) = FnAbi {
                        },
                        max_repr_align: None,
                        unadjusted_abi_align: Align(1 bytes),
+                       trivial_abi: false,
                        randomization_seed: 71776127651151873,
                    },
                },
@@ -159,9 +165,7 @@ error: fn_abi_of(i16) = FnAbi {
                        ty: i16,
                        layout: Layout {
                            size: Size(2 bytes),
-                           align: AbiAlign {
-                               abi: Align(2 bytes),
-                           },
+                           align: Align(2 bytes),
                            backend_repr: Scalar(
                                i16 is ..,
                            ),
@@ -173,13 +177,19 @@ error: fn_abi_of(i16) = FnAbi {
                            },
                            max_repr_align: None,
                            unadjusted_abi_align: Align(2 bytes),
+                           trivial_abi: false,
                            randomization_seed: 18446462603027808258,
                        },
                    },
                    mode: Direct(
                        ArgAttributes {
                            regular: NoUndef,
-                           arg_ext: Sext,
+                           arg_ext: Some(
+                               ArgExtension {
+                                   signedness: Signed,
+                                   with_assumption: false,
+                               },
+                           ),
                            pointee_size: Size(0 bytes),
                            pointee_align: None,
                        },
@@ -191,9 +201,7 @@ error: fn_abi_of(i16) = FnAbi {
                    ty: i16,
                    layout: Layout {
                        size: Size(2 bytes),
-                       align: AbiAlign {
-                           abi: Align(2 bytes),
-                       },
+                       align: Align(2 bytes),
                        backend_repr: Scalar(
                            i16 is ..,
                        ),
@@ -205,6 +213,7 @@ error: fn_abi_of(i16) = FnAbi {
                        },
                        max_repr_align: None,
                        unadjusted_abi_align: Align(2 bytes),
+                       trivial_abi: false,
                        randomization_seed: 18446462603027808258,
                    },
                },
@@ -236,9 +245,7 @@ error: fn_abi_of(u16) = FnAbi {
                        ty: u16,
                        layout: Layout {
                            size: Size(2 bytes),
-                           align: AbiAlign {
-                               abi: Align(2 bytes),
-                           },
+                           align: Align(2 bytes),
                            backend_repr: Scalar(
                                u16 is ..,
                            ),
@@ -250,13 +257,19 @@ error: fn_abi_of(u16) = FnAbi {
                            },
                            max_repr_align: None,
                            unadjusted_abi_align: Align(2 bytes),
+                           trivial_abi: false,
                            randomization_seed: 18446462607322775554,
                        },
                    },
                    mode: Direct(
                        ArgAttributes {
                            regular: NoUndef,
-                           arg_ext: Zext,
+                           arg_ext: Some(
+                               ArgExtension {
+                                   signedness: Unsigned,
+                                   with_assumption: false,
+                               },
+                           ),
                            pointee_size: Size(0 bytes),
                            pointee_align: None,
                        },
@@ -268,9 +281,7 @@ error: fn_abi_of(u16) = FnAbi {
                    ty: u16,
                    layout: Layout {
                        size: Size(2 bytes),
-                       align: AbiAlign {
-                           abi: Align(2 bytes),
-                       },
+                       align: Align(2 bytes),
                        backend_repr: Scalar(
                            u16 is ..,
                        ),
@@ -282,6 +293,7 @@ error: fn_abi_of(u16) = FnAbi {
                        },
                        max_repr_align: None,
                        unadjusted_abi_align: Align(2 bytes),
+                       trivial_abi: false,
                        randomization_seed: 18446462607322775554,
                    },
                },
@@ -313,9 +325,7 @@ error: fn_abi_of(i32) = FnAbi {
                        ty: i32,
                        layout: Layout {
                            size: Size(4 bytes),
-                           align: AbiAlign {
-                               abi: Align(4 bytes),
-                           },
+                           align: Align(4 bytes),
                            backend_repr: Scalar(
                                i32 is ..,
                            ),
@@ -327,6 +337,7 @@ error: fn_abi_of(i32) = FnAbi {
                            },
                            max_repr_align: None,
                            unadjusted_abi_align: Align(4 bytes),
+                           trivial_abi: false,
                            randomization_seed: 18446462603027873795,
                        },
                    },
@@ -345,9 +356,7 @@ error: fn_abi_of(i32) = FnAbi {
                    ty: i32,
                    layout: Layout {
                        size: Size(4 bytes),
-                       align: AbiAlign {
-                           abi: Align(4 bytes),
-                       },
+                       align: Align(4 bytes),
                        backend_repr: Scalar(
                            i32 is ..,
                        ),
@@ -359,6 +368,7 @@ error: fn_abi_of(i32) = FnAbi {
                        },
                        max_repr_align: None,
                        unadjusted_abi_align: Align(4 bytes),
+                       trivial_abi: false,
                        randomization_seed: 18446462603027873795,
                    },
                },
@@ -390,9 +400,7 @@ error: fn_abi_of(u32) = FnAbi {
                        ty: u32,
                        layout: Layout {
                            size: Size(4 bytes),
-                           align: AbiAlign {
-                               abi: Align(4 bytes),
-                           },
+                           align: Align(4 bytes),
                            backend_repr: Scalar(
                                u32 is ..,
                            ),
@@ -404,6 +412,7 @@ error: fn_abi_of(u32) = FnAbi {
                            },
                            max_repr_align: None,
                            unadjusted_abi_align: Align(4 bytes),
+                           trivial_abi: false,
                            randomization_seed: 18446462607322841091,
                        },
                    },
@@ -422,9 +431,7 @@ error: fn_abi_of(u32) = FnAbi {
                    ty: u32,
                    layout: Layout {
                        size: Size(4 bytes),
-                       align: AbiAlign {
-                           abi: Align(4 bytes),
-                       },
+                       align: Align(4 bytes),
                        backend_repr: Scalar(
                            u32 is ..,
                        ),
@@ -436,6 +443,7 @@ error: fn_abi_of(u32) = FnAbi {
                        },
                        max_repr_align: None,
                        unadjusted_abi_align: Align(4 bytes),
+                       trivial_abi: false,
                        randomization_seed: 18446462607322841091,
                    },
                },

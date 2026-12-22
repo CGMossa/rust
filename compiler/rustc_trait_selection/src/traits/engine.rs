@@ -9,12 +9,13 @@ use rustc_infer::infer::canonical::{
     Canonical, CanonicalQueryResponse, CanonicalVarValues, QueryResponse,
 };
 use rustc_infer::infer::{DefineOpaqueTypes, InferCtxt, InferOk, RegionResolutionError, TypeTrace};
-use rustc_infer::traits::PredicateObligations;
+use rustc_infer::traits::{PredicateObligations, TraitErrors};
 use rustc_middle::arena::ArenaAllocatable;
 use rustc_middle::traits::query::NoSolution;
 use rustc_middle::ty::error::TypeError;
 use rustc_middle::ty::relate::Relate;
 use rustc_middle::ty::{self, Ty, TyCtxt, TypeFoldable, Unnormalized, Upcast, Variance};
+use thin_vec::ThinVec;
 
 use super::{FromSolverError, FulfillmentContext, ScrubbedTraitError, TraitEngine};
 use crate::error_reporting::InferCtxtErrorExt;
@@ -86,14 +87,14 @@ where
         }
     }
 
-    fn try_evaluate_obligations(&mut self, infcx: &InferCtxt<'tcx>) -> Vec<E> {
+    fn try_evaluate_obligations(&mut self, infcx: &InferCtxt<'tcx>) -> TraitErrors<E> {
         match self {
             FulfillmentEngine::Old(engine) => engine.try_evaluate_obligations(infcx),
             FulfillmentEngine::Next(engine) => engine.try_evaluate_obligations(infcx),
         }
     }
 
-    fn collect_remaining_errors(&mut self, infcx: &InferCtxt<'tcx>) -> Vec<E> {
+    fn collect_remaining_errors(&mut self, infcx: &InferCtxt<'tcx>) -> TraitErrors<E> {
         match self {
             FulfillmentEngine::Old(engine) => engine.collect_remaining_errors(infcx),
             FulfillmentEngine::Next(engine) => engine.collect_remaining_errors(infcx),
@@ -214,7 +215,7 @@ where
         param_env: ty::ParamEnv<'tcx>,
         value: Unnormalized<'tcx, T>,
     ) -> T {
-        let infer_ok = self.infcx.at(cause, param_env).normalize(value);
+        let infer_ok = self.infcx.normalize(cause, param_env, value);
         self.register_infer_ok_obligations(infer_ok)
     }
 
@@ -226,8 +227,7 @@ where
         actual: T,
     ) -> Result<(), TypeError<'tcx>> {
         self.infcx
-            .at(cause, param_env)
-            .eq(DefineOpaqueTypes::Yes, expected, actual)
+            .eq_raw(cause, param_env, DefineOpaqueTypes::Yes, expected, actual)
             .map(|infer_ok| self.register_infer_ok_obligations(infer_ok))
     }
 
@@ -240,8 +240,7 @@ where
         actual: T,
     ) -> Result<(), TypeError<'tcx>> {
         self.infcx
-            .at(cause, param_env)
-            .eq_trace(DefineOpaqueTypes::Yes, trace, expected, actual)
+            .eq_trace_raw(cause, param_env, DefineOpaqueTypes::Yes, trace, expected, actual)
             .map(|infer_ok| self.register_infer_ok_obligations(infer_ok))
     }
 
@@ -254,8 +253,7 @@ where
         actual: T,
     ) -> Result<(), TypeError<'tcx>> {
         self.infcx
-            .at(cause, param_env)
-            .sub(DefineOpaqueTypes::Yes, expected, actual)
+            .sub_raw(cause, param_env, DefineOpaqueTypes::Yes, expected, actual)
             .map(|infer_ok| self.register_infer_ok_obligations(infer_ok))
     }
 
@@ -268,8 +266,7 @@ where
         actual: T,
     ) -> Result<(), TypeError<'tcx>> {
         self.infcx
-            .at(cause, param_env)
-            .relate(DefineOpaqueTypes::Yes, expected, variance, actual)
+            .relate_raw(cause, param_env, DefineOpaqueTypes::Yes, expected, variance, actual)
             .map(|infer_ok| self.register_infer_ok_obligations(infer_ok))
     }
 
@@ -282,8 +279,7 @@ where
         actual: T,
     ) -> Result<(), TypeError<'tcx>> {
         self.infcx
-            .at(cause, param_env)
-            .sup(DefineOpaqueTypes::Yes, expected, actual)
+            .sup_raw(cause, param_env, DefineOpaqueTypes::Yes, expected, actual)
             .map(|infer_ok| self.register_infer_ok_obligations(infer_ok))
     }
 
@@ -296,8 +292,7 @@ where
         actual: T,
     ) -> Result<T, TypeError<'tcx>> {
         self.infcx
-            .at(cause, param_env)
-            .lub(expected, actual)
+            .lub_raw(cause, param_env, expected, actual)
             .map(|infer_ok| self.register_infer_ok_obligations(infer_ok))
     }
 
@@ -310,7 +305,7 @@ where
     ///
     /// Returns a list of errors from obligations that evaluated to Err.
     #[must_use]
-    pub fn try_evaluate_obligations(&self) -> Vec<E> {
+    pub fn try_evaluate_obligations(&self) -> TraitErrors<E> {
         self.engine.borrow_mut().try_evaluate_obligations(self.infcx)
     }
 
@@ -323,7 +318,7 @@ where
     ///
     /// Returns a list of errors from obligations that evaluated to Ambiguous or Err.
     #[must_use]
-    pub fn evaluate_obligations_error_on_ambiguity(&self) -> Vec<E> {
+    pub fn evaluate_obligations_error_on_ambiguity(&self) -> TraitErrors<E> {
         self.engine.borrow_mut().evaluate_obligations_error_on_ambiguity(self.infcx)
     }
 
@@ -401,18 +396,22 @@ impl<'tcx> ObligationCtxt<'_, 'tcx, ScrubbedTraitError<'tcx>> {
     }
 }
 
-impl<'tcx, E> ObligationCtxt<'_, 'tcx, E>
+impl<'a, 'tcx, E> ObligationCtxt<'a, 'tcx, E>
 where
     E: FromSolverError<'tcx, NextSolverError<'tcx>> + FromSolverError<'tcx, OldSolverError<'tcx>>,
 {
+    pub fn new_raw(infcx: &'a InferCtxt<'tcx>) -> Self {
+        Self { infcx, engine: RefCell::new(FulfillmentEngine::new(infcx)) }
+    }
+
     pub fn assumed_wf_types(
         &self,
         param_env: ty::ParamEnv<'tcx>,
         def_id: LocalDefId,
-    ) -> Result<FxIndexSet<Ty<'tcx>>, Vec<E>> {
+    ) -> Result<FxIndexSet<Ty<'tcx>>, ThinVec<E>> {
         let tcx = self.infcx.tcx;
         let mut implied_bounds = FxIndexSet::default();
-        let mut errors = Vec::new();
+        let mut errors = ThinVec::new();
         for &(ty, span) in tcx.assumed_wf_types(def_id) {
             // FIXME(@lcnr): rustc currently does not check wf for types
             // pre-normalization, meaning that implied bounds are sometimes
@@ -427,11 +426,12 @@ where
 
             // implied_bounds.insert(ty);
             let cause = ObligationCause::misc(span, def_id);
-            match self
-                .infcx
-                .at(&cause, param_env)
-                .deeply_normalize(Unnormalized::new_wip(ty), &mut *self.engine.borrow_mut())
-            {
+            match self.infcx.deeply_normalize(
+                &cause,
+                param_env,
+                Unnormalized::new_wip(ty),
+                &mut *self.engine.borrow_mut(),
+            ) {
                 // Insert well-formed types, ignoring duplicates.
                 Ok(normalized) => drop(implied_bounds.insert(normalized)),
                 Err(normalization_errors) => errors.extend(normalization_errors),
@@ -446,8 +446,8 @@ where
         cause: &ObligationCause<'tcx>,
         param_env: ty::ParamEnv<'tcx>,
         value: Unnormalized<'tcx, T>,
-    ) -> Result<T, Vec<E>> {
-        self.infcx.at(cause, param_env).deeply_normalize(value, &mut *self.engine.borrow_mut())
+    ) -> Result<T, ThinVec<E>> {
+        self.infcx.deeply_normalize(&cause, param_env, value, &mut *self.engine.borrow_mut())
     }
 
     pub fn structurally_normalize_ty(
@@ -455,7 +455,7 @@ where
         cause: &ObligationCause<'tcx>,
         param_env: ty::ParamEnv<'tcx>,
         value: Unnormalized<'tcx, Ty<'tcx>>,
-    ) -> Result<Ty<'tcx>, Vec<E>> {
+    ) -> Result<Ty<'tcx>, ThinVec<E>> {
         self.infcx
             .at(cause, param_env)
             .structurally_normalize_ty(value, &mut *self.engine.borrow_mut())
@@ -466,7 +466,7 @@ where
         cause: &ObligationCause<'tcx>,
         param_env: ty::ParamEnv<'tcx>,
         value: Unnormalized<'tcx, ty::Const<'tcx>>,
-    ) -> Result<ty::Const<'tcx>, Vec<E>> {
+    ) -> Result<ty::Const<'tcx>, ThinVec<E>> {
         self.infcx
             .at(cause, param_env)
             .structurally_normalize_const(value, &mut *self.engine.borrow_mut())
@@ -477,7 +477,7 @@ where
         cause: &ObligationCause<'tcx>,
         param_env: ty::ParamEnv<'tcx>,
         value: Unnormalized<'tcx, ty::Term<'tcx>>,
-    ) -> Result<ty::Term<'tcx>, Vec<E>> {
+    ) -> Result<ty::Term<'tcx>, ThinVec<E>> {
         self.infcx
             .at(cause, param_env)
             .structurally_normalize_term(value, &mut *self.engine.borrow_mut())

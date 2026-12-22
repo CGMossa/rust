@@ -10,7 +10,7 @@
 
 use std::iter;
 
-use hir_ty::{db::HirDatabase, mir::BorrowKind};
+use hir_ide::db::HirDatabase;
 use itertools::Itertools;
 use rustc_hash::FxHashSet;
 
@@ -46,43 +46,18 @@ pub(super) fn trivial<'a, 'lt, 'db, DB: HirDatabase>(
             ScopeDef::ModuleDef(ModuleDef::Const(it)) => Some(Expr::Const(*it)),
             ScopeDef::ModuleDef(ModuleDef::Static(it)) => Some(Expr::Static(*it)),
             ScopeDef::GenericParam(GenericParam::ConstParam(it)) => Some(Expr::ConstParam(*it)),
-            ScopeDef::Local(it) => {
-                if ctx.config.enable_borrowcheck {
-                    let borrowck = it.parent_infer.borrowck(db).ok()?;
-
-                    let invalid = borrowck.iter().any(|b| {
-                        let mir_body = b.mir_body(ctx.sema.db);
-                        b.partially_moved.iter().any(|moved| {
-                            Some(&moved.local) == mir_body.binding_locals.get(it.binding_id)
-                        }) || b.borrow_regions.iter().any(|region| {
-                            // Shared borrows are fine
-                            Some(&region.local) == mir_body.binding_locals.get(it.binding_id)
-                                && region.kind != BorrowKind::Shared
-                        })
-                    });
-
-                    if invalid {
-                        return None;
-                    }
-                }
-
-                Some(Expr::Local(*it))
-            }
+            ScopeDef::Local(it) => Some(Expr::Local(*it)),
             _ => None,
         }?;
 
         let ty = expr.ty(db);
-        lookup.insert(ty.clone(), std::iter::once(expr.clone()));
-
-        // Don't suggest local references as they are not valid for return
-        if matches!(expr, Expr::Local(_))
-            && ty.contains_reference(db)
-            && ctx.config.enable_borrowcheck
-        {
+        if ty.contains_unknown() {
             return None;
         }
 
-        ty.instantiate_with_errors().could_unify_with_deeply(db, &ctx.goal).then_some(expr)
+        lookup.insert(ty.clone(), std::iter::once(expr.clone()));
+
+        ty.instantiate_with_errors(db).could_unify_with_deeply(db, &ctx.goal).then_some(expr)
     })
 }
 
@@ -132,7 +107,7 @@ pub(super) fn assoc_const<'a, 'lt, 'db, DB: HirDatabase>(
 
             lookup.insert(ty.clone(), std::iter::once(expr.clone()));
 
-            ty.instantiate_with_errors().could_unify_with_deeply(db, &ctx.goal).then_some(expr)
+            ty.instantiate_with_errors(db).could_unify_with_deeply(db, &ctx.goal).then_some(expr)
         })
 }
 
@@ -182,10 +157,6 @@ pub(super) fn data_constructor<'a, 'lt, 'db, DB: HirDatabase>(
                     return None;
                 }
 
-                // Ignore types that have something to do with lifetimes
-                if ctx.config.enable_borrowcheck && ty.contains_reference(db) {
-                    return None;
-                }
                 let fields = strukt.fields(db);
                 // Check if all fields are visible, otherwise we cannot fill them
                 if fields.iter().any(|it| !it.is_visible_from(db, module)) {
@@ -198,7 +169,7 @@ pub(super) fn data_constructor<'a, 'lt, 'db, DB: HirDatabase>(
                 let param_exprs: Vec<Vec<Expr<'_>>> = fields
                     .into_iter()
                     .map(|field| {
-                        lookup.find(db, &field.ty(db).instantiate(generics.iter().cloned()))
+                        lookup.find(&field.ty(db).instantiate(db, generics.iter().cloned()))
                     })
                     .collect::<Option<_>>()?;
 
@@ -234,11 +205,6 @@ pub(super) fn data_constructor<'a, 'lt, 'db, DB: HirDatabase>(
                     return None;
                 }
 
-                // Ignore types that have something to do with lifetimes
-                if ctx.config.enable_borrowcheck && ty.contains_reference(db) {
-                    return None;
-                }
-
                 let generics: Vec<_> = ty.type_arguments().collect();
                 let exprs = enum_
                     .variants(db)
@@ -249,7 +215,7 @@ pub(super) fn data_constructor<'a, 'lt, 'db, DB: HirDatabase>(
                             .fields(db)
                             .into_iter()
                             .map(|field| {
-                                lookup.find(db, &field.ty(db).instantiate(generics.iter().cloned()))
+                                lookup.find(&field.ty(db).instantiate(db, generics.iter().cloned()))
                             })
                             .collect::<Option<_>>()?;
 
@@ -283,7 +249,7 @@ pub(super) fn data_constructor<'a, 'lt, 'db, DB: HirDatabase>(
             Adt::Union(_) => None,
         })
         .filter_map(|(ty, exprs)| {
-            ty.instantiate_with_errors().could_unify_with_deeply(db, &ctx.goal).then_some(exprs)
+            ty.instantiate_with_errors(db).could_unify_with_deeply(db, &ctx.goal).then_some(exprs)
         })
         .flatten()
 }
@@ -363,7 +329,7 @@ pub(super) fn free_function<'a, 'lt, 'db, DB: HirDatabase>(
                             })
                             .collect::<Option<_>>()?;
 
-                        let ret_ty = it.ret_type(db).instantiate(generics.iter().cloned());
+                        let ret_ty = it.ret_type(db).instantiate(db, generics.iter().cloned());
                         // Filter out private and unsafe functions
                         if !it.is_visible_from(db, module)
                             || it.is_unsafe_to_call(
@@ -372,7 +338,6 @@ pub(super) fn free_function<'a, 'lt, 'db, DB: HirDatabase>(
                                 crate::Crate::from(ctx.scope.resolver().krate()).edition(db),
                             )
                             || it.is_unstable(db)
-                            || ctx.config.enable_borrowcheck && ret_ty.contains_reference(db)
                             || ret_ty.is_raw_ptr()
                         {
                             return None;
@@ -383,7 +348,7 @@ pub(super) fn free_function<'a, 'lt, 'db, DB: HirDatabase>(
                             .params_without_self(db)
                             .into_iter()
                             .map(|field| {
-                                let ty = &field.ty().instantiate(&generics);
+                                let ty = &field.ty().instantiate(db, &generics);
                                 match ty.is_mutable_reference() {
                                     true => None,
                                     false => lookup.find_autoref(db, ty),
@@ -418,7 +383,7 @@ pub(super) fn free_function<'a, 'lt, 'db, DB: HirDatabase>(
         })
         .flatten()
         .filter_map(|(ty, exprs)| {
-            ty.instantiate_with_errors().could_unify_with_deeply(db, &ctx.goal).then_some(exprs)
+            ty.instantiate_with_errors(db).could_unify_with_deeply(db, &ctx.goal).then_some(exprs)
         })
         .flatten()
 }
@@ -494,33 +459,33 @@ pub(super) fn impl_method<'a, 'lt, 'db, DB: HirDatabase>(
                 return None;
             }
 
-            let ret_ty = it.ret_type(db).instantiate(ty.type_arguments());
-            // Filter out functions that return references
-            if ctx.config.enable_borrowcheck && ret_ty.contains_reference(db) || ret_ty.is_raw_ptr()
-            {
-                return None;
-            }
+            let ret_ty = it.ret_type(db).instantiate(db, ty.type_arguments());
 
             // Ignore functions that do not change the type
-            if ty.instantiate_with_errors().could_unify_with_deeply(db, &ret_ty) {
+            if ty.instantiate_with_errors(db).could_unify_with_deeply(db, &ret_ty) {
                 return None;
             }
 
-            let self_ty =
-                it.self_param(db).expect("No self param").ty(db).instantiate(ty.type_arguments());
+            let self_ty = it
+                .self_param(db)
+                .expect("No self param")
+                .ty(db)
+                .instantiate(db, ty.type_arguments());
 
             // Ignore functions that have different self type
             if !self_ty.autoderef(db).any(|s_ty| ty == s_ty) {
                 return None;
             }
 
-            let target_type_exprs = lookup.find(db, &ty).expect("Type not in lookup");
+            let target_type_exprs = lookup.find(&ty).expect("Type not in lookup");
 
             // Early exit if some param cannot be filled from lookup
             let param_exprs: Vec<Vec<Expr<'_>>> = it
                 .params_without_self(db)
                 .into_iter()
-                .map(|field| lookup.find_autoref(db, &field.ty().instantiate(ty.type_arguments())))
+                .map(|field| {
+                    lookup.find_autoref(db, &field.ty().instantiate(db, ty.type_arguments()))
+                })
                 .collect::<Option<_>>()?;
 
             let generics: Vec<_> = ty.type_arguments().collect();
@@ -542,7 +507,7 @@ pub(super) fn impl_method<'a, 'lt, 'db, DB: HirDatabase>(
             Some((ret_ty, fn_exprs))
         })
         .filter_map(|(ty, exprs)| {
-            ty.instantiate_with_errors().could_unify_with_deeply(db, &ctx.goal).then_some(exprs)
+            ty.instantiate_with_errors(db).could_unify_with_deeply(db, &ctx.goal).then_some(exprs)
         })
         .flatten()
 }
@@ -570,7 +535,7 @@ pub(super) fn struct_projection<'a, 'lt, 'db, DB: HirDatabase>(
     lookup
         .new_types(NewTypesKey::StructProjection)
         .into_iter()
-        .map(|ty| (ty.clone(), lookup.find(db, &ty).expect("Expr not in lookup")))
+        .map(|ty| (ty.clone(), lookup.find(&ty).expect("Expr not in lookup")))
         .filter(|_| should_continue())
         .flat_map(move |(ty, targets)| {
             ty.fields(db).into_iter().filter_map(move |(field, filed_ty)| {
@@ -585,7 +550,7 @@ pub(super) fn struct_projection<'a, 'lt, 'db, DB: HirDatabase>(
             })
         })
         .filter_map(|(ty, exprs)| {
-            ty.instantiate_with_errors().could_unify_with_deeply(db, &ctx.goal).then_some(exprs)
+            ty.instantiate_with_errors(db).could_unify_with_deeply(db, &ctx.goal).then_some(exprs)
         })
         .flatten()
 }
@@ -610,7 +575,7 @@ pub(super) fn famous_types<'a, 'lt, 'db, DB: HirDatabase>(
 ) -> impl Iterator<Item = Expr<'db>> + use<'a, 'db, 'lt, DB> {
     let db = ctx.sema.db;
     let bool_ty = BuiltinType::bool().ty(db);
-    let unit_ty = Type::new_unit();
+    let unit_ty = Type::new_unit(db);
     [
         Expr::FamousType { ty: bool_ty.clone(), value: "true" },
         Expr::FamousType { ty: bool_ty, value: "false" },
@@ -620,7 +585,7 @@ pub(super) fn famous_types<'a, 'lt, 'db, DB: HirDatabase>(
     .inspect(|exprs| {
         lookup.insert(exprs.ty(db), std::iter::once(exprs.clone()));
     })
-    .filter(|expr| expr.ty(db).instantiate_with_errors().could_unify_with_deeply(db, &ctx.goal))
+    .filter(|expr| expr.ty(db).instantiate_with_errors(db).could_unify_with_deeply(db, &ctx.goal))
 }
 
 /// # Impl static method (without self type) tactic
@@ -694,18 +659,15 @@ pub(super) fn impl_static_method<'a, 'lt, 'db, DB: HirDatabase>(
                 return None;
             }
 
-            let ret_ty = it.ret_type(db).instantiate(ty.type_arguments());
-            // Filter out functions that return references
-            if ctx.config.enable_borrowcheck && ret_ty.contains_reference(db) || ret_ty.is_raw_ptr()
-            {
-                return None;
-            }
+            let ret_ty = it.ret_type(db).instantiate(db, ty.type_arguments());
 
             // Early exit if some param cannot be filled from lookup
             let param_exprs: Vec<Vec<Expr<'_>>> = it
                 .params_without_self(db)
                 .into_iter()
-                .map(|field| lookup.find_autoref(db, &field.ty().instantiate(ty.type_arguments())))
+                .map(|field| {
+                    lookup.find_autoref(db, &field.ty().instantiate(db, ty.type_arguments()))
+                })
                 .collect::<Option<_>>()?;
 
             // Note that we need special case for 0 param constructors because of multi cartesian
@@ -726,7 +688,7 @@ pub(super) fn impl_static_method<'a, 'lt, 'db, DB: HirDatabase>(
             Some((ret_ty, fn_exprs))
         })
         .filter_map(|(ty, exprs)| {
-            ty.instantiate_with_errors().could_unify_with_deeply(db, &ctx.goal).then_some(exprs)
+            ty.instantiate_with_errors(db).could_unify_with_deeply(db, &ctx.goal).then_some(exprs)
         })
         .flatten()
 }
@@ -763,14 +725,9 @@ pub(super) fn make_tuple<'a, 'lt, 'db, DB: HirDatabase>(
                 return None;
             }
 
-            // Ignore types that have something to do with lifetimes
-            if ctx.config.enable_borrowcheck && ty.contains_reference(db) {
-                return None;
-            }
-
             // Early exit if some param cannot be filled from lookup
             let param_exprs: Vec<Vec<Expr<'db>>> =
-                ty.type_arguments().map(|field| lookup.find(db, &field)).collect::<Option<_>>()?;
+                ty.type_arguments().map(|field| lookup.find(&field)).collect::<Option<_>>()?;
 
             let exprs: Vec<Expr<'db>> = param_exprs
                 .into_iter()
@@ -791,7 +748,7 @@ pub(super) fn make_tuple<'a, 'lt, 'db, DB: HirDatabase>(
         .flatten()
         .filter_map(|expr| {
             expr.ty(db)
-                .instantiate_with_errors()
+                .instantiate_with_errors(db)
                 .could_unify_with_deeply(db, &ctx.goal)
                 .then_some(expr)
         })

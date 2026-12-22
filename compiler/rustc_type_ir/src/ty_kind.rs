@@ -8,7 +8,7 @@ use rustc_ast_ir::Mutability;
 #[cfg(feature = "nightly")]
 use rustc_data_structures::stable_hash::{StableHash, StableHashCtxt, StableHasher};
 #[cfg(feature = "nightly")]
-use rustc_macros::{Decodable_NoContext, Encodable_NoContext, StableHash_NoContext};
+use rustc_macros::{Decodable_NoContext, Encodable_NoContext, StableHash, StableHash_NoContext};
 use rustc_type_ir::data_structures::{NoError, UnifyKey, UnifyValue};
 use rustc_type_ir_macros::{
     GenericTypeVisitable, Lift_Generic, TypeFoldable_Generic, TypeVisitable_Generic,
@@ -19,7 +19,7 @@ pub use self::closure::*;
 use crate::inherent::*;
 use crate::ty::AliasTy;
 use crate::{
-    self as ty, BoundVarIndexKind, FloatTy, FreeAliasTy, InherentAliasTy, IntTy, Interner,
+    self as ty, BoundVarIndexKind, Const, FloatTy, FreeAliasTy, InherentAliasTy, IntTy, Interner,
     OpaqueAliasTy, ProjectionAliasTy, Region, UintTy, Unnormalized,
 };
 
@@ -112,6 +112,16 @@ impl<I: Interner> AliasTyKind<I> {
 /// with `IsRigid::Yes`. At this point we no longer have to try and renormalize this alias
 /// later on.
 ///
+/// Rigidness becomes outdated when the surrounding typing mode or param env changes,
+/// because further normalization might be possible.
+/// We should also note that rigidness can be shared within some typing mode groups
+/// if the param env is the same, e.g., `Typeck/PostTypeckThroughBorrowck` and
+/// `PostAnalysis/Codegen`.
+///
+/// We always reveal auto traits for rigid aliases and this can cause query cycle in
+/// `TypingMode::ErasedNotCoherence`. Thus we don't allow incorrectly marked rigid local
+/// opaques. We achieve this by immediately bailing out when normalizing local opaques.
+///
 /// FIXME(#155345): Alias handling is currently still in flux for the new trait
 /// solver and this is currently somewhat messy. Please reach out on
 /// #t-types/trait-system-refactor-initiative if you encounter this and it isn't
@@ -177,7 +187,7 @@ pub enum TyKind<I: Interner> {
     Str,
 
     /// An array with the given length. Written as `[T; N]`.
-    Array(I::Ty, I::Const),
+    Array(I::Ty, Const<I>),
 
     /// A pattern newtype.
     ///
@@ -249,7 +259,9 @@ pub enum TyKind<I: Interner> {
     /// `ClosureArgs` for more details.
     Closure(I::ClosureId, I::GenericArgs),
 
-    /// The anonymous type of a closure. Used to represent the type of `async |a| a`.
+    /// The anonymous type of an async closure. Used to represent the type of `async |a| a`.
+    ///
+    /// This type itself is not a coroutine, it just represents a closure that returns one.
     ///
     /// Coroutine-closure args contain both the - potentially instantiated - generic
     /// parameters of its parent and some synthetic parameters. See the documentation
@@ -272,7 +284,7 @@ pub enum TyKind<I: Interner> {
     /// the type of the coroutine, we convert them to higher ranked
     /// lifetimes bound by the witness itself.
     ///
-    /// This contains the `DefId` and the `GenericArgsRef` of the coroutine.
+    /// This contains the `DefId` and the `GenericArg` of the coroutine.
     /// The actual witness types are computed on MIR by the `mir_coroutine_witnesses` query.
     ///
     /// Looking at the following example, the witness for this coroutine
@@ -294,6 +306,20 @@ pub enum TyKind<I: Interner> {
 
     /// A tuple type. For example, `(i32, bool)`.
     Tuple(I::Tys),
+
+    /// A view over an [`Adt`].
+    ///
+    /// Takes an ADT and restricts the fields that can be accessed. The layout
+    /// is the same as the initial ADT. View types are `!MetaSized`.
+    ///
+    /// The fields that can be accessed are encoded as a tuple of `FieldRepresentingType`.
+    /// For instance, `view_type!(MyStruct.{ field1, field2 })` is represented as
+    /// `View(MyStruct, [], (field_of!(MyStruct.field1), field_of!(MyStruct.field2)))`.
+    ///
+    /// Refer to the [View types experiment][1] project goal for more infos.
+    ///
+    /// [1]: https://goals.rust-lang.org/2026/view-types-experiment.html
+    View(I::AdtDef, I::GenericArgs, I::Ty),
 
     /// A projection, opaque type, free type alias, or inherent associated type.
     ///
@@ -349,24 +375,48 @@ pub enum TyKind<I: Interner> {
 impl<I: Interner> Eq for TyKind<I> {}
 
 impl<I: Interner> TyKind<I> {
-    pub fn fn_sig(self, interner: I) -> ty::Binder<I, ty::FnSig<I>> {
-        self.unnormalized_fn_sig(interner).skip_normalization()
-    }
-
     pub fn unnormalized_fn_sig(self, interner: I) -> Unnormalized<I, ty::Binder<I, ty::FnSig<I>>> {
         match self {
             ty::FnPtr(sig_tys, hdr) => Unnormalized::new_wip(sig_tys.with(hdr)),
             ty::FnDef(def_id, args) => {
                 interner.fn_sig(def_id).instantiate(interner, args.no_bound_vars().unwrap())
             }
-            ty::Error(_) => {
-                // ignore errors (#54954)
-                Unnormalized::dummy(ty::Binder::dummy(ty::FnSig::dummy()))
-            }
+            // ignore errors (#54954)
+            ty::Error(_) => Unnormalized::dummy(ty::Binder::dummy(ty::FnSig::dummy())),
             ty::Closure(..) => panic!(
                 "to get the signature of a closure, use `args.as_closure().sig()` not `fn_sig()`",
             ),
             _ => panic!("Ty::fn_sig() called on non-fn type: {:?}", self),
+        }
+    }
+
+    pub fn fn_sig(self, interner: I) -> ty::Binder<I, ty::FnSig<I>> {
+        self.unnormalized_fn_sig(interner).skip_normalization()
+    }
+
+    pub fn fn_sig_abi(self, interner: I) -> ExternAbi {
+        match self {
+            ty::FnPtr(_, hdr) => hdr.abi(),
+            ty::FnDef(def_id, _) => interner.fn_sig(def_id).skip_binder().abi(),
+            // ignore errors (#54954)
+            ty::Error(_) => FnSig::<I>::dummy().abi(),
+            ty::Closure(..) => panic!(
+                "to get the ABI of a closure, use `args.as_closure().sig().abi()` not `fn_sig_abi()`",
+            ),
+            _ => panic!("`fn_sig_abi` called on non-fn type: {:?}", self),
+        }
+    }
+
+    pub fn fn_sig_safety(self, interner: I) -> I::Safety {
+        match self {
+            ty::FnPtr(_, hdr) => hdr.safety(),
+            ty::FnDef(def_id, _) => interner.fn_sig(def_id).skip_binder().safety(),
+            // ignore errors (#54954)
+            ty::Error(_) => FnSig::<I>::dummy().safety(),
+            ty::Closure(..) => panic!(
+                "to get the safety of a closure, use `args.as_closure().sig().safety()` not `fn_sig_safety()`",
+            ),
+            _ => panic!("`fn_sig_safety` called on non-fn type: {:?}", self),
         }
     }
 
@@ -409,6 +459,9 @@ impl<I: Interner> TyKind<I> {
             | ty::Param(_)
             | ty::Bound(_, _)
             | ty::Placeholder(_) => false,
+
+            // FIXME(scrabsha)
+            ty::View(..) => unimplemented!(),
         }
     }
 }
@@ -422,21 +475,7 @@ impl<I: Interner> fmt::Debug for TyKind<I> {
             Int(i) => write!(f, "{i:?}"),
             Uint(u) => write!(f, "{u:?}"),
             Float(float) => write!(f, "{float:?}"),
-            Adt(d, s) => {
-                write!(f, "{d:?}")?;
-                let mut s = s.iter();
-                let first = s.next();
-                match first {
-                    Some(first) => write!(f, "<{:?}", first)?,
-                    None => return Ok(()),
-                };
-
-                for arg in s {
-                    write!(f, ", {:?}", arg)?;
-                }
-
-                write!(f, ">")
-            }
+            Adt(d, s) => debug_adt::<I>(f, d, s),
             Foreign(d) => f.debug_tuple("Foreign").field(d).finish(),
             Str => write!(f, "str"),
             Array(t, c) => write!(f, "[{t:?}; {c:?}]"),
@@ -470,6 +509,13 @@ impl<I: Interner> fmt::Debug for TyKind<I> {
                 }
                 write!(f, ")")
             }
+            ty::View(d, s, fields) => {
+                write!(
+                    f,
+                    "view_type!({}.{{ {fields:?} }})",
+                    fmt::from_fn(|f| debug_adt::<I>(f, d, s))
+                )
+            }
             Alias(is_rigid, a) => f.debug_tuple("Alias").field(&is_rigid).field(&a).finish(),
             Param(p) => write!(f, "{p:?}"),
             Bound(d, b) => crate::debug_bound_var(f, *d, b),
@@ -480,16 +526,30 @@ impl<I: Interner> fmt::Debug for TyKind<I> {
     }
 }
 
+fn debug_adt<I: Interner>(
+    f: &mut fmt::Formatter<'_>,
+    d: &<I as Interner>::AdtDef,
+    s: &<I as Interner>::GenericArgs,
+) -> Result<(), fmt::Error> {
+    write!(f, "{d:?}")?;
+    let mut s = s.iter();
+    let first = s.next();
+    match first {
+        Some(first) => write!(f, "<{:?}", first)?,
+        None => return Ok(()),
+    };
+
+    for arg in s {
+        write!(f, ", {:?}", arg)?;
+    }
+
+    write!(f, ">")
+}
+
 impl<I: Interner> AliasTy<I> {
     pub fn new_from_args(interner: I, kind: AliasTyKind<I>, args: I::GenericArgs) -> AliasTy<I> {
         if cfg!(debug_assertions) {
-            let def_id = match kind {
-                AliasTyKind::Projection { def_id } => def_id.into(),
-                AliasTyKind::Inherent { def_id } => def_id.into(),
-                AliasTyKind::Opaque { def_id } => def_id.into(),
-                AliasTyKind::Free { def_id } => def_id.into(),
-            };
-            interner.debug_assert_args_compatible(def_id, args);
+            interner.debug_assert_alias_term_args_compatible(kind.into(), args);
         }
         AliasTy { kind, args, _use_alias_new_instead: () }
     }
@@ -551,7 +611,10 @@ impl<I: Interner> ProjectionAliasTy<I> {
         kind: I::TraitAssocTyId,
         args: I::GenericArgs,
     ) -> Self {
-        interner.debug_assert_args_compatible(kind.into(), args);
+        interner.debug_assert_alias_term_args_compatible(
+            ty::AliasTermKind::ProjectionTy { def_id: kind },
+            args,
+        );
         Self { kind, args, _use_alias_new_instead: () }
     }
 
@@ -597,10 +660,16 @@ impl<I: Interner> AliasTy<I> {
     /// For example, if this is a projection of `<T as StreamingIterator>::Item<'a>`,
     /// then this function would return a `T: StreamingIterator` trait reference and
     /// `['a]` as the own args.
-    pub fn trait_ref_and_own_args(self, interner: I) -> (ty::TraitRef<I>, I::GenericArgsSlice) {
+    pub fn trait_ref_and_own_args<'a>(
+        &'a self,
+        interner: I,
+    ) -> (ty::TraitRef<I>, I::GenericArgsSlice<'a>)
+    where
+        I: 'a,
+    {
         let AliasTyKind::Projection { def_id } = self.kind else { panic!("expected a projection") };
 
-        interner.trait_ref_and_own_args_for_alias(def_id.into(), self.args)
+        interner.trait_ref_and_own_args_for_alias(def_id.into(), &self.args)
     }
 
     /// Extracts the underlying trait reference from this projection.
@@ -622,7 +691,10 @@ impl<I: Interner> InherentAliasTy<I> {
         kind: I::InherentAssocTyId,
         args: I::GenericArgs,
     ) -> Self {
-        interner.debug_assert_args_compatible(kind.into(), args);
+        interner.debug_assert_alias_term_args_compatible(
+            ty::AliasTermKind::InherentTy { def_id: kind },
+            args,
+        );
         Self { kind, args, _use_alias_new_instead: () }
     }
 
@@ -637,7 +709,10 @@ impl<I: Interner> InherentAliasTy<I> {
 
 impl<I: Interner> OpaqueAliasTy<I> {
     pub fn new_opaque_from_args(interner: I, kind: I::OpaqueTyId, args: I::GenericArgs) -> Self {
-        interner.debug_assert_args_compatible(kind.into(), args);
+        interner.debug_assert_alias_term_args_compatible(
+            ty::AliasTermKind::OpaqueTy { def_id: kind },
+            args,
+        );
         Self { kind, args, _use_alias_new_instead: () }
     }
 
@@ -652,7 +727,10 @@ impl<I: Interner> OpaqueAliasTy<I> {
 
 impl<I: Interner> FreeAliasTy<I> {
     pub fn new_free_from_args(interner: I, kind: I::FreeTyAliasId, args: I::GenericArgs) -> Self {
-        interner.debug_assert_args_compatible(kind.into(), args);
+        interner.debug_assert_alias_term_args_compatible(
+            ty::AliasTermKind::FreeTy { def_id: kind },
+            args,
+        );
         Self { kind, args, _use_alias_new_instead: () }
     }
 
@@ -839,12 +917,31 @@ impl UnifyKey for FloatVid {
 impl StableHash for InferTy {
     fn stable_hash<Hcx: StableHashCtxt>(&self, hcx: &mut Hcx, hasher: &mut StableHasher) {
         use InferTy::*;
-        std::mem::discriminant(self).stable_hash(hcx, hasher);
+
+        #[derive(StableHash)]
+        enum Tag {
+            FreshTy,
+            FreshIntTy,
+            FreshFloatTy,
+        }
+
         match self {
             TyVar(_) | IntVar(_) | FloatVar(_) => {
                 panic!("type variables should not be hashed: {self:?}")
             }
-            FreshTy(v) | FreshIntTy(v) | FreshFloatTy(v) => v.stable_hash(hcx, hasher),
+
+            FreshTy(v) => {
+                Tag::FreshTy.stable_hash(hcx, hasher);
+                v.stable_hash(hcx, hasher);
+            }
+            FreshIntTy(v) => {
+                Tag::FreshIntTy.stable_hash(hcx, hasher);
+                v.stable_hash(hcx, hasher);
+            }
+            FreshFloatTy(v) => {
+                Tag::FreshFloatTy.stable_hash(hcx, hasher);
+                v.stable_hash(hcx, hasher);
+            }
         }
     }
 }
@@ -1129,7 +1226,7 @@ impl<I: Interner> FnSig<I> {
     }
 
     pub fn is_fn_trait_compatible(self) -> bool {
-        !self.c_variadic() && self.safety().is_safe() && self.abi() == ExternAbi::Rust
+        !self.c_variadic() && self.safety().is_safe() && self.abi().is_fn_trait_compatible()
     }
 
     /// Set the safety flag.

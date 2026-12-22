@@ -4,12 +4,12 @@
 //! executable MIR bodies, so we have to do this instead.
 #![expect(clippy::float_cmp)]
 
-use crate::res::MaybeDef;
-use crate::source::{SpanExt, walk_span_to_context};
+use crate::res::MaybeDef as _;
+use crate::source::{SpanExt as _, walk_span_to_context};
 use crate::{clip, is_direct_expn_of, sext, sym, unsext};
 
 use rustc_abi::Size;
-use rustc_apfloat::Float;
+use rustc_apfloat::Float as _;
 use rustc_apfloat::ieee::{Half, Quad};
 use rustc_ast::ast::{LitFloatType, LitKind};
 use rustc_hir::def::{DefKind, Res};
@@ -19,11 +19,10 @@ use rustc_hir::{
 };
 use rustc_lexer::{FrontmatterAllowed, tokenize};
 use rustc_lint::LateContext;
-use rustc_middle::mir::ConstValue;
 use rustc_middle::mir::interpret::{Scalar, alloc_range};
+use rustc_middle::mir::{self, ConstValue};
 use rustc_middle::ty::{self, FloatTy, IntTy, ScalarInt, Ty, TyCtxt, TypeckResults, UintTy};
-use rustc_middle::{bug, mir, span_bug};
-use rustc_span::{Symbol, SyntaxContext};
+use rustc_span::{Symbol, SyntaxContext, bug, span_bug};
 use std::cell::Cell;
 use std::cmp::Ordering;
 use std::hash::{Hash, Hasher};
@@ -32,6 +31,7 @@ use std::iter;
 /// A `LitKind`-like enum to fold constant `Expr`s into.
 #[derive(Debug, Clone)]
 pub enum Constant {
+    /// A constant representing an [algebraic data type](https://rustc-dev-guide.rust-lang.org/ty-module/generic-arguments.html#adts-and-generic-arguments)
     Adt(ConstValue),
     /// A `String` (e.g., "abc").
     Str(String),
@@ -206,11 +206,20 @@ impl Hash for Constant {
 }
 
 impl Constant {
+    /// Returns an ordering between `left` and `right`, if one exists. `cmp_type` determines
+    /// comparison behavior for constants with ambiguous typing (ex. [`Constant::Int`], which may be
+    /// signed or unsigned).
+    ///
+    /// # Panics
+    ///
+    /// Panics if the compared type is ambiguous and `cmp_type` describes a nonsensical type. For
+    /// example, if `left` and `right` are [`Constant::Int`], `cmp_type.kind()` must be either
+    /// [`Int`](ty::Int) or [`Uint`](ty::Uint).
     pub fn partial_cmp(tcx: TyCtxt<'_>, cmp_type: Ty<'_>, left: &Self, right: &Self) -> Option<Ordering> {
         match (left, right) {
             (Self::Str(ls), Self::Str(rs)) => Some(ls.cmp(rs)),
             (Self::Char(l), Self::Char(r)) => Some(l.cmp(r)),
-            (&Self::Int(l), &Self::Int(r)) => match *cmp_type.kind() {
+            (&Self::Int(l), &Self::Int(r)) => match cmp_type.kind() {
                 ty::Int(int_ty) => Some(sext(tcx, l, int_ty).cmp(&sext(tcx, r, int_ty))),
                 ty::Uint(_) => Some(l.cmp(&r)),
                 _ => bug!("Not an int type"),
@@ -218,7 +227,7 @@ impl Constant {
             (&Self::F64(l), &Self::F64(r)) => l.partial_cmp(&r),
             (&Self::F32(l), &Self::F32(r)) => l.partial_cmp(&r),
             (Self::Bool(l), Self::Bool(r)) => Some(l.cmp(r)),
-            (Self::Tuple(l), Self::Tuple(r)) if l.len() == r.len() => match *cmp_type.kind() {
+            (Self::Tuple(l), Self::Tuple(r)) if l.len() == r.len() => match cmp_type.kind() {
                 ty::Tuple(tys) if tys.len() == l.len() => l
                     .iter()
                     .zip(r)
@@ -238,7 +247,7 @@ impl Constant {
             (Self::Repeat(lv, ls), Self::Repeat(rv, rs)) => {
                 match Self::partial_cmp(
                     tcx,
-                    match *cmp_type.kind() {
+                    match cmp_type.kind() {
                         ty::Array(ty, _) => ty,
                         _ => return None,
                     },
@@ -251,7 +260,7 @@ impl Constant {
             },
             (Self::Ref(lb), Self::Ref(rb)) => Self::partial_cmp(
                 tcx,
-                match *cmp_type.kind() {
+                match cmp_type.kind() {
                     ty::Ref(_, ty, _) => ty,
                     _ => return None,
                 },
@@ -266,7 +275,7 @@ impl Constant {
     /// Returns the integer value or `None` if `self` or `val_type` is not integer type.
     pub fn int_value(&self, tcx: TyCtxt<'_>, val_type: Ty<'_>) -> Option<FullInt> {
         if let Constant::Int(const_int) = *self {
-            match *val_type.kind() {
+            match val_type.kind() {
                 ty::Int(ity) => Some(FullInt::S(sext(tcx, const_int, ity))),
                 ty::Uint(_) => Some(FullInt::U(const_int)),
                 _ => None,
@@ -276,6 +285,8 @@ impl Constant {
         }
     }
 
+    /// Consume [`Constant::Ref`], removing all references to return the contained expression, e.g.
+    /// `&&T` -> `T`.
     #[must_use]
     pub fn peel_refs(mut self) -> Self {
         while let Constant::Ref(r) = self {
@@ -294,8 +305,10 @@ impl Constant {
         Self::F128(f.to_bits())
     }
 
+    /// Create a constant representing the minimum value of the type described by `ty`, if one
+    /// is defined.
     pub fn new_numeric_min<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<Self> {
-        match *ty.kind() {
+        match ty.kind() {
             ty::Uint(_) => Some(Self::Int(0)),
             ty::Int(ty) => {
                 let val = match ty.normalize(tcx.sess.target.pointer_width) {
@@ -315,8 +328,10 @@ impl Constant {
         }
     }
 
+    /// Create a constant representing the maximum value of the type described by `ty`, if one
+    /// is defined.
     pub fn new_numeric_max<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<Self> {
-        match *ty.kind() {
+        match ty.kind() {
             ty::Uint(ty) => Some(Self::Int(match ty.normalize(tcx.sess.target.pointer_width) {
                 UintTy::U8 => u128::from(u8::MAX),
                 UintTy::U16 => u128::from(u16::MAX),
@@ -343,10 +358,12 @@ impl Constant {
         }
     }
 
+    /// Checks whether `self` is a numeric of the type `ty` and whether `self` is the minimum value
+    /// of that type.
     pub fn is_numeric_min<'tcx>(&self, tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
         match (self, ty.kind()) {
-            (&Self::Int(x), &ty::Uint(_)) => x == 0,
-            (&Self::Int(x), &ty::Int(ty)) => {
+            (&Self::Int(x), ty::Uint(_)) => x == 0,
+            (&Self::Int(x), ty::Int(ty)) => {
                 let limit = match ty.normalize(tcx.sess.target.pointer_width) {
                     IntTy::I8 => i128::from(i8::MIN),
                     IntTy::I16 => i128::from(i16::MIN),
@@ -357,16 +374,18 @@ impl Constant {
                 };
                 x.cast_signed() == limit
             },
-            (&Self::Char(x), &ty::Char) => x == char::MIN,
-            (&Self::F32(x), &ty::Float(FloatTy::F32)) => x == f32::NEG_INFINITY,
-            (&Self::F64(x), &ty::Float(FloatTy::F64)) => x == f64::NEG_INFINITY,
+            (&Self::Char(x), ty::Char) => x == char::MIN,
+            (&Self::F32(x), ty::Float(FloatTy::F32)) => x == f32::NEG_INFINITY,
+            (&Self::F64(x), ty::Float(FloatTy::F64)) => x == f64::NEG_INFINITY,
             _ => false,
         }
     }
 
+    /// Checks whether `self` is a numeric of the type `ty` and whether `self` is the maximum value
+    /// of that type.
     pub fn is_numeric_max<'tcx>(&self, tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
         match (self, ty.kind()) {
-            (&Self::Int(x), &ty::Uint(ty)) => {
+            (&Self::Int(x), ty::Uint(ty)) => {
                 let limit = match ty.normalize(tcx.sess.target.pointer_width) {
                     UintTy::U8 => u128::from(u8::MAX),
                     UintTy::U16 => u128::from(u16::MAX),
@@ -377,7 +396,7 @@ impl Constant {
                 };
                 x == limit
             },
-            (&Self::Int(x), &ty::Int(ty)) => {
+            (&Self::Int(x), ty::Int(ty)) => {
                 let limit = match ty.normalize(tcx.sess.target.pointer_width) {
                     IntTy::I8 => i128::from(i8::MAX),
                     IntTy::I16 => i128::from(i16::MAX),
@@ -388,13 +407,14 @@ impl Constant {
                 };
                 x.cast_signed() == limit
             },
-            (&Self::Char(x), &ty::Char) => x == char::MAX,
-            (&Self::F32(x), &ty::Float(FloatTy::F32)) => x == f32::INFINITY,
-            (&Self::F64(x), &ty::Float(FloatTy::F64)) => x == f64::INFINITY,
+            (&Self::Char(x), ty::Char) => x == char::MAX,
+            (&Self::F32(x), ty::Float(FloatTy::F32)) => x == f32::INFINITY,
+            (&Self::F64(x), ty::Float(FloatTy::F64)) => x == f64::INFINITY,
             _ => false,
         }
     }
 
+    /// Checks whether `self` is a floating-point value representing positive infinity.
     pub fn is_pos_infinity(&self) -> bool {
         match *self {
             // FIXME(f16_f128): add f16 and f128 when constants are available
@@ -404,12 +424,20 @@ impl Constant {
         }
     }
 
+    /// Checks whether `self` is a floating-point value representing negative infinity.
     pub fn is_neg_infinity(&self) -> bool {
         match *self {
             // FIXME(f16_f128): add f16 and f128 when constants are available
             Constant::F32(x) => x == f32::NEG_INFINITY,
             Constant::F64(x) => x == f64::NEG_INFINITY,
             _ => false,
+        }
+    }
+
+    pub fn to_int(&self, tcx: TyCtxt<'_>, ty: IntTy) -> Option<i128> {
+        match *self {
+            Self::Int(x) => Some(sext(tcx, x, ty)),
+            _ => None,
         }
     }
 }
@@ -451,18 +479,25 @@ pub enum ConstantSource {
     NonLocal,
 }
 impl ConstantSource {
+    /// Checks whether this constant value is determined solely from its expression, and is not
+    /// dependent on another definition.
     pub fn is_local(self) -> bool {
         matches!(self, Self::Local)
     }
 }
 
+/// An integer type (signed or unsigned) with enough bits to represent any integer that can be
+/// represented in Rust.
 #[derive(Copy, Clone, Debug, Eq)]
 pub enum FullInt {
+    /// Signed full int
     S(i128),
+    /// Unsigned full int
     U(u128),
 }
 
 impl FullInt {
+    /// Checks whether the current full int is equal to zero, regardless of whether its signed or unsigned.
     pub fn is_zero(self) -> bool {
         matches!(self, Self::S(0) | Self::U(0))
     }
@@ -508,7 +543,7 @@ pub fn eval_int(cx: &LateContext<'_>, e: &Expr<'_>) -> Option<FullInt> {
             Some(FullInt::S(val.0.cast_signed().wrapping_neg()))
         },
         _ if let ty = cx.typeck_results().expr_ty(e)
-            && let ty::Int(_) | ty::Uint(_) = *ty.kind() =>
+            && let ty::Int(_) | ty::Uint(_) = ty.kind() =>
         {
             ConstEvalCtxt::new(cx).eval(e).and_then(|x| x.int_value(cx.tcx, ty))
         },
@@ -566,6 +601,15 @@ impl<'tcx> ConstEvalCtxt<'tcx> {
         self.expr(e)
     }
 
+    /// Attempts to evaluate the expression and optionally dereference the result.
+    pub fn eval_deref(&self, e: &Expr<'_>, deref: bool) -> Option<Constant> {
+        match (self.eval(e), deref) {
+            (Some(c), false) => Some(c),
+            (Some(Constant::Ref(c)), true) => Some(*c),
+            _ => None,
+        }
+    }
+
     /// Attempts to evaluate the expression without accessing other items.
     ///
     /// The context argument is the context used to view the evaluated expression. e.g. when
@@ -592,6 +636,7 @@ impl<'tcx> ConstEvalCtxt<'tcx> {
         }
     }
 
+    /// Attempts to evaluate the given [pattern expression](PatExpr) as a [`Constant`].
     pub fn eval_pat_expr(&self, pat_expr: &PatExpr<'_>) -> Option<Constant> {
         match &pat_expr.kind {
             PatExprKind::Lit { lit, negated } => {
@@ -678,7 +723,7 @@ impl<'tcx> ConstEvalCtxt<'tcx> {
                         [.., a] => a.target == base_ty,
                     }
                     && let Some(Constant::Adt(constant)) = self.expr(base)
-                    && let ty::Adt(adt_def, _) = *base_ty.kind()
+                    && let ty::Adt(adt_def, _) = base_ty.kind()
                     && adt_def.is_struct()
                     && let Some((desired_field, ty)) =
                         field_of_struct(adt_def, self.tcx, constant, base_ty, field.name) =>
@@ -727,7 +772,7 @@ impl<'tcx> ConstEvalCtxt<'tcx> {
             Bool(b) => Some(Bool(!b)),
             Int(value) => {
                 let value = !value;
-                match *ty.kind() {
+                match ty.kind() {
                     ty::Int(ity) => Some(Int(unsext(self.tcx, value as i128, ity))),
                     ty::Uint(ity) => Some(Int(clip(self.tcx, value, ity))),
                     _ => None,
@@ -741,7 +786,7 @@ impl<'tcx> ConstEvalCtxt<'tcx> {
         use self::Constant::{F32, F64, Int};
         match *o {
             Int(value) => {
-                let ty::Int(ity) = *ty.kind() else { return None };
+                let ty::Int(ity) = ty.kind() else { return None };
                 let (min, _) = ity.min_max()?;
                 // sign extend
                 let value = sext(self.tcx, value, ity);
@@ -778,7 +823,7 @@ impl<'tcx> ConstEvalCtxt<'tcx> {
             QPath::Resolved(None, path)
                 if path.span.ctxt() == self.ctxt.get()
                     && path.segments.iter().all(|s| self.ctxt.get() == s.ident.span.ctxt())
-                    && let Res::Def(DefKind::Const { .. }, did) = path.res
+                    && let Res::Def(DefKind::Const, did) = path.res
                     && (matches!(
                         self.tcx.get_diagnostic_name(did),
                         Some(
@@ -866,18 +911,16 @@ impl<'tcx> ConstEvalCtxt<'tcx> {
                     && ty.span.ctxt() == self.ctxt.get()
                     && ty_name.ident.span.ctxt() == self.ctxt.get()
                     && matches!(ty_path.res, Res::PrimTy(_))
-                    && let Some((DefKind::AssocConst { .. }, did)) = self.typeck.type_dependent_def(id)
+                    && let Some((DefKind::AssocConst, did)) = self.typeck.type_dependent_def(id)
                     && self.tcx.inherent_impl_of_assoc(did).is_some() =>
             {
                 did
             },
-            // TODO: revisit when feature `min_generic_const_args` is stabilized. In the meantime,
+            // TODO: revisit when feature `gca_min_const_items` is stabilized. In the meantime,
             // `TyCtxt::const_eval_resolve()` will trigger an ICE when evaluating the body of the
             // `type const` definition.
-            _ if let Res::Def(
-                DefKind::Const { is_type_const: false } | DefKind::AssocConst { is_type_const: false },
-                did,
-            ) = self.typeck.qpath_res(qpath, id) =>
+            _ if let Res::Def(DefKind::Const | DefKind::AssocConst, did) = self.typeck.qpath_res(qpath, id)
+                && !self.tcx.is_direct_const(did) =>
             {
                 self.source.set(ConstantSource::NonLocal);
                 did
@@ -984,7 +1027,7 @@ impl<'tcx> ConstEvalCtxt<'tcx> {
         let l = self.expr(left)?;
         let r = self.expr(right);
         match (l, r) {
-            (Constant::Int(l), Some(Constant::Int(r))) => match *self.typeck.expr_ty_opt(left)?.kind() {
+            (Constant::Int(l), Some(Constant::Int(r))) => match self.typeck.expr_ty_opt(left)?.kind() {
                 ty::Int(ity) => {
                     let (ty_min_value, _) = ity.min_max()?;
                     let bits = ity.bits();
@@ -1100,9 +1143,24 @@ impl<'tcx> ConstEvalCtxt<'tcx> {
     }
 }
 
+/// Converts a [`ConstValue`] to a [`Constant`], if possible.
+///
+/// - If `ty` is an [`Adt`](ty::Adt) describing a struct, returns a [`Constant::Adt`] containing `val`.
+/// - If `val` is a [`Int`](Scalar::Int), `ty` determines the variant of the returned constant:
+///   - [`Bool`](ty::Bool) → [`Constant::Bool`]
+///   - [`Uint`](ty::Uint)/[`Int`](ty::Int) → [`Constant::Int`]
+///   - [`Float`](ty::Float) → [`Constant::F16`]/[`Constant::F32`]/[`Constant::F64`]/[`Constant::F128`], depending on
+///     width
+///   - [`RawPtr`](ty::RawPtr) → [`Constant::RawPtr`]
+///   - any other `ty` → `None`
+/// - If `ty` is a [`Ref`](ty::Ref) referring to a [`Str`](ty::Str) (i.e. a `&str`), returns a [`Constant::Str`].
+/// - If `val` is a [`ConstValue::Indirect`] and `ty` is an [`Array`](ty::Array) of [`Float`](ty::Float), returns a
+///   [`Constant::Vec`]
+///
+/// Otherwise, returns `None`.
 pub fn mir_to_const<'tcx>(tcx: TyCtxt<'tcx>, val: ConstValue, ty: Ty<'tcx>) -> Option<Constant> {
     match (val, ty.kind()) {
-        (_, &ty::Adt(adt_def, _)) if adt_def.is_struct() => Some(Constant::Adt(val)),
+        (_, ty::Adt(adt_def, _)) if adt_def.is_struct() => Some(Constant::Adt(val)),
         (ConstValue::Scalar(Scalar::Int(int)), _) => match ty.kind() {
             ty::Bool => Some(Constant::Bool(int == ScalarInt::TRUE)),
             ty::Uint(_) | ty::Int(_) => Some(Constant::Int(int.to_bits(int.size()))),
@@ -1184,10 +1242,11 @@ pub fn is_zero_integer_const(cx: &LateContext<'_>, expr: &Expr<'_>, ctxt: Syntax
     integer_const(cx, expr, ctxt) == Some(0)
 }
 
+/// Extracts the [`Expr`] backing a const item's right-hand side, if it has one.
 pub fn const_item_rhs_to_expr<'tcx>(tcx: TyCtxt<'tcx>, ct_rhs: ConstItemRhs<'tcx>) -> Option<&'tcx Expr<'tcx>> {
     match ct_rhs {
         ConstItemRhs::Body(body_id) => Some(tcx.hir_body(body_id).value),
-        ConstItemRhs::TypeConst(const_arg) => match const_arg.kind {
+        ConstItemRhs::Direct(const_arg) => match const_arg.kind {
             ConstArgKind::Anon(anon) => Some(tcx.hir_body(anon.body).value),
             ConstArgKind::Struct(..)
             | ConstArgKind::Tup(..)

@@ -1,6 +1,7 @@
 //! utils used in proc-macro tests
 
 use expect_test::Expect;
+use proc_macro_api::token_stream::TokenStream;
 use span::{
     EditionedFileId, FileId, ROOT_ERASED_FILE_AST_ID, Span, SpanAnchor, SyntaxContext, TextRange,
 };
@@ -8,7 +9,6 @@ use std::ops::Range;
 
 use crate::{
     EnvSnapshot, ProcMacroClientInterface, ProcMacroSrv, SpanId, dylib, proc_macro_test_dylib_path,
-    token_stream::TokenStream,
 };
 
 fn make_ctx() -> SyntaxContext {
@@ -56,7 +56,7 @@ fn assert_expand_impl(
     expect_spanned: Expect,
 ) {
     let path = proc_macro_test_dylib_path();
-    let expander = dylib::Expander::new(&temp_dir::TempDir::new().unwrap(), &path).unwrap();
+    let expander = dylib::Expander::new(&path).unwrap();
 
     let def_site = SpanId(0);
     let call_site = SpanId(1);
@@ -186,7 +186,7 @@ pub fn assert_expand_with_callback(
     expect_spanned: Expect,
 ) {
     let path = proc_macro_test_dylib_path();
-    let expander = dylib::Expander::new(&temp_dir::TempDir::new().unwrap(), &path).unwrap();
+    let expander = dylib::Expander::new(&path).unwrap();
 
     let def_site = Span {
         range: TextRange::new(0.into(), 150.into()),

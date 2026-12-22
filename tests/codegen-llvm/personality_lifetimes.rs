@@ -1,4 +1,5 @@
 //@ ignore-msvc
+//@ ignore-wasm
 //@ needs-unwind
 
 //@ compile-flags: -Copt-level=3 -C no-prepopulate-passes
@@ -13,7 +14,13 @@ impl Drop for S {
 }
 
 #[inline(never)]
-fn might_unwind() {}
+fn might_unwind() {
+    if std::hint::black_box(false) {
+        // We want this function lowered as if it might panic, so make sure it's not possible for
+        // codegen to figure out it does or doesn't.
+        panic!();
+    }
+}
 
 // CHECK-LABEL: @test
 #[no_mangle]

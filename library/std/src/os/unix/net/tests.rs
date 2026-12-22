@@ -1,3 +1,5 @@
+#![cfg(not(skip_unsupported_miri_tests))] // Unix domain sockets are not supported in Miri
+
 use super::*;
 use crate::io::prelude::*;
 use crate::io::{self, ErrorKind, IoSlice, IoSliceMut};
@@ -27,6 +29,48 @@ macro_rules! or_panic {
 fn sock_addr_from_pathname() {
     let address = or_panic!(SocketAddr::from_pathname("/path/to/socket"));
     assert_eq!(address.as_pathname(), Some(Path::new("/path/to/socket")));
+}
+
+// the trailing NUL is not counted in the reported length on freebsd, netbsd
+// and qnx, and a caller may bind(2) without one anywhere
+#[test]
+fn sock_addr_without_trailing_nul() {
+    const PATH: &[u8] = b"/path/to/socket";
+
+    // SAFETY: all zeros is a valid representation for `sockaddr_un`.
+    let mut addr: libc::sockaddr_un = unsafe { crate::mem::zeroed() };
+    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    for (dst, &src) in addr.sun_path.iter_mut().zip(PATH) {
+        *dst = src as _;
+    }
+    let offset = crate::mem::offset_of!(libc::sockaddr_un, sun_path);
+
+    // length excluding the NUL, as reported by freebsd, netbsd and qnx
+    let address = or_panic!(SocketAddr::from_parts(addr, (offset + PATH.len()) as _));
+    assert_eq!(address.as_pathname(), Some(Path::new("/path/to/socket")));
+
+    // length including the NUL, as reported by linux
+    let address = or_panic!(SocketAddr::from_parts(addr, (offset + PATH.len() + 1) as _));
+    assert_eq!(address.as_pathname(), Some(Path::new("/path/to/socket")));
+}
+
+#[test]
+#[cfg(any(target_os = "android", target_os = "linux"))]
+fn sock_addr_pathname_fills_sun_path() {
+    use crate::ffi::OsStr;
+    use crate::os::unix::ffi::OsStrExt;
+
+    let mut addr: libc::sockaddr_un = unsafe { crate::mem::zeroed() };
+    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    let mut path = vec![b'a'; addr.sun_path.len()];
+    path[0] = b'/';
+    for (dst, &src) in addr.sun_path.iter_mut().zip(&path) {
+        *dst = src as _;
+    }
+    let offset = crate::mem::offset_of!(libc::sockaddr_un, sun_path);
+
+    let address = or_panic!(SocketAddr::from_parts(addr, (offset + path.len() + 1) as _));
+    assert_eq!(address.as_pathname(), Some(Path::new(OsStr::from_bytes(&path))));
 }
 
 #[test]

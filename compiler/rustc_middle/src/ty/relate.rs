@@ -1,10 +1,10 @@
 use std::iter;
 
+use rustc_span::bug;
 pub use rustc_type_ir::relate::*;
 
 use crate::ty::error::{ExpectedFound, TypeError};
 use crate::ty::{self as ty, Ty, TyCtxt};
-
 pub type RelateResult<'tcx, T> = rustc_type_ir::relate::RelateResult<TyCtxt<'tcx>, T>;
 
 impl<'tcx> Relate<TyCtxt<'tcx>> for Ty<'tcx> {
@@ -38,7 +38,7 @@ impl<'tcx> Relate<TyCtxt<'tcx>> for ty::Pattern<'tcx> {
             (ty::PatternKind::NotNull, ty::PatternKind::NotNull) => Ok(a),
             (&ty::PatternKind::Or(a), &ty::PatternKind::Or(b)) => {
                 if a.len() != b.len() {
-                    return Err(TypeError::Mismatch);
+                    return Err(TypeError::Misc);
                 }
                 let v = iter::zip(a, b).map(|(a, b)| relation.relate(a, b));
                 let patterns = tcx.mk_patterns_from_iter(v)?;
@@ -47,7 +47,7 @@ impl<'tcx> Relate<TyCtxt<'tcx>> for ty::Pattern<'tcx> {
             (
                 ty::PatternKind::NotNull | ty::PatternKind::Range { .. } | ty::PatternKind::Or(_),
                 _,
-            ) => Err(TypeError::Mismatch),
+            ) => Err(TypeError::Misc),
         }
     }
 }
@@ -88,23 +88,13 @@ impl<'tcx> Relate<TyCtxt<'tcx>> for &'tcx ty::List<ty::PolyExistentialPredicate<
     }
 }
 
-impl<'tcx> Relate<TyCtxt<'tcx>> for ty::GenericArgsRef<'tcx> {
+impl<'tcx> Relate<TyCtxt<'tcx>> for ty::GenericArgs<'tcx> {
     fn relate<R: TypeRelation<TyCtxt<'tcx>>>(
         relation: &mut R,
-        a: ty::GenericArgsRef<'tcx>,
-        b: ty::GenericArgsRef<'tcx>,
-    ) -> RelateResult<'tcx, ty::GenericArgsRef<'tcx>> {
+        a: ty::GenericArgs<'tcx>,
+        b: ty::GenericArgs<'tcx>,
+    ) -> RelateResult<'tcx, ty::GenericArgs<'tcx>> {
         relate_args_invariantly(relation, a, b)
-    }
-}
-
-impl<'tcx> Relate<TyCtxt<'tcx>> for ty::Const<'tcx> {
-    fn relate<R: TypeRelation<TyCtxt<'tcx>>>(
-        relation: &mut R,
-        a: ty::Const<'tcx>,
-        b: ty::Const<'tcx>,
-    ) -> RelateResult<'tcx, ty::Const<'tcx>> {
-        relation.consts(a, b)
     }
 }
 
@@ -125,7 +115,7 @@ impl<'tcx> Relate<TyCtxt<'tcx>> for ty::Expr<'tcx> {
             (ty::ExprKind::UnOp(a_unop), ty::ExprKind::UnOp(b_unop)) if a_unop == b_unop => {}
             (ty::ExprKind::FunctionCall, ty::ExprKind::FunctionCall) => {}
             (ty::ExprKind::Cast(a_kind), ty::ExprKind::Cast(b_kind)) if a_kind == b_kind => {}
-            _ => return Err(TypeError::Mismatch),
+            _ => return Err(TypeError::Misc),
         }
 
         let args = relation.relate(ae.args(), be.args())?;
@@ -163,7 +153,7 @@ impl<'tcx> Relate<TyCtxt<'tcx>> for ty::Term<'tcx> {
         Ok(match (a.kind(), b.kind()) {
             (ty::TermKind::Ty(a), ty::TermKind::Ty(b)) => relation.relate(a, b)?.into(),
             (ty::TermKind::Const(a), ty::TermKind::Const(b)) => relation.relate(a, b)?.into(),
-            _ => return Err(TypeError::Mismatch),
+            _ => return Err(TypeError::Misc),
         })
     }
 }

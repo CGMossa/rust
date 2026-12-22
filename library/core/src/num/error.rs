@@ -1,6 +1,5 @@
 //! Error types for conversion to integral types.
 
-use crate::convert::Infallible;
 use crate::error::Error;
 use crate::fmt;
 
@@ -13,8 +12,8 @@ impl TryFromIntError {
     /// Outputs the detailed cause of converting an integer failing.
     #[must_use]
     #[unstable(feature = "try_from_int_error_kind", issue = "153978")]
-    pub const fn kind(&self) -> &IntErrorKind {
-        &self.0
+    pub const fn kind(&self) -> IntErrorKind {
+        self.0
     }
 }
 
@@ -35,23 +34,12 @@ impl fmt::Display for TryFromIntError {
 #[stable(feature = "try_from", since = "1.34.0")]
 impl Error for TryFromIntError {}
 
-#[stable(feature = "try_from", since = "1.34.0")]
-#[rustc_const_unstable(feature = "const_convert", issue = "143773")]
-const impl From<Infallible> for TryFromIntError {
-    fn from(x: Infallible) -> TryFromIntError {
-        match x {}
-    }
-}
-
-#[unstable(feature = "never_type", issue = "35121")]
+#[stable(feature = "never_type", since = "1.100.0")]
 #[rustc_const_unstable(feature = "const_convert", issue = "143773")]
 const impl From<!> for TryFromIntError {
     #[inline]
     fn from(never: !) -> TryFromIntError {
-        // Match rather than coerce to make sure that code like
-        // `From<Infallible> for TryFromIntError` above will keep working
-        // when `Infallible` becomes an alias to `!`.
-        match never {}
+        never
     }
 }
 
@@ -82,8 +70,7 @@ pub struct ParseIntError {
     pub(super) kind: IntErrorKind,
 }
 
-/// Enum to store the various types of errors that can cause parsing or converting an
-/// integer to fail.
+/// Enum to store the various types of errors that can cause parsing or converting an integer to fail.
 ///
 /// # Example
 ///
@@ -103,6 +90,7 @@ pub enum IntErrorKind {
     /// This variant will be constructed when parsing an empty string.
     #[stable(feature = "int_error_matching", since = "1.55.0")]
     Empty,
+
     /// Contains an invalid digit in its context.
     ///
     /// Among other causes, this variant will be constructed when parsing a string that
@@ -112,18 +100,22 @@ pub enum IntErrorKind {
     /// either on its own or in the middle of a number.
     #[stable(feature = "int_error_matching", since = "1.55.0")]
     InvalidDigit,
+
     /// Integer is too large to store in target integer type.
     #[stable(feature = "int_error_matching", since = "1.55.0")]
     PosOverflow,
+
     /// Integer is too small to store in target integer type.
     #[stable(feature = "int_error_matching", since = "1.55.0")]
     NegOverflow,
-    /// Value was Zero
+
+    /// Value is Zero.
     ///
     /// This variant will be emitted when the parsing string or the converting integer
     /// has a value of zero, which would be illegal for non-zero types.
     #[stable(feature = "int_error_matching", since = "1.55.0")]
     Zero,
+
     /// Value is not a power of two.
     ///
     /// This variant will be emitted when converting an integer that is not a power of
@@ -131,7 +123,6 @@ pub enum IntErrorKind {
     ///
     /// [`Alignment`]: core::mem::Alignment "mem::Alignment"
     #[unstable(feature = "try_from_int_error_kind", issue = "153978")]
-    // Also, #[unstable(feature = "ptr_alignment_type", issue = "102070")]
     NotAPowerOfTwo,
 }
 

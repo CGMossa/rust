@@ -1,5 +1,3 @@
-use std::cell::RefCell;
-use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
 use std::{fmt, fs};
 
@@ -22,9 +20,9 @@ use crate::visit::DocVisitor;
 pub(crate) fn render(cx: &mut Context<'_>, krate: &clean::Crate) -> Result<(), Error> {
     info!("emitting source files");
 
-    let dst = cx.dst.join("src").join(krate.name(cx.tcx()).as_str());
-    cx.shared.ensure_dir(&dst)?;
-    let crate_name = krate.name(cx.tcx());
+    let dst = cx.dst.join("src").join(krate.name(cx.tcx).as_str());
+    cx.ensure_dir(&dst)?;
+    let crate_name = krate.name(cx.tcx);
     let crate_name = crate_name.as_str();
 
     let mut collector =
@@ -65,37 +63,27 @@ impl LocalSourcesCollector<'_, '_> {
         let span = item.span(self.tcx);
         let Some(span) = span else { return };
         // skip all synthetic "files"
-        let Some(p) = filename_real_and_local(span, sess).and_then(|file| file.into_local_path())
-        else {
+        let Some(file) = filename_real_and_local(span, sess) else {
             return;
         };
-        if self.local_sources.contains_key(&*p) {
+        let Some(p) = file.local_path() else {
+            return;
+        };
+        if self.local_sources.contains_key(p) {
             // We've already emitted this source
             return;
         }
+        let doc_path = file.path(RemapPathScopeComponents::DOCUMENTATION);
 
-        let href = RefCell::new(PathBuf::new());
-        clean_path(
-            self.src_root,
-            &p,
-            |component| {
-                href.borrow_mut().push(component);
-            },
-            || {
-                href.borrow_mut().pop();
-            },
-        );
-
-        let mut href = href.into_inner().to_string_lossy().into_owned();
-        if let Some(c) = href.as_bytes().last()
-            && *c != b'/'
-        {
-            href.push('/');
-        }
-        let mut src_fname = p.file_name().expect("source has no filename").to_os_string();
-        src_fname.push(".html");
-        href.push_str(&src_fname.to_string_lossy());
-        self.local_sources.insert(p, href);
+        let Some(path) = source_page_path(self.src_root, doc_path) else {
+            return;
+        };
+        let href = path
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("/");
+        self.local_sources.insert(p.to_path_buf(), href);
     }
 }
 
@@ -124,7 +112,7 @@ impl DocVisitor<'_> for SourceCollector<'_, '_> {
             return;
         }
 
-        let tcx = self.cx.tcx();
+        let tcx = self.cx.tcx;
         let span = item.span(tcx);
         let Some(span) = span else { return };
         let sess = tcx.sess;
@@ -144,7 +132,7 @@ impl DocVisitor<'_> for SourceCollector<'_, '_> {
             self.cx.info.include_sources = match self.emit_source(&filename, file_span) {
                 Ok(()) => true,
                 Err(e) => {
-                    self.cx.shared.tcx.dcx().span_err(
+                    self.cx.tcx.dcx().span_err(
                         span,
                         format!(
                             "failed to render source code for `{filename}`: {e}",
@@ -190,44 +178,20 @@ impl SourceCollector<'_, '_> {
         // Remove the utf-8 BOM if any
         let contents = contents.trim_prefix('\u{feff}');
 
-        let shared = &self.cx.shared;
-        // Create the intermediate directories
-        let cur = RefCell::new(PathBuf::new());
-        let root_path = RefCell::new(PathBuf::new());
-
-        clean_path(
-            &shared.src_root,
-            &p,
-            |component| {
-                cur.borrow_mut().push(component);
-                root_path.borrow_mut().push("..");
-            },
-            || {
-                cur.borrow_mut().pop();
-                root_path.borrow_mut().pop();
-            },
-        );
-
-        let src_fname = p.file_name().expect("source has no filename").to_os_string();
-        let mut fname = src_fname.clone();
-
-        let root_path = PathBuf::from("../../").join(root_path.into_inner());
-        let mut root_path = root_path.to_string_lossy();
-        if let Some(c) = root_path.as_bytes().last()
-            && *c != b'/'
-        {
-            root_path += "/";
-        }
-        let mut file_path = Path::new(&self.crate_name).join(&*cur.borrow());
-        file_path.push(&fname);
-        fname.push(".html");
-        let mut cur = self.dst.join(cur.into_inner());
-        shared.ensure_dir(&cur)?;
-
-        cur.push(&fname);
+        let doc_path = file.path(RemapPathScopeComponents::DOCUMENTATION);
+        let shared = &*self.cx;
+        let Some(page_path) = source_page_path(&shared.doc_src_root, doc_path) else {
+            return Ok(());
+        };
+        let src_fname = doc_path.file_name().unwrap();
+        let jump_to_def_path_depth = 1 + page_path.components().count();
+        let file_path = Path::new(self.crate_name).join(page_path.with_extension(""));
+        let cur = self.dst.join(page_path);
+        shared.ensure_dir(cur.parent().unwrap())?;
 
         let title = format!("{} - source", src_fname.to_string_lossy());
-        let desc = format!("Source of the Rust file `{}`.", p.to_string_lossy());
+        let desc = format!("Source of the Rust file `{}`.", doc_path.to_string_lossy());
+        let root_path = "../".repeat(jump_to_def_path_depth);
         let page = layout::Page {
             title: &title,
             short_title: &src_fname.to_string_lossy(),
@@ -236,7 +200,7 @@ impl SourceCollector<'_, '_> {
             static_root_path: shared.static_root_path.as_deref(),
             description: &desc,
             resource_suffix: &shared.resource_suffix,
-            rust_logo: has_doc_flag(self.cx.tcx(), LOCAL_CRATE.as_def_id(), |d| {
+            rust_logo: has_doc_flag(self.cx.tcx, LOCAL_CRATE.as_def_id(), |d| {
                 d.rust_logo.is_some()
             }),
         };
@@ -251,7 +215,7 @@ impl SourceCollector<'_, '_> {
                     contents,
                     file_span,
                     self.cx,
-                    &root_path,
+                    jump_to_def_path_depth,
                     &highlight::DecorationInfo::default(),
                     &source_context,
                 )
@@ -264,33 +228,31 @@ impl SourceCollector<'_, '_> {
     }
 }
 
-/// Takes a path to a source file and cleans the path to it. This canonicalizes
-/// things like ".." to components which preserve the "top down" hierarchy of a
-/// static HTML tree. Each component in the cleaned path will be passed as an
-/// argument to `f`. The very last component of the path (ie the file name) is ignored.
-/// If a `..` is encountered, the `parent` closure will be called to allow the callee to
-/// handle it.
-pub(crate) fn clean_path<F, P>(src_root: &Path, p: &Path, mut f: F, mut parent: P)
-where
-    F: FnMut(&OsStr),
-    P: FnMut(),
-{
-    // make it relative, if possible
-    let p = p.strip_prefix(src_root).unwrap_or(p);
+/// Computes the relative HTML path for a documented source file.
+pub(crate) fn source_page_path(src_root: &Path, path: &Path) -> Option<PathBuf> {
+    let filename = path.file_name()?;
+    let relative = path.strip_prefix(src_root).unwrap_or(path);
+    let mut result = PathBuf::new();
+    let mut components = relative.components().peekable();
 
-    let mut iter = p.components().peekable();
-
-    while let Some(c) = iter.next() {
-        if iter.peek().is_none() {
+    while let Some(component) = components.next() {
+        if components.peek().is_none() {
             break;
         }
 
-        match c {
-            Component::ParentDir => parent(),
-            Component::Normal(c) => f(c),
-            _ => continue,
+        match component {
+            Component::ParentDir => {
+                result.pop();
+            }
+            Component::Normal(component) => result.push(component),
+            _ => {}
         }
     }
+
+    let mut filename = filename.to_os_string();
+    filename.push(".html");
+    result.push(filename);
+    Some(result)
 }
 
 pub(crate) struct ScrapedInfo<'a> {
@@ -329,8 +291,8 @@ pub(crate) fn print_src(
     mut writer: impl fmt::Write,
     s: &str,
     file_span: rustc_span::Span,
-    context: &Context<'_>,
-    root_path: &str,
+    cx: &Context<'_>,
+    jump_to_def_path_depth: usize,
     decoration_info: &highlight::DecorationInfo,
     source_context: &SourceContext<'_>,
 ) -> fmt::Result {
@@ -349,20 +311,20 @@ pub(crate) fn print_src(
         let current_href = if let SourceContext::Embedded(info) = source_context {
             info.url.to_string()
         } else {
-            context
-                .href_from_span(clean::Span::new(file_span), false)
+            cx.href_from_span(clean::Span::new(file_span), false)
                 .expect("only local crates should have sources emitted")
         };
         highlight::write_code(
             fmt,
             s,
             Some(highlight::HrefContext {
-                context,
+                context: cx,
                 file_span: file_span.into(),
-                root_path,
+                jump_to_def_path_depth,
                 current_href,
             }),
             Some(decoration_info),
+            cx.tcx.sess.edition(),
             Some(line_info),
         );
         Ok(())

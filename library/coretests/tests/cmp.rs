@@ -1,3 +1,8 @@
+#![feature(cmp_minmax)]
+#![feature(cmp_splat)]
+#![feature(const_cmp)]
+#![feature(const_trait_impl)]
+
 use core::cmp;
 use core::cmp::Ordering::{self, *};
 
@@ -19,12 +24,32 @@ fn test_bool_totalord() {
 }
 
 #[test]
+#[should_panic(expected = "min > max. min = true, max = false")]
+fn test_bool_clamp_panics() {
+    let _ = false.clamp(true, false);
+}
+
+#[test]
 fn test_mut_int_totalord() {
     assert_eq!((&mut 5).cmp(&&mut 10), Less);
     assert_eq!((&mut 10).cmp(&&mut 5), Greater);
     assert_eq!((&mut 5).cmp(&&mut 5), Equal);
     assert_eq!((&mut -5).cmp(&&mut 12), Less);
     assert_eq!((&mut 12).cmp(&&mut -5), Greater);
+}
+
+#[test]
+fn test_max_min_signedness() {
+    use std::cmp::{max, min};
+    // Check the "same" 8-bit values where the signedness of the operation matters
+    assert_eq!(max::<u8>(0, 255), 255);
+    assert_eq!(max::<u8>(255, 0), 255);
+    assert_eq!(min::<u8>(0, 255), 0);
+    assert_eq!(min::<u8>(255, 0), 0);
+    assert_eq!(max::<i8>(0, -1), 0);
+    assert_eq!(max::<i8>(-1, 0), 0);
+    assert_eq!(min::<i8>(0, -1), -1);
+    assert_eq!(min::<i8>(-1, 0), -1);
 }
 
 #[test]
@@ -279,4 +304,13 @@ mod const_cmp {
     const _: () = assert!(S(1) >= S(1));
     const _: () = assert!(S(0) < S(1));
     const _: () = assert!(S(1) > S(0));
+}
+
+mod const_splat {
+    use super::*;
+
+    const _: () = assert!(cmp::smallest(1, 2, 3, 4) == 1);
+    const _: () = assert!(cmp::smallest(4, 3, 2, 1) == 1);
+    const _: () = assert!(cmp::largest(1, 2, 3, 4) == 4);
+    const _: () = assert!(cmp::largest(4, 3, 2, 1) == 4);
 }

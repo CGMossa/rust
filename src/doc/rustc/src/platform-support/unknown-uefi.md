@@ -15,7 +15,7 @@ Available targets:
 
 - [@dvdhrm](https://github.com/dvdhrm)
 - [@nicholasbishop](https://github.com/nicholasbishop)
-- (for `aarch64-unknown-uefi` only) [@rust-lang/arm-maintainers][arm_maintainers] ([rust@arm.com][arm_email])
+- (for `aarch64-unknown-uefi` only) [arm-maintainers][arm_maintainers] ([rust@arm.com][arm_email])
     - Use `@rustbot ping arm-maintainers` to ping us
 
 [arm_maintainers]: https://github.com/rust-lang/team/blob/master/teams/arm-maintainers.toml
@@ -36,6 +36,14 @@ Windows uses (if the architecture is supported by Windows). The special
 (`extern "C"` is incorrect on Intel targets at least). The specification has an
 elaborate section on the different supported calling-conventions, if more
 details are desired.
+
+With LLVM 24 or later, the `x86_64-unknown-uefi` and `aarch64-unknown-uefi`
+targets are lowered through LLVM's dedicated `x86_64-unknown-uefi` and
+`aarch64-unknown-uefi` targets. These dedicated UEFI triples share the calling
+convention, object format and CodeView debug information of the corresponding
+Windows targets, but leave out the features that only make sense with a Windows
+runtime, such as Control Flow Guard, the C runtime's stack probes and thread
+local storage.
 
 MMX, SSE, and other FP-units are disabled by default, to allow for compilation
 of core UEFI code that runs before they are set up. This can be overridden for
@@ -111,7 +119,7 @@ executing UEFI applications as well. See its documentation for details.
 
 The [uefi-run] rust tool is a simple
 wrapper around `qemu` that can spawn UEFI applications in qemu. You can install
-it via `cargo install uefi-run` and execute qemu applications as
+it via `cargo install --locked uefi-run` and execute qemu applications as
 `uefi-run ./application.efi`.
 
 ## Cross-compilation toolchains and C code

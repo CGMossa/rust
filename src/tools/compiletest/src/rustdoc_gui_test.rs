@@ -33,7 +33,8 @@ impl RustdocGuiTestProps {
 
         let props = TestProps::from_file(test_file_path, None, &config);
 
-        let TestProps { compile_flags, run_flags, .. } = props;
+        // FIXME: Why do we need to ignore the edition?
+        let TestProps { edition: _, compile_flags, run_flags, .. } = props;
         Self { compile_flags, run_flags }
     }
 }
@@ -61,9 +62,15 @@ fn incomplete_config_for_rustdoc_gui_test() -> Config {
         host_compile_lib_path: Utf8PathBuf::default(),
         target_run_lib_path: Utf8PathBuf::default(),
         rustc_path: Utf8PathBuf::default(),
+        rustc_lint_driver_path: None,
+        rustc_lint_driver_lib_path: None,
+        rustc_lint_driver_sysroot: None,
         cargo_path: Default::default(),
         stage0_rustc_path: Default::default(),
+        run_make_support_rlib: Default::default(),
+        run_make_support_rmeta: Default::default(),
         query_rustc_path: Default::default(),
+        query_rustc_lib_path: Default::default(),
         rustdoc_path: Default::default(),
         coverage_dump_path: Default::default(),
         python: Default::default(),
@@ -93,6 +100,7 @@ fn incomplete_config_for_rustdoc_gui_test() -> Config {
         target_rustcflags: Default::default(),
         rust_randomized_layout: Default::default(),
         optimize_tests: Default::default(),
+        disable_minification: Default::default(),
         target: Default::default(),
         host: Default::default(),
         cdb: Default::default(),
@@ -103,17 +111,15 @@ fn incomplete_config_for_rustdoc_gui_test() -> Config {
         lldb_version: Default::default(),
         llvm_version: Default::default(),
         system_llvm: Default::default(),
-        android_cross_path: Default::default(),
-        adb_path: Default::default(),
-        adb_test_dir: Default::default(),
-        adb_device_status: Default::default(),
         verbose: Default::default(),
         verbose_run_make_subprocess_output: Default::default(),
         remote_test_client: Default::default(),
         compare_mode: Default::default(),
+        ignore_compare_mode_output: Default::default(),
         rustfix_coverage: Default::default(),
         has_enzyme: Default::default(),
         has_offload: Default::default(),
+        has_tpde: Default::default(),
         channel: Default::default(),
         git_hash: Default::default(),
         cc: Default::default(),
@@ -142,5 +148,6 @@ fn incomplete_config_for_rustdoc_gui_test() -> Config {
         jobs: Default::default(),
         parallel_frontend_threads: Config::DEFAULT_PARALLEL_FRONTEND_THREADS,
         iteration_count: Config::DEFAULT_ITERATION_COUNT,
+        wasm_proc_macros: false,
     }
 }

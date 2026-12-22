@@ -31,6 +31,10 @@ use crate::ops::{
 ///
 /// assert_eq!(u32::MAX, (max + one).0);
 /// ```
+///
+/// # Layout
+///
+/// `Saturating<T>` is guaranteed to have the same layout and ABI as `T`.
 #[stable(feature = "saturating_int_impl", since = "1.74.0")]
 #[derive(PartialEq, Eq, PartialOrd, Ord, Clone, Copy, Default, Hash)]
 #[repr(transparent)]
@@ -716,6 +720,7 @@ macro_rules! saturating_int_impl {
             /// assert_eq!(m, Saturating(0b01010101_00000000));
             /// assert_eq!(m, Saturating(21760));
             /// ```
+            #[doc(alias = "reverse_bytes")]
             #[inline]
             #[must_use = "this returns the result of the operation, \
                           without modifying the original"]

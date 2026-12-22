@@ -1,13 +1,14 @@
 use std::iter;
 
 use rustc_abi::ExternAbi;
-use rustc_hir::{self as hir, find_attr};
+use rustc_attr_ir::find_attr;
+use rustc_hir as hir;
+use rustc_lint_defs::{declare_lint, declare_lint_pass};
 use rustc_middle::ty::{self, Ty, TyCtxt, TypeFoldable, TypeFolder, TypeSuperFoldable};
-use rustc_session::{declare_lint, declare_lint_pass};
 use rustc_span::Span;
 use rustc_span::def_id::LocalDefId;
 
-use crate::lints::{ImproperGpuKernelArg, MissingGpuKernelExportName};
+use crate::diagnostics::{ImproperGpuKernelArg, MissingGpuKernelExportName};
 use crate::{LateContext, LateLintPass, LintContext};
 
 declare_lint! {
@@ -41,7 +42,7 @@ declare_lint! {
     /// This lint is issued when it detects a probable mistake in a signature.
     IMPROPER_GPU_KERNEL_ARG,
     Warn,
-    "GPU kernel entry points have a limited ABI"
+    "GPU kernel entry points have a limited ABI",
 }
 
 declare_lint! {
@@ -84,7 +85,7 @@ declare_lint! {
     /// ```
     MISSING_GPU_KERNEL_EXPORT_NAME,
     Warn,
-    "mangled gpu-kernel function"
+    "mangled gpu-kernel function",
 }
 
 declare_lint_pass!(ImproperGpuKernelLint => [

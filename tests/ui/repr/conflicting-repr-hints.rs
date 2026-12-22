@@ -1,3 +1,4 @@
+//@ compile-flags: -W repeated-reprs
 #![allow(dead_code)]
 
 #[repr(C)]
@@ -11,13 +12,11 @@ enum B {
 }
 
 #[repr(C, u64)] //~ ERROR conflicting representation hints
-//~^ WARN this was previously accepted
 enum C {
     C,
 }
 
 #[repr(u32, u64)] //~ ERROR conflicting representation hints
-//~^ WARN this was previously accepted
 enum D {
     D,
 }
@@ -43,7 +42,7 @@ struct I(i32); //~ ERROR type has conflicting packed representation hints
 #[repr(packed)]
 struct J(i32); //~ ERROR type has conflicting packed representation hints
 
-#[repr(packed, packed(1))]
+#[repr(packed, packed(1))] //~ WARN attribute is specified more than once
 struct K(i32);
 
 #[repr(packed, align(8))]
@@ -78,3 +77,7 @@ static B: U = U { u: 0 };
 static A: S = S(0);
 
 fn main() {}
+
+//@ reference: layout.repr.alignment.constraint-exclusive
+//@ reference: layout.repr.primitive-c
+//@ reference: layout.repr.primitive.constraint

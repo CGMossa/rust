@@ -16,15 +16,14 @@ use std::{assert_matches, cmp, iter, mem};
 use either::{Left, Right};
 use rustc_const_eval::check_consts::{ConstCx, qualifs};
 use rustc_data_structures::fx::FxHashSet;
-use rustc_data_structures::thin_vec::ThinVec;
 use rustc_hir as hir;
 use rustc_hir::def::DefKind;
 use rustc_index::{IndexSlice, IndexVec};
+use rustc_middle::mir;
 use rustc_middle::mir::visit::{MutVisitor, MutatingUseContext, PlaceContext, Visitor};
 use rustc_middle::mir::*;
 use rustc_middle::ty::{self, GenericArgs, List, Ty, TyCtxt, TypeVisitableExt};
-use rustc_middle::{bug, mir, span_bug};
-use rustc_span::{Span, Spanned};
+use rustc_span::{Span, Spanned, bug, span_bug};
 use tracing::{debug, instrument};
 
 use crate::PassPolicy;
@@ -64,7 +63,7 @@ impl<'tcx> crate::MirPass<'tcx> for PromoteTemps<'tcx> {
         self.promoted_fragments.set(promoted);
     }
 
-    fn policy(&self, _sess: &rustc_session::Session) -> PassPolicy {
+    fn policy(&self, _ctx: &crate::PassCtx<'_>) -> PassPolicy {
         // Implements promotion by extracting eligible values into separate constant MIR bodies.
         PassPolicy::Required
     }
@@ -296,10 +295,13 @@ impl<'tcx> Validator<'_, 'tcx> {
             // Recurse directly.
             ProjectionElem::ConstantIndex { .. }
             | ProjectionElem::Subslice { .. }
-            | ProjectionElem::UnwrapUnsafeBinder(_) => {}
+            | ProjectionElem::UnwrapUnsafeBinder(_)
+            | ProjectionElem::Wrap(_) => {}
 
             // Never recurse.
-            ProjectionElem::OpaqueCast(..) | ProjectionElem::Downcast(..) => {
+            ProjectionElem::PhantomDeref
+            | ProjectionElem::OpaqueCast(..)
+            | ProjectionElem::Downcast(..) => {
                 return Err(Unpromotable);
             }
 
@@ -321,6 +323,8 @@ impl<'tcx> Validator<'_, 'tcx> {
                     // can only promote static accesses inside statics.
                     && let Some(hir::ConstContext::Static(..)) = self.const_kind
                     && !self.tcx.is_thread_local_static(did)
+                    // Extern statics can never be read by CTFE, even inside a static.
+                    && !self.tcx.is_foreign_item(did)
                 {
                     // Recurse.
                 } else {
@@ -354,6 +358,10 @@ impl<'tcx> Validator<'_, 'tcx> {
                     // No promotion of union field accesses.
                     return Err(Unpromotable);
                 }
+            }
+
+            ProjectionElem::View(..) => {
+                // FIXME(scrabsha): i don't think we need to check anything here?
             }
         }
 
@@ -504,7 +512,7 @@ impl<'tcx> Validator<'_, 'tcx> {
                             };
                             // Furthermore, for signed division, we also have to exclude `int::MIN /
                             // -1`.
-                            if lhs_ty.is_signed() && rhs_val.to_int(sz) == -1 {
+                            if lhs_ty.signedness().is_signed() && rhs_val.to_int(sz) == -1 {
                                 // The RHS is -1, so we have to be careful. But is the LHS int::MIN?
                                 if let Operand::Constant(lhs_c) = lhs
                                     && self.should_evaluate_for_promotion_checks(lhs_c.const_)
@@ -605,8 +613,8 @@ impl<'tcx> Validator<'_, 'tcx> {
         loop {
             safe_blocks.insert(safe_block);
             // Let's see if we can find another safe block.
-            safe_block = match body.basic_blocks[safe_block].terminator().kind {
-                TerminatorKind::Goto { target } => target,
+            safe_block = match body.basic_blocks[safe_block].terminator.kind {
+                TerminatorKind::Goto { target, .. } => target,
                 TerminatorKind::Call { target: Some(target), .. }
                 | TerminatorKind::Drop { target, .. } => {
                     // This calls a function or the destructor. `target` does not get executed if
@@ -651,7 +659,7 @@ impl<'tcx> Validator<'_, 'tcx> {
         // Functions marked `#[rustc_promotable]` are explicitly allowed to be promoted, so we can
         // accept them at this point.
         let fn_ty = callee.ty(self.body, self.tcx);
-        if let ty::FnDef(def_id, _) = *fn_ty.kind() {
+        if let ty::FnDef(def_id, _) = fn_ty.kind() {
             if self.tcx.is_promotable_const_fn(def_id) {
                 return Ok(());
             }
@@ -672,7 +680,7 @@ impl<'tcx> Validator<'_, 'tcx> {
             return Err(Unpromotable);
         }
         // Make sure the callee is a `const fn`.
-        let is_const_fn = match *fn_ty.kind() {
+        let is_const_fn = match fn_ty.kind() {
             ty::FnDef(def_id, _) => self.tcx.is_const_fn(def_id),
             _ => false,
         };
@@ -749,11 +757,7 @@ impl<'a, 'tcx> Promoter<'a, 'tcx> {
     fn new_block(&mut self) -> BasicBlock {
         let span = self.promoted.span;
         self.promoted.basic_blocks_mut().push(BasicBlockData::new(
-            Some(Terminator {
-                source_info: SourceInfo::outermost(span),
-                kind: TerminatorKind::Return,
-                attributes: ThinVec::new(),
-            }),
+            Terminator { source_info: SourceInfo::outermost(span), kind: TerminatorKind::Return },
             false,
         ))
     }
@@ -812,11 +816,10 @@ impl<'a, 'tcx> Promoter<'a, 'tcx> {
                         rhs.clone()
                     } else {
                         let unit = Rvalue::Use(
-                            Operand::Constant(Box::new(ConstOperand {
-                                span: statement.source_info.span,
-                                user_ty: None,
-                                const_: Const::zero_sized(self.tcx.types.unit),
-                            })),
+                            Operand::zero_sized_constant(
+                                self.tcx.types.unit,
+                                statement.source_info.span,
+                            ),
                             WithRetag::Yes,
                         );
                         mem::replace(rhs, unit)
@@ -829,9 +832,9 @@ impl<'a, 'tcx> Promoter<'a, 'tcx> {
             self.assign(new_temp, rvalue, source_info.span);
         } else {
             let terminator = if self.keep_original {
-                self.source[loc.block].terminator().clone()
+                self.source[loc.block].terminator.clone()
             } else {
-                let terminator = self.source[loc.block].terminator_mut();
+                let terminator = &mut self.source[loc.block].terminator;
                 let target = match &terminator.kind {
                     TerminatorKind::Call { target: Some(target), .. } => *target,
                     kind => {
@@ -840,8 +843,7 @@ impl<'a, 'tcx> Promoter<'a, 'tcx> {
                 };
                 Terminator {
                     source_info: terminator.source_info,
-                    kind: mem::replace(&mut terminator.kind, TerminatorKind::Goto { target }),
-                    attributes: ThinVec::new(),
+                    kind: mem::replace(&mut terminator.kind, TerminatorKind::goto(target)),
                 }
             };
 
@@ -861,7 +863,7 @@ impl<'a, 'tcx> Promoter<'a, 'tcx> {
                     let last = self.promoted.basic_blocks.last_index().unwrap();
                     let new_target = self.new_block();
 
-                    *self.promoted[last].terminator_mut() = Terminator {
+                    self.promoted[last].terminator = Terminator {
                         kind: TerminatorKind::Call {
                             func,
                             args,
@@ -1089,12 +1091,12 @@ fn promote_candidates<'tcx>(
             }
             _ => true,
         });
-        let terminator = block.terminator_mut();
+        let terminator = &mut block.terminator;
         if let TerminatorKind::Drop { place, target, .. } = &terminator.kind
             && let Some(index) = place.as_local()
         {
             if promoted(index) {
-                terminator.kind = TerminatorKind::Goto { target: *target };
+                terminator.kind = TerminatorKind::goto(*target);
             }
         }
     }

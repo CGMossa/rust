@@ -3,7 +3,7 @@ use rustc_abi::ExternAbi;
 use rustc_type_ir_macros::{GenericTypeVisitable, TypeFoldable_Generic, TypeVisitable_Generic};
 
 use crate::solve::{NoSolution, NoSolutionOrRerunNonErased};
-use crate::{self as ty, Interner, Region};
+use crate::{self as ty, Const, Interner, Region};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[derive(TypeFoldable_Generic, TypeVisitable_Generic, GenericTypeVisitable)]
@@ -21,16 +21,20 @@ impl<T> ExpectedFound<T> {
 // Data structures used in type unification
 #[derive_where(Clone, Copy, PartialEq, Debug; I: Interner)]
 #[derive(TypeVisitable_Generic, GenericTypeVisitable)]
-#[cfg_attr(feature = "nightly", rustc_pass_by_value)]
+#[cfg_attr(
+    feature = "nightly",
+    cfg_attr(bootstrap, rustc_pass_by_value),
+    cfg_attr(not(bootstrap), lint::pass_by_value)
+)]
 pub enum TypeError<I: Interner> {
-    Mismatch,
-    PolarityMismatch(#[type_visitable(ignore)] ExpectedFound<ty::PredicatePolarity>),
+    Misc,
+    PolarityMismatch(#[type_visitable(ignore)] ExpectedFound<ty::ClausePolarity>),
     SafetyMismatch(#[type_visitable(ignore)] ExpectedFound<I::Safety>),
     AbiMismatch(#[type_visitable(ignore)] ExpectedFound<ExternAbi>),
     Mutability,
     ArgumentMutability(usize),
     TupleSize(ExpectedFound<usize>),
-    ArraySize(ExpectedFound<I::Const>),
+    ArraySize(ExpectedFound<Const<I>>),
     ArgCount,
 
     RegionsDoesNotOutlive(Region<I>, Region<I>),
@@ -47,10 +51,10 @@ pub enum TypeError<I: Interner> {
     /// created a cycle (because it appears somewhere within that
     /// type).
     CyclicTy(I::Ty),
-    CyclicConst(I::Const),
-    ProjectionMismatched(ExpectedFound<ty::AliasTermKind<I>>),
+    CyclicConst(Const<I>),
+    ProjectionMismatch(ExpectedFound<ty::AliasTermKind<I>>),
     ExistentialMismatch(ExpectedFound<I::BoundExistentialPredicates>),
-    ConstMismatch(ExpectedFound<I::Const>),
+    ConstMismatch(ExpectedFound<Const<I>>),
 
     IntrinsicCast,
     /// `#[rustc_force_inline]` functions must be inlined and must not be codegened independently,
@@ -75,7 +79,7 @@ impl<I: Interner> TypeError<I> {
     pub fn must_include_note(self) -> bool {
         use self::TypeError::*;
         match self {
-            CyclicTy(_) | CyclicConst(_) | SafetyMismatch(_) | PolarityMismatch(_) | Mismatch
+            CyclicTy(_) | CyclicConst(_) | SafetyMismatch(_) | PolarityMismatch(_) | Misc
             | AbiMismatch(_) | ArraySize(_) | ArgumentSorts(..) | Sorts(_)
             | VariadicMismatch(_) | SplatMismatch(_) | TargetFeatureCast(_) => false,
 
@@ -87,7 +91,7 @@ impl<I: Interner> TypeError<I> {
             | RegionsInsufficientlyPolymorphic(..)
             | RegionsPlaceholderMismatch
             | Traits(_)
-            | ProjectionMismatched(_)
+            | ProjectionMismatch(_)
             | ExistentialMismatch(_)
             | ConstMismatch(_)
             | ForceInlineCast

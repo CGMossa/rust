@@ -74,12 +74,13 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
             | ty::PredicateKind::Clause(ty::ClauseKind::TypeOutlives(..))
             | ty::PredicateKind::Clause(ty::ClauseKind::WellFormed(..))
             | ty::PredicateKind::DynCompatible(..)
-            | ty::PredicateKind::NormalizesTo(..)
+            | ty::PredicateKind::SelectAssocCandidate(..)
             | ty::PredicateKind::Clause(ty::ClauseKind::ConstEvaluatable(..))
             | ty::PredicateKind::ConstEquate(..)
             | ty::PredicateKind::Clause(ty::ClauseKind::HostEffect(..))
             | ty::PredicateKind::Clause(ty::ClauseKind::UnstableFeature(_))
             | ty::PredicateKind::Ambiguous => false,
+            ty::PredicateKind::Clause(ty::ClauseKind::CompressedTrait(_)) => unreachable!(),
         }
     }
 
@@ -93,7 +94,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
         let ty = self.shallow_resolve(ty);
         debug!(?ty);
 
-        match *ty.kind() {
+        match ty.kind() {
             ty::Infer(ty::TyVar(found_vid)) => match subtyping {
                 UseSubtyping::No => self.root_var(expected_vid) == self.root_var(found_vid),
                 UseSubtyping::Yes => {
@@ -139,7 +140,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
         }
 
         obligations_for_self_ty.retain_mut(|obligation| {
-            obligation.predicate = self.resolve_vars_if_possible(obligation.predicate);
+            obligation.predicate = self.deeply_resolve_ignoring_regions(obligation.predicate);
             !obligation.predicate.has_placeholders()
         });
         obligations_for_self_ty
@@ -171,15 +172,15 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
         predicate: ty::Predicate<'tcx>,
     ) -> Option<ty::FloatVid> {
         // The predicates we are looking for look like
-        // `TraitPredicate(<f32 as std::convert::From<{float}>>, polarity:Positive)`.
+        // `TraitClause(<f32 as std::convert::From<{float}>>, polarity:Positive)`.
         // They will have no bound variables.
         match predicate.kind().no_bound_vars() {
-            Some(ty::PredicateKind::Clause(ty::ClauseKind::Trait(ty::TraitPredicate {
-                polarity: ty::PredicatePolarity::Positive,
+            Some(ty::PredicateKind::Clause(ty::ClauseKind::Trait(ty::TraitClause {
+                polarity: ty::ClausePolarity::Positive,
                 trait_ref,
             }))) if trait_ref.def_id == from_trait
                 && self.shallow_resolve(trait_ref.self_ty()).kind()
-                    == &ty::Float(ty::FloatTy::F32) =>
+                    == ty::Float(ty::FloatTy::F32) =>
             {
                 self.root_float_vid(trait_ref.args.type_at(1))
             }

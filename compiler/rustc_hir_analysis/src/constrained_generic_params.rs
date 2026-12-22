@@ -1,7 +1,6 @@
 use rustc_data_structures::fx::FxHashSet;
-use rustc_middle::bug;
 use rustc_middle::ty::{self, Ty, TyCtxt, TypeFoldable, TypeSuperVisitable, TypeVisitor};
-use rustc_span::Span;
+use rustc_span::{Span, bug};
 use tracing::debug;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -61,7 +60,7 @@ struct ParameterCollector {
 
 impl<'tcx> TypeVisitor<TyCtxt<'tcx>> for ParameterCollector {
     fn visit_ty(&mut self, t: Ty<'tcx>) {
-        match *t.kind() {
+        match t.kind() {
             // Projections are not injective in general.
             ty::Alias(
                 _,

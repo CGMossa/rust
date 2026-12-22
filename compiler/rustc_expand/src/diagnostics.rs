@@ -1,13 +1,20 @@
 use std::borrow::Cow;
 
-use rustc_data_structures::Limit;
 use rustc_errors::codes::*;
 use rustc_macros::{Diagnostic, Subdiagnostic};
 use rustc_span::{Ident, MacroRulesNormalizedIdent, Span, Symbol};
+use rustc_structures::Limit;
 
 #[derive(Diagnostic)]
 #[diag("`#[cfg_attr]` does not expand to any attributes")]
 pub(crate) struct CfgAttrNoAttributes;
+
+#[derive(Diagnostic)]
+#[diag("`cfg` is not supported in this position")]
+pub(crate) struct CfgNotSupportedInPosition {
+    #[primary_span]
+    pub span: Span,
+}
 
 #[derive(Diagnostic)]
 #[diag(
@@ -125,14 +132,6 @@ pub(crate) struct UnknownMacroVariable {
 }
 
 #[derive(Diagnostic)]
-#[diag("cannot resolve relative path in non-file source `{$path}`")]
-pub(crate) struct ResolveRelativePath {
-    #[primary_span]
-    pub span: Span,
-    pub path: String,
-}
-
-#[derive(Diagnostic)]
 #[diag("macros cannot have body stability attributes")]
 pub(crate) struct MacroBodyStability {
     #[primary_span]
@@ -190,40 +189,6 @@ pub(crate) struct RemoveExprNotSupported {
 }
 
 #[derive(Diagnostic)]
-pub(crate) enum InvalidCfg {
-    #[diag("`cfg` is not followed by parentheses")]
-    NotFollowedByParens {
-        #[primary_span]
-        #[suggestion(
-            "expected syntax is",
-            code = "cfg(/* predicate */)",
-            applicability = "has-placeholders"
-        )]
-        span: Span,
-    },
-    #[diag("`cfg` predicate is not specified")]
-    NoPredicate {
-        #[primary_span]
-        #[suggestion(
-            "expected syntax is",
-            code = "cfg(/* predicate */)",
-            applicability = "has-placeholders"
-        )]
-        span: Span,
-    },
-    #[diag("multiple `cfg` predicates are specified")]
-    MultiplePredicates {
-        #[primary_span]
-        span: Span,
-    },
-    #[diag("`cfg` predicate key cannot be a literal")]
-    PredicateLiteral {
-        #[primary_span]
-        span: Span,
-    },
-}
-
-#[derive(Diagnostic)]
 #[diag("non-{$kind} macro in {$kind} position: {$name}")]
 pub(crate) struct WrongFragmentKind<'a> {
     #[primary_span]
@@ -260,14 +225,6 @@ pub(crate) struct IncompleteParse<'a> {
         applicability = "maybe-incorrect"
     )]
     pub add_semicolon: Option<Span>,
-}
-
-#[derive(Diagnostic)]
-#[diag("removing {$descr} is not supported in this position")]
-pub(crate) struct RemoveNodeNotSupported {
-    #[primary_span]
-    pub span: Span,
-    pub descr: &'static str,
 }
 
 #[derive(Diagnostic)]
@@ -515,7 +472,7 @@ mod metavar_exprs {
     #[diag("expected `(`")]
     pub(crate) struct MveMissingParen {
         #[primary_span]
-        #[label("for this this metavariable expression")]
+        #[label("for this metavariable expression")]
         pub ident_span: Span,
         #[label("unexpected token")]
         pub unexpected_span: Option<Span>,
@@ -612,16 +569,6 @@ pub(crate) struct MacroArgsBadDelimSugg {
 }
 
 #[derive(Diagnostic)]
-#[diag("unused doc comment")]
-#[help(
-    "to document an item produced by a macro, the macro must produce the documentation as part of its expansion"
-)]
-pub(crate) struct MacroCallUnusedDocComment {
-    #[label("rustdoc does not generate documentation for macro invocations")]
-    pub span: Span,
-}
-
-#[derive(Diagnostic)]
 #[diag(
     "the meaning of the `pat` fragment specifier is changing in Rust 2021, which may affect this macro"
 )]
@@ -644,22 +591,4 @@ pub(crate) struct TrailingMacro {
     )]
     pub is_trailing: bool,
     pub name: Ident,
-}
-
-#[derive(Diagnostic)]
-#[diag("unused attribute `{$attr_name}`")]
-pub(crate) struct UnusedBuiltinAttribute {
-    #[note(
-        "the built-in attribute `{$attr_name}` will be ignored, since it's applied to the macro invocation `{$macro_name}`"
-    )]
-    pub invoc_span: Span,
-    pub attr_name: Symbol,
-    pub macro_name: String,
-    #[suggestion(
-        "remove the attribute",
-        code = "",
-        applicability = "machine-applicable",
-        style = "tool-only"
-    )]
-    pub attr_span: Span,
 }

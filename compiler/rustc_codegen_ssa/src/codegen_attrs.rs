@@ -1,22 +1,20 @@
 use rustc_abi::{Align, ExternAbi};
-use rustc_hir::attrs::{
-    AttributeKind, EiiImplResolution, InlineAttr, InstrumentFnAttr as HirInstrumentFnAttr, Linkage,
-    OptimizeAttr, RtsanSetting, UsedBy,
+use rustc_attr_ir::{
+    Attribute, AttributeKind, EiiImplResolution, InlineAttr, Linkage, OptimizeAttr, RtsanSetting,
+    UsedBy, find_attr,
 };
+use rustc_hir as hir;
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::{DefId, LOCAL_CRATE, LocalDefId};
-use rustc_hir::{self as hir, Attribute, find_attr};
+use rustc_lint_defs::builtin::{INLINE_NO_SANITIZE, RTSAN_NONBLOCKING_ASYNC};
 use rustc_macros::Diagnostic;
-use rustc_middle::bug;
 use rustc_middle::middle::codegen_fn_attrs::{
-    CodegenFnAttrFlags, CodegenFnAttrs, InstrumentFnAttr, PatchableFunctionEntry, SanitizerFnAttrs,
+    CodegenFnAttrFlags, CodegenFnAttrs, PatchableFunctionEntry, SanitizerFnAttrs,
 };
 use rustc_middle::mono::Visibility;
 use rustc_middle::query::Providers;
-use rustc_middle::ty::{self as ty, TyCtxt};
-use rustc_session::diagnostics::feature_err;
-use rustc_session::lint;
-use rustc_span::{Span, sym};
+use rustc_middle::ty::{self as ty, Instance, TyCtxt};
+use rustc_span::{Span, Symbol, bug};
 use rustc_target::spec::Os;
 
 use crate::diagnostics;
@@ -55,7 +53,7 @@ struct InterestingAttributeDiagnosticSpans {
     no_mangle: Option<Span>,
 }
 
-/// Process the builtin attrs ([`hir::Attribute`]) on the item.
+/// Process the builtin attrs ([`rustc_attr_ir::Attribute`]) on the item.
 /// Many of them directly translate to codegen attrs.
 fn process_builtin_attrs(
     tcx: TyCtxt<'_>,
@@ -64,18 +62,23 @@ fn process_builtin_attrs(
     codegen_fn_attrs: &mut CodegenFnAttrs,
 ) -> InterestingAttributeDiagnosticSpans {
     let mut interesting_spans = InterestingAttributeDiagnosticSpans::default();
-    let rust_target_features = tcx.rust_target_features(LOCAL_CRATE);
+    let rust_target_features = tcx.all_rust_target_features(LOCAL_CRATE);
 
     let parsed_attrs = attrs
         .iter()
-        .filter_map(|attr| if let hir::Attribute::Parsed(attr) = attr { Some(attr) } else { None });
+        .filter_map(|attr| if let Attribute::Parsed(attr) = attr { Some(attr) } else { None });
     for attr in parsed_attrs {
         match attr {
             AttributeKind::Cold => codegen_fn_attrs.flags |= CodegenFnAttrFlags::COLD,
             AttributeKind::ExportName { name, .. } => codegen_fn_attrs.symbol_name = Some(*name),
             AttributeKind::Inline(inline, span) => {
-                codegen_fn_attrs.inline = *inline;
-                interesting_spans.inline = Some(*span);
+                // On an `async fn` (or similar), inlining hints are meant for the code the user
+                // wrote, which lives in the body coroutine. The constructor is trivial and left to
+                // the usual heuristics.
+                if !constructs_desugared_body_coroutine(tcx, did) {
+                    codegen_fn_attrs.inline = *inline;
+                    interesting_spans.inline = Some(*span);
+                }
             }
             AttributeKind::Naked(_) => codegen_fn_attrs.flags |= CodegenFnAttrFlags::NAKED,
             AttributeKind::RustcAlign { align, .. } => codegen_fn_attrs.alignment = Some(*align),
@@ -93,8 +96,19 @@ fn process_builtin_attrs(
             AttributeKind::LinkSection { name } => codegen_fn_attrs.link_section = Some(*name),
             AttributeKind::NoMangle(attr_span) => {
                 interesting_spans.no_mangle = Some(*attr_span);
-                if tcx.opt_item_name(did.to_def_id()).is_some() {
-                    codegen_fn_attrs.flags |= CodegenFnAttrFlags::NO_MANGLE;
+                if let Some(name) = tcx.opt_item_name(did.to_def_id()) {
+                    // Don't override #[export_name].
+
+                    // Also don't override #[link_name]. All places where #[link_name] is allowed
+                    // shouldn't allow #[no_mangle], so #[link_name] shouldn't be a concern here,
+                    // however currently #[no_mangle] is currently merely a warning on foreign
+                    // items rather than a hard error, so we still need to take #[no_mangle] +
+                    // #[link_name] into account.
+                    // FIXME remove this comment once #[no_mangle] on foreign items is a hard error.
+
+                    if codegen_fn_attrs.symbol_name.is_none() {
+                        codegen_fn_attrs.symbol_name = Some(name);
+                    }
                 } else {
                     tcx.dcx()
                         .span_delayed_bug(*attr_span, "no_mangle should be on a named function");
@@ -155,18 +169,6 @@ fn process_builtin_attrs(
                     // This error is already reported in `rustc_ast_passes/src/ast_validation.rs`.
                     tcx.dcx().delayed_bug("`#[track_caller]` requires the Rust ABI");
                 }
-                if is_closure
-                    && !tcx.features().closure_track_caller()
-                    && !attr_span.allows_unstable(sym::closure_track_caller)
-                {
-                    feature_err(
-                        &tcx.sess,
-                        sym::closure_track_caller,
-                        *attr_span,
-                        "`#[track_caller]` on closures is currently unstable",
-                    )
-                    .emit();
-                }
                 codegen_fn_attrs.flags |= CodegenFnAttrFlags::TRACK_CALLER
             }
             AttributeKind::Used { used_by } => match used_by {
@@ -200,7 +202,7 @@ fn process_builtin_attrs(
                     if tcx.is_mutable_static(did.into()) {
                         tcx.dcx().span_delayed_bug(
                             *span,
-                            "`extern { #[linkage] static mut ...` is checked in check_attr}",
+                            "`extern { #[linkage] static mut ...` is checked during attribute parsing",
                         );
                     }
                 } else {
@@ -255,11 +257,21 @@ fn process_builtin_attrs(
                     continue;
                 }
 
-                codegen_fn_attrs.foreign_item_symbol_aliases.push((
-                    foreign_item,
-                    if i.is_default { Linkage::WeakAny } else { Linkage::External },
-                    Visibility::Default,
-                ));
+                assert!(codegen_fn_attrs.foreign_item_symbol_alias.is_none());
+                if !i.is_default {
+                    if tcx.generics_of(foreign_item).requires_monomorphization(tcx) {
+                        tcx.dcx().delayed_bug("Generic EII should have emitted an error");
+                    } else {
+                        // FIXME is tcx.symbol_name() here safe or should we move this to
+                        // rustc_symbol_mangling?
+                        codegen_fn_attrs.symbol_name = Some(Symbol::intern(
+                            tcx.symbol_name(Instance::mono(tcx, foreign_item)).name,
+                        ));
+                    }
+                } else {
+                    codegen_fn_attrs.foreign_item_symbol_alias =
+                        Some((foreign_item, Linkage::WeakAny, Visibility::Default));
+                }
                 codegen_fn_attrs.flags |= CodegenFnAttrFlags::EXTERNALLY_IMPLEMENTABLE_ITEM;
 
                 // If the declaration is `#[track_caller]`, derive it onto the implementation
@@ -305,16 +317,58 @@ fn process_builtin_attrs(
                     ));
             }
             AttributeKind::InstrumentFn(instrument_fn) => {
-                codegen_fn_attrs.instrument_fn = match instrument_fn {
-                    HirInstrumentFnAttr::On => InstrumentFnAttr::On,
-                    HirInstrumentFnAttr::Off => InstrumentFnAttr::Off,
-                };
+                codegen_fn_attrs.instrument_fn = Some(*instrument_fn);
             }
             _ => {}
         }
     }
 
+    // The body coroutine can't carry attributes of its own, so it takes the ones describing the
+    // code the user wrote from the `async fn` (or similar) it was desugared from. This makes e.g.
+    // `#[inline(never)] async fn` affect `Future::poll`. See #129347.
+    if is_desugared_body_coroutine(tcx, did) {
+        let parent = tcx.local_parent(did);
+        // `#[rustc_force_inline]` is already rejected on the parent. Propagating it would only
+        // cause `CheckForceInline` to report the same attribute again for the coroutine.
+        if let Some((inline, span)) = find_attr!(
+            tcx,
+            parent,
+            Inline(inline, span) if !matches!(inline, InlineAttr::Force { .. }) => (*inline, *span)
+        ) {
+            codegen_fn_attrs.inline = inline;
+            interesting_spans.inline = Some(span);
+        }
+        // Unlike inlining hints, `#[cold]` stays on the constructor as well: calling it is just as
+        // unlikely, and its call sites are only recognized as cold through that.
+        if find_attr!(tcx, parent, Cold) {
+            codegen_fn_attrs.flags |= CodegenFnAttrFlags::COLD;
+        }
+    }
+
     interesting_spans
+}
+
+/// Whether `did` is the coroutine holding the body of an `async fn`, `gen fn`, `async gen fn`, or
+/// `async` closure, as opposed to one written as an `async {}` block.
+fn is_desugared_body_coroutine(tcx: TyCtxt<'_>, did: LocalDefId) -> bool {
+    matches!(
+        tcx.coroutine_kind(did),
+        Some(hir::CoroutineKind::Desugared(
+            _,
+            hir::CoroutineSource::Fn | hir::CoroutineSource::Closure
+        ))
+    )
+}
+
+/// Whether `did` is an `async fn`, `gen fn`, `async gen fn`, or `async` closure, i.e. its body
+/// does nothing but construct a [desugared body coroutine](is_desugared_body_coroutine).
+fn constructs_desugared_body_coroutine(tcx: TyCtxt<'_>, did: LocalDefId) -> bool {
+    tcx.hir_maybe_body_owned_by(did).is_some_and(|body| {
+        matches!(
+            body.value.kind,
+            hir::ExprKind::Closure(closure) if is_desugared_body_coroutine(tcx, closure.def_id)
+        )
+    })
 }
 
 /// Applies overrides for codegen fn attrs. These often have a specific reason why they're necessary.
@@ -353,7 +407,17 @@ fn apply_overrides(tcx: TyCtxt<'_>, did: LocalDefId, codegen_fn_attrs: &mut Code
     // its parent function, which effectively inherits the features anyway. Boxing this closure
     // would result in this closure being compiled without the inherited target features, but this
     // is probably a poor usage of `#[inline(always)]` and easily avoided by not using the attribute.
-    if tcx.is_closure_like(did.to_def_id()) && codegen_fn_attrs.inline != InlineAttr::Always {
+    //
+    // That reasoning doesn't hold for the body coroutine of an `async fn` or `gen fn`: it is never
+    // inlined into the function constructing it, yet its body was checked as part of that function.
+    // It always inherits, so it is compiled with the same features as the function itself.
+    if tcx.is_closure_like(did.to_def_id())
+        && (codegen_fn_attrs.inline != InlineAttr::Always
+            || matches!(
+                tcx.coroutine_kind(did),
+                Some(hir::CoroutineKind::Desugared(_, hir::CoroutineSource::Fn))
+            ))
+    {
         let owner_id = tcx.parent(did.to_def_id());
         if tcx.def_kind(owner_id).has_codegen_attrs() {
             codegen_fn_attrs
@@ -386,6 +450,8 @@ fn apply_overrides(tcx: TyCtxt<'_>, did: LocalDefId, codegen_fn_attrs: &mut Code
     }
 
     // Foreign items by default use no mangling for their symbol name.
+    // Usually, `symbol_name` is controlled by `#[link_name]`/`#[export_name]`. Here we additionally
+    // set `symbol_name` on most foreign items so that their their symbol name does not get mangled.
     if tcx.is_foreign_item(did) {
         codegen_fn_attrs.flags |= CodegenFnAttrFlags::FOREIGN_ITEM;
 
@@ -401,16 +467,21 @@ fn apply_overrides(tcx: TyCtxt<'_>, did: LocalDefId, codegen_fn_attrs: &mut Code
             //   Implementing an EII does the appropriate name resolution to make sure the implementations
             //   get the same symbol name as the *mangled* foreign item they refer to so that's all good.
         } else if codegen_fn_attrs.symbol_name.is_some() {
-            // * This can be overridden with the `#[link_name]` attribute
+            // * If the name is already set by `#[link_name]`, we don't overwrite it.
+        } else if codegen_fn_attrs.link_ordinal.is_some() {
+            // * `#[link_ordinal]` and `#[link_name]` are incompatible with each other, so
+            //   disable the implicit `#[link_name]` for foreign items below to avoid an
+            //   error.
         } else {
+            // This effectively adds an implicit `#[link_name = "<item name>"]`.
             // NOTE: there's one more exception that we cannot apply here. On wasm,
             // some items cannot be `no_mangle`.
             // However, we don't have enough information here to determine that.
             // As such, no_mangle foreign items on wasm that have the same defid as some
             // import will *still* be mangled despite this.
             //
-            // if none of the exceptions apply; apply no_mangle
-            codegen_fn_attrs.flags |= CodegenFnAttrFlags::NO_MANGLE;
+            // if none of the exceptions apply; do not mangle the symbol name
+            codegen_fn_attrs.symbol_name = Some(tcx.item_name(did));
         }
     }
 }
@@ -432,33 +503,6 @@ fn check_result(
     interesting_spans: InterestingAttributeDiagnosticSpans,
     codegen_fn_attrs: &CodegenFnAttrs,
 ) {
-    // If a function uses `#[target_feature]` it can't be inlined into general
-    // purpose functions as they wouldn't have the right target features
-    // enabled. For that reason we also forbid `#[inline(always)]` as it can't be
-    // respected.
-    //
-    // `#[rustc_force_inline]` doesn't need to be prohibited here, only
-    // `#[inline(always)]`, as forced inlining is implemented entirely within
-    // rustc (and so the MIR inliner can do any necessary checks for compatible target
-    // features).
-    //
-    // This sidesteps the LLVM blockers in enabling `target_features` +
-    // `inline(always)` to be used together (see rust-lang/rust#116573 and
-    // llvm/llvm-project#70563).
-    if !codegen_fn_attrs.target_features.is_empty()
-        && matches!(codegen_fn_attrs.inline, InlineAttr::Always)
-        && let Some(span) = interesting_spans.inline
-    {
-        let mut diag = tcx
-            .dcx()
-            .struct_span_err(span, "cannot use `#[inline(always)]` with `#[target_feature]`");
-        diag.note(
-            "See this issue for full discussion: \
-            https://github.com/rust-lang/rust/issues/145574",
-        );
-        diag.emit();
-    }
-
     // warn that inline has no effect when no_sanitize is present
     if codegen_fn_attrs.sanitizers != SanitizerFnAttrs::default()
         && codegen_fn_attrs.inline.always()
@@ -467,7 +511,7 @@ fn check_result(
     {
         let hir_id = tcx.local_def_id_to_hir_id(did);
         tcx.emit_node_span_lint(
-            lint::builtin::INLINE_NO_SANITIZE,
+            INLINE_NO_SANITIZE,
             hir_id,
             sanitize_span,
             SanitizeOnInline { inline_span },
@@ -488,12 +532,7 @@ fn check_result(
                     != rustc_hir::ClosureKind::Closure))
     {
         let hir_id = tcx.local_def_id_to_hir_id(did);
-        tcx.emit_node_span_lint(
-            lint::builtin::RTSAN_NONBLOCKING_ASYNC,
-            hir_id,
-            sanitize_span,
-            AsyncBlocking,
-        );
+        tcx.emit_node_span_lint(RTSAN_NONBLOCKING_ASYNC, hir_id, sanitize_span, AsyncBlocking);
     }
 
     // error when specifying link_name together with link_ordinal
@@ -509,23 +548,21 @@ fn check_result(
     }
 
     if let Some(features) = check_tied_features(
-        tcx.sess,
+        &tcx.sess.target,
         &codegen_fn_attrs
             .target_features
             .iter()
             .map(|features| (features.name.as_str(), true))
             .collect(),
     ) {
-        let span = find_attr!(tcx, did, TargetFeature{attr_span: span, ..} => *span)
+        let span = find_attr!(tcx, did, TargetFeature {attr_span: span, ..} => *span)
             .unwrap_or_else(|| tcx.def_span(did));
 
-        tcx.dcx()
-            .create_err(diagnostics::TargetFeatureDisableOrEnable {
-                features,
-                span: Some(span),
-                missing_features: Some(diagnostics::MissingFeatures),
-            })
-            .emit();
+        tcx.dcx().emit_err(diagnostics::TargetFeatureDisableOrEnable {
+            features,
+            span: Some(span),
+            missing_features: Some(diagnostics::MissingFeatures),
+        });
     }
 }
 
@@ -536,29 +573,31 @@ fn handle_lang_items(
     attrs: &[Attribute],
     codegen_fn_attrs: &mut CodegenFnAttrs,
 ) {
-    let lang_item = find_attr!(attrs, Lang(lang) => lang);
+    let lang_item = find_attr!(attrs, Lang(lang, _) => lang);
 
     // Weak lang items have the same semantics as "std internal" symbols in the
     // sense that they're preserved through all our LTO passes and only
     // strippable by the linker.
     //
     // Additionally weak lang items have predetermined symbol names.
-    if let Some(lang_item) = lang_item
+    let link_name_override = if let Some(lang_item) = lang_item
         && let Some(link_name) = lang_item.link_name()
     {
         codegen_fn_attrs.flags |= CodegenFnAttrFlags::RUSTC_STD_INTERNAL_SYMBOL;
-        codegen_fn_attrs.symbol_name = Some(link_name);
-    }
+        Some(link_name)
+    } else {
+        None
+    };
 
-    // error when using no_mangle on a lang item item
+    // error when using no_mangle, or export_name on a lang item item
     if codegen_fn_attrs.flags.contains(CodegenFnAttrFlags::RUSTC_STD_INTERNAL_SYMBOL)
-        && codegen_fn_attrs.flags.contains(CodegenFnAttrFlags::NO_MANGLE)
+        && codegen_fn_attrs.symbol_name.is_some()
     {
         let mut err = tcx
             .dcx()
             .struct_span_err(
                 interesting_spans.no_mangle.unwrap_or_default(),
-                "`#[no_mangle]` cannot be used on internal language items",
+                "`#[no_mangle]` and `#[export_name]` cannot be used on internal language items",
             )
             .with_note("Rustc requires this item to have a specific mangled name.")
             .with_span_label(tcx.def_span(did), "should be the internal language item");
@@ -573,6 +612,10 @@ fn handle_lang_items(
                 ))
         }
         err.emit();
+    }
+
+    if let Some(link_name_override) = link_name_override {
+        codegen_fn_attrs.symbol_name = Some(link_name_override);
     }
 }
 

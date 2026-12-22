@@ -424,7 +424,7 @@ impl<'a, T: 'a, P: FnMut(&T) -> bool> Split<'a, T, P> {
     /// ```
     #[unstable(feature = "split_as_slice", issue = "96137")]
     pub fn as_slice(&self) -> &'a [T] {
-        if self.finished { &[] } else { &self.v }
+        if self.finished { &[] } else { self.v }
     }
 }
 
@@ -483,7 +483,7 @@ where
         } else {
             // If the predicate doesn't match anything, we yield one slice.
             // If it matches every element, we yield `len() + 1` empty slices.
-            (1, Some(self.v.len() + 1))
+            (1, self.v.len().checked_add(1))
         }
     }
 }
@@ -749,7 +749,7 @@ where
         } else {
             // If the predicate doesn't match anything, we yield one slice.
             // If it matches every element, we yield `len() + 1` empty slices.
-            (1, Some(self.v.len() + 1))
+            (1, self.v.len().checked_add(1))
         }
     }
 }
@@ -1892,9 +1892,9 @@ impl<'a, T> Iterator for ChunksExact<'a, T> {
 
     #[inline]
     fn next(&mut self) -> Option<&'a [T]> {
-        self.v.split_at_checked(self.chunk_size).and_then(|(chunk, rest)| {
+        self.v.split_at_checked(self.chunk_size).map(|(chunk, rest)| {
             self.v = rest;
-            Some(chunk)
+            chunk
         })
     }
 
@@ -2048,9 +2048,9 @@ impl<'a, T> Iterator for ChunksExactMut<'a, T> {
     #[inline]
     fn next(&mut self) -> Option<&'a mut [T]> {
         // SAFETY: we have `&mut self`, so are allowed to temporarily materialize a mut slice
-        unsafe { &mut *self.v }.split_at_mut_checked(self.chunk_size).and_then(|(chunk, rest)| {
+        unsafe { &mut *self.v }.split_at_mut_checked(self.chunk_size).map(|(chunk, rest)| {
             self.v = rest;
-            Some(chunk)
+            chunk
         })
     }
 
@@ -2221,9 +2221,16 @@ impl<'a, T, const N: usize> Iterator for ArrayWindows<'a, T, N> {
 
     #[inline]
     fn nth(&mut self, n: usize) -> Option<Self::Item> {
-        let idx = n.min(self.v.len());
-        self.v = &self.v[idx..];
-        self.next()
+        if let Some(rest) = self.v.get(n..)
+            && let Some(ret) = rest.first_chunk()
+        {
+            self.v = &rest[1..];
+            Some(ret)
+        } else {
+            // setting length to 0 is cheaper than overwriting the pointer when assigning &[]
+            self.v = &self.v[..0]; // cheaper than &[]
+            None
+        }
     }
 
     #[inline]

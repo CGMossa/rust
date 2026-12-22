@@ -1,209 +1,51 @@
 use rustc_abi::{FieldIdx, VariantIdx};
-use rustc_middle::ty::layout::TyAndLayout;
+use rustc_attr_ir::InlineAttr;
+use rustc_infer::infer::TyCtxtInferExt;
+use rustc_infer::traits::{Obligation, ObligationCause};
+use rustc_middle::ty::layout::{HasTyCtxt, HasTypingEnv};
 use rustc_middle::ty::{
-    AdtDef, AdtKind, Const, ConstKind, GenericArgKind, GenericArgs, Region, Ty, VariantDef,
+    self, AssocItem, AssocTag, Const, ConstKind, GenericArgKind, GenericArgs, Region, ScalarInt,
+    Ty, TypeVisitableExt,
 };
-use rustc_middle::{bug, span_bug};
-use rustc_span::sym;
+use rustc_span::{DUMMY_SP, Ident, Symbol, bug, span_bug, sym};
+use rustc_trait_selection::traits::ObligationCtxt;
 
 use crate::const_eval::CompileTimeMachine;
 use crate::interpret::{
-    CtfeProvenance, InterpCx, InterpResult, MPlaceTy, Projectable, Scalar, Writeable, interp_ok,
+    CtfeProvenance, InterpCx, InterpResult, MPlaceTy, Projectable, Writeable, interp_ok,
 };
 
 impl<'tcx> InterpCx<'tcx, CompileTimeMachine<'tcx>> {
-    // FIXME(type_info): No semver considerations for now
-    pub(crate) fn write_adt_type_info(
+    pub(crate) fn write_slice_of_discriminant(
         &mut self,
         place: &impl Writeable<'tcx, CtfeProvenance>,
-        adt: (Ty<'tcx>, AdtDef<'tcx>),
-        generics: &'tcx GenericArgs<'tcx>,
-    ) -> InterpResult<'tcx, VariantIdx> {
-        let (adt_ty, adt_def) = adt;
-        let variant_idx = match adt_def.adt_kind() {
-            AdtKind::Struct => {
-                let (variant, variant_place) = self.project_downcast_named(place, sym::Struct)?;
-                let place = self.project_field(&variant_place, FieldIdx::ZERO)?;
-                self.write_struct_type_info(
-                    place,
-                    (adt_ty, adt_def.variant(VariantIdx::ZERO)),
-                    generics,
-                )?;
-                variant
-            }
-            AdtKind::Union => {
-                let (variant, variant_place) = self.project_downcast_named(place, sym::Union)?;
-                let place = self.project_field(&variant_place, FieldIdx::ZERO)?;
-                self.write_union_type_info(
-                    place,
-                    (adt_ty, adt_def.variant(VariantIdx::ZERO)),
-                    generics,
-                )?;
-                variant
-            }
-            AdtKind::Enum => {
-                let (variant, variant_place) = self.project_downcast_named(place, sym::Enum)?;
-                let place = self.project_field(&variant_place, FieldIdx::ZERO)?;
-                self.write_enum_type_info(place, adt, generics)?;
-                variant
-            }
+        ty: Ty<'tcx>,
+    ) -> InterpResult<'tcx, ()> {
+        let cast_to = ty.discriminant_ty(*self.tcx);
+        let discriminant_size = cast_to.primitive_size(*self.tcx);
+
+        let num_variants = if let ty::Adt(def, _) = ty.kind()
+            && def.is_enum()
+        {
+            def.variants().len() as u64
+        } else {
+            0
         };
-        interp_ok(variant_idx)
-    }
-
-    pub(crate) fn write_struct_type_info(
-        &mut self,
-        place: impl Writeable<'tcx, CtfeProvenance>,
-        struct_: (Ty<'tcx>, &'tcx VariantDef),
-        generics: &'tcx GenericArgs<'tcx>,
-    ) -> InterpResult<'tcx> {
-        let (struct_ty, struct_def) = struct_;
-        let struct_layout = self.layout_of(struct_ty)?;
-
-        for (field_idx, field) in
-            place.layout().ty.ty_adt_def().unwrap().non_enum_variant().fields.iter_enumerated()
-        {
-            let field_place = self.project_field(&place, field_idx)?;
-
-            match field.name {
-                sym::generics => self.write_generics(&field_place, generics)?,
-                sym::fields => {
-                    self.write_variant_fields(field_place, struct_def, struct_layout, generics)?
-                }
-                sym::non_exhaustive => {
-                    let is_non_exhaustive = struct_def.is_field_list_non_exhaustive();
-                    self.write_scalar(Scalar::from_bool(is_non_exhaustive), &field_place)?
-                }
-                other => span_bug!(self.tcx.def_span(field.did), "unimplemented field {other}"),
-            }
-        }
-
-        interp_ok(())
-    }
-
-    pub(crate) fn write_union_type_info(
-        &mut self,
-        place: impl Writeable<'tcx, CtfeProvenance>,
-        union_: (Ty<'tcx>, &'tcx VariantDef),
-        generics: &'tcx GenericArgs<'tcx>,
-    ) -> InterpResult<'tcx> {
-        let (union_ty, union_def) = union_;
-        let union_layout = self.layout_of(union_ty)?;
-
-        for (field_idx, field) in
-            place.layout().ty.ty_adt_def().unwrap().non_enum_variant().fields.iter_enumerated()
-        {
-            let field_place = self.project_field(&place, field_idx)?;
-
-            match field.name {
-                sym::generics => self.write_generics(&field_place, generics)?,
-                sym::fields => {
-                    self.write_variant_fields(field_place, union_def, union_layout, generics)?
-                }
-                sym::non_exhaustive => {
-                    let is_non_exhaustive = union_def.is_field_list_non_exhaustive();
-                    self.write_scalar(Scalar::from_bool(is_non_exhaustive), &field_place)?
-                }
-                other => span_bug!(self.tcx.def_span(field.did), "unimplemented field {other}"),
-            }
-        }
-
-        interp_ok(())
-    }
-
-    pub(crate) fn write_enum_type_info(
-        &mut self,
-        place: impl Writeable<'tcx, CtfeProvenance>,
-        enum_: (Ty<'tcx>, AdtDef<'tcx>),
-        generics: &'tcx GenericArgs<'tcx>,
-    ) -> InterpResult<'tcx> {
-        let (enum_ty, enum_def) = enum_;
-        let enum_layout = self.layout_of(enum_ty)?;
-
-        for (field_idx, field) in
-            place.layout().ty.ty_adt_def().unwrap().non_enum_variant().fields.iter_enumerated()
-        {
-            let field_place = self.project_field(&place, field_idx)?;
-
-            match field.name {
-                sym::generics => self.write_generics(&field_place, generics)?,
-                sym::variants => {
-                    self.allocate_fill_and_write_slice_ptr(
-                        &field_place,
-                        enum_def.variants().len() as u64,
-                        |this, i, place| {
-                            let variant_idx = VariantIdx::from_usize(i as usize);
-                            let variant_def = &enum_def.variants()[variant_idx];
-                            let variant_layout = enum_layout.for_variant(this, variant_idx);
-                            this.write_enum_variant(place, (variant_layout, &variant_def), generics)
-                        },
-                    )?;
-                }
-                sym::non_exhaustive => {
-                    let is_non_exhaustive = enum_def.is_variant_list_non_exhaustive();
-                    self.write_scalar(Scalar::from_bool(is_non_exhaustive), &field_place)?
-                }
-                other => span_bug!(self.tcx.def_span(field.did), "unimplemented field {other}"),
-            }
-        }
-
-        interp_ok(())
-    }
-
-    fn write_enum_variant(
-        &mut self,
-        place: impl Writeable<'tcx, CtfeProvenance>,
-        variant: (TyAndLayout<'tcx>, &'tcx VariantDef),
-        generics: &'tcx GenericArgs<'tcx>,
-    ) -> InterpResult<'tcx> {
-        let (variant_layout, variant_def) = variant;
-
-        for (field_idx, field_def) in
-            place.layout().ty.ty_adt_def().unwrap().non_enum_variant().fields.iter_enumerated()
-        {
-            let field_place = self.project_field(&place, field_idx)?;
-            match field_def.name {
-                sym::name => {
-                    let name_place = self.allocate_str_dedup(variant_def.name.as_str())?;
-                    let ptr = self.mplace_to_imm_ptr(&name_place, None)?;
-                    self.write_immediate(*ptr, &field_place)?
-                }
-                sym::fields => {
-                    self.write_variant_fields(field_place, &variant_def, variant_layout, generics)?
-                }
-                sym::non_exhaustive => {
-                    let is_non_exhaustive = variant_def.is_field_list_non_exhaustive();
-                    self.write_scalar(Scalar::from_bool(is_non_exhaustive), &field_place)?
-                }
-                other => span_bug!(self.tcx.def_span(field_def.did), "unimplemented field {other}"),
-            }
-        }
-        interp_ok(())
-    }
-
-    // Write fields for struct, enum variants
-    fn write_variant_fields(
-        &mut self,
-        place: impl Writeable<'tcx, CtfeProvenance>,
-        variant_def: &'tcx VariantDef,
-        variant_layout: TyAndLayout<'tcx>,
-        generics: &'tcx GenericArgs<'tcx>,
-    ) -> InterpResult<'tcx> {
-        self.allocate_fill_and_write_slice_ptr(
-            &place,
-            variant_def.fields.len() as u64,
-            |this, i, place| {
-                let field_def = &variant_def.fields[FieldIdx::from_usize(i as usize)];
-                let field_ty = field_def.ty(*this.tcx, generics).skip_norm_wip();
-                this.write_field(field_ty, place, variant_layout, Some(field_def.name), i)
-            },
-        )
+        self.allocate_fill_and_write_slice_ptr(place, num_variants, |this, i, place| {
+            let discriminant = ty
+                .discriminant_for_variant(*this.tcx, VariantIdx::from_usize(i as usize))
+                .expect("i is in range")
+                .val;
+            let discriminant = ScalarInt::try_from_uint(discriminant, discriminant_size)
+                .expect("discriminant ty fits the current value");
+            this.write_scalar(discriminant, &place)
+        })
     }
 
     pub(super) fn write_generics(
         &mut self,
         place: &impl Writeable<'tcx, CtfeProvenance>,
-        generics: &'tcx GenericArgs<'tcx>,
+        generics: GenericArgs<'tcx>,
     ) -> InterpResult<'tcx> {
         self.allocate_fill_and_write_slice_ptr(place, generics.len() as u64, |this, i, place| {
             match generics[i as usize].kind() {
@@ -272,5 +114,88 @@ impl<'tcx> InterpCx<'tcx, CompileTimeMachine<'tcx>> {
 
         self.write_discriminant(variant_idx, &place)?;
         interp_ok(())
+    }
+
+    // Copy of FnCtxt::sig_for_fn_def_coercion without safety checks
+    pub(crate) fn fn_def_to_fn_ptr_coercible(&self, fndef: Ty<'tcx>) -> bool {
+        let tcx = self.tcx();
+
+        let ty::FnDef(def_id, _) = fndef.kind() else {
+            unreachable!("`fn_def_to_fn_ptr_coercible` called with non-fndef {:?}", fndef);
+        };
+
+        // Intrinsics are not coercible to function pointers
+        if tcx.intrinsic(def_id).is_some() {
+            return false;
+        }
+
+        // functions with #[rustc_force_inline] are not codegened and cannot have an FnPtr
+        let fn_attrs = tcx.codegen_fn_attrs(def_id);
+        !matches!(fn_attrs.inline, InlineAttr::Force { .. })
+    }
+
+    pub(crate) fn get_vis_impl_item(
+        &self,
+        ty: Ty<'tcx>,
+        tag: AssocTag,
+        name: Symbol,
+    ) -> Option<(AssocItem, ty::GenericArgs<'tcx>)> {
+        let const_id = self.stack()[0].instance().def_id();
+        let tcx = self.tcx();
+
+        // generic args are going to be used below by equating `ty`
+        // with the self-type of the found impls
+        let ty::Adt(def, _) = ty.kind() else {
+            return None;
+        };
+
+        if name == sym::empty {
+            return None;
+        }
+
+        tcx.inherent_impls(def.did()).iter().find_map(move |&impl_id| {
+            let item = tcx.associated_items(impl_id).find_by_ident_and_kind(
+                tcx,
+                Ident::with_dummy_span(name),
+                tag,
+                def.did(),
+            )?;
+
+            if !item.visibility(tcx).is_accessible_from(const_id, tcx) {
+                return None;
+            }
+
+            let (infcx, param_env) = tcx.infer_ctxt().build_with_typing_env(self.typing_env());
+            let ocx = ObligationCtxt::new(&infcx);
+            let cause = ObligationCause::dummy();
+
+            let impl_args = infcx.fresh_args_for_item(DUMMY_SP, impl_id);
+
+            let impl_self_ty = tcx.type_of(impl_id).instantiate(tcx, impl_args).skip_norm_wip();
+
+            ocx.eq(&cause, param_env, impl_self_ty, ty).ok()?;
+
+            for (clause, _) in tcx.clauses_of(impl_id).instantiate(tcx, impl_args) {
+                let obligation = Obligation::new(
+                    tcx,
+                    cause.clone(),
+                    param_env,
+                    ocx.normalize(&cause, param_env, clause),
+                );
+                ocx.register_obligation(obligation);
+            }
+
+            if !ocx.try_evaluate_obligations().no_errors() {
+                return None;
+            }
+
+            let impl_args = infcx.deeply_resolve_ignoring_regions(impl_args);
+
+            if impl_args.has_infer() {
+                return None;
+            }
+
+            Some((*item, impl_args))
+        })
     }
 }

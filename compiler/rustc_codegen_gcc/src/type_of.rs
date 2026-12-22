@@ -3,21 +3,19 @@ use std::fmt::Write;
 use gccjit::{Struct, Type};
 use rustc_abi as abi;
 use rustc_abi::Primitive::*;
-use rustc_abi::{
-    BackendRepr, FieldsShape, Integer, PointeeInfo, Reg, Size, TyAbiInterface, Variants,
-};
+use rustc_abi::{BackendRepr, FieldsShape, Integer, Reg, Signedness, Variants};
 use rustc_codegen_ssa::traits::{
     BaseTypeCodegenMethods, DerivedTypeCodegenMethods, LayoutTypeCodegenMethods,
 };
-use rustc_middle::bug;
 use rustc_middle::ty::layout::{LayoutOf, TyAndLayout};
 use rustc_middle::ty::print::with_no_trimmed_paths;
 use rustc_middle::ty::{self, CoroutineArgsExt, Ty, TypeVisitableExt};
+use rustc_span::bug;
 use rustc_target::callconv::{CastTarget, FnAbi};
 
-use crate::abi::{FnAbiGcc, FnAbiGccExt, GccType};
+use crate::abi::{FnAbiGccExt, GccType};
 use crate::context::CodegenCx;
-use crate::type_::struct_fields;
+use crate::type_::{struct_attributes, struct_fields};
 
 impl<'gcc, 'tcx> CodegenCx<'gcc, 'tcx> {
     fn type_from_unsigned_integer(&self, i: Integer) -> Type<'gcc> {
@@ -64,7 +62,7 @@ fn uncached_gcc_type<'gcc, 'tcx>(
     match layout.backend_repr {
         BackendRepr::Scalar(_) => bug!("handled elsewhere"),
         BackendRepr::SimdVector { ref element, count } => {
-            let element = layout.scalar_gcc_type_at(cx, element, Size::ZERO);
+            let element = layout.scalar_gcc_type_at(cx, element);
             let element =
                 // NOTE: gcc doesn't allow pointer types in vectors.
                 if element.get_pointee().is_some() {
@@ -81,14 +79,14 @@ fn uncached_gcc_type<'gcc, 'tcx>(
                     layout.scalar_pair_element_gcc_type(cx, 0),
                     layout.scalar_pair_element_gcc_type(cx, 1),
                 ],
-                false,
+                &struct_attributes(false, Some(layout.align)),
             );
         }
         BackendRepr::Memory { .. } => {}
         BackendRepr::SimdScalableVector { .. } => todo!(),
     }
 
-    let name = match *layout.ty.kind() {
+    let name = match layout.ty.kind() {
         // FIXME(eddyb) producing readable type names for trait objects can result
         // in problematically distinct types due to HRTB and subtyping (see #47638).
         // ty::Dynamic(..) |
@@ -101,14 +99,14 @@ fn uncached_gcc_type<'gcc, 'tcx>(
             if !cx.sess().fewer_names() =>
         {
             let mut name = with_no_trimmed_paths!(layout.ty.to_string());
-            if let (&ty::Adt(def, _), &Variants::Single { index }) =
+            if let (ty::Adt(def, _), &Variants::Single { index }) =
                 (layout.ty.kind(), &layout.variants)
                 && def.is_enum()
                 && !def.variants().is_empty()
             {
                 write!(&mut name, "::{}", def.variant(index).name).unwrap();
             }
-            if let (&ty::Coroutine(_, _), &Variants::Single { index }) =
+            if let (ty::Coroutine(_, _), &Variants::Single { index }) =
                 (layout.ty.kind(), &layout.variants)
             {
                 write!(&mut name, "::{}", ty::CoroutineArgs::variant_name(index)).unwrap();
@@ -127,13 +125,14 @@ fn uncached_gcc_type<'gcc, 'tcx>(
 
     match layout.fields {
         FieldsShape::Primitive | FieldsShape::Union(_) => {
-            let fill = cx.type_padding_filler(layout.size, layout.align.abi);
+            let fill = cx.type_padding_filler(layout.size, layout.align);
             let packed = false;
+            let attributes = struct_attributes(packed, Some(layout.align));
             match name {
-                None => cx.type_struct(&[fill], packed),
+                None => cx.type_struct(&[fill], &attributes),
                 Some(ref name) => {
                     let gcc_type = cx.type_named_struct(name);
-                    cx.set_struct_body(gcc_type, &[fill], packed);
+                    cx.set_struct_body(gcc_type, &[fill], &attributes);
                     gcc_type.as_type()
                 }
             }
@@ -142,7 +141,7 @@ fn uncached_gcc_type<'gcc, 'tcx>(
         FieldsShape::Arbitrary { .. } => match name {
             None => {
                 let (gcc_fields, packed) = struct_fields(cx, layout);
-                cx.type_struct(&gcc_fields, packed)
+                cx.type_struct(&gcc_fields, &struct_attributes(packed, Some(layout.align)))
             }
             Some(ref name) => {
                 let gcc_type = cx.type_named_struct(name);
@@ -160,34 +159,27 @@ pub trait LayoutGccExt<'tcx> {
         &self,
         cx: &CodegenCx<'gcc, 'tcx>,
         scalar: &abi::Scalar,
-        offset: Size,
     ) -> Type<'gcc>;
     fn scalar_pair_element_gcc_type<'gcc>(
         &self,
         cx: &CodegenCx<'gcc, 'tcx>,
         index: usize,
     ) -> Type<'gcc>;
-    fn pointee_info_at<'gcc>(
-        &self,
-        cx: &CodegenCx<'gcc, 'tcx>,
-        offset: Size,
-    ) -> Option<PointeeInfo>;
 }
 
 impl<'tcx> LayoutGccExt<'tcx> for TyAndLayout<'tcx> {
     /// Gets the GCC type corresponding to a Rust type, i.e., `rustc_middle::ty::Ty`.
-    /// The pointee type of the pointer in `PlaceRef` is always this type.
-    /// For sized types, it is also the right LLVM type for an `alloca`
+    /// Data pointers are opaque (`void *`), so this is not their pointee type.
+    /// For sized types, it is the right GCC type for an `alloca`
     /// containing a value of that type, and most immediates (except `bool`).
     /// Unsized types, however, are represented by a "minimal unit", e.g.
-    /// `[T]` becomes `T`, while `str` and `Trait` turn into `i8` - this
-    /// is useful for indexing slices, as `&[T]`'s data pointer is `T*`.
+    /// `[T]` becomes `T`, while `str` and `Trait` turn into `i8`; this
+    /// is useful for indexing slices. The data pointer of `&[T]` is `void *`.
     /// If the type is an unsized struct, the regular layout is generated,
     /// with the innermost trailing unsized field using the "minimal unit"
     /// of that field's type - this is useful for taking the address of
     /// that field and ensuring the struct has the right alignment.
     fn gcc_type<'gcc>(&self, cx: &CodegenCx<'gcc, 'tcx>) -> Type<'gcc> {
-        use rustc_middle::ty::layout::FnAbiOf;
         // This must produce the same result for `repr(transparent)` wrappers as for the inner type!
         // In other words, this should generally not look at the type at all, but only at the
         // layout.
@@ -197,14 +189,7 @@ impl<'tcx> LayoutGccExt<'tcx> for TyAndLayout<'tcx> {
             if let Some(&ty) = cx.scalar_types.borrow().get(&self.ty) {
                 return ty;
             }
-            let ty = match *self.ty.kind() {
-                // NOTE: we cannot remove this match like in the LLVM codegen because the call
-                // to fn_ptr_backend_type handle the on-stack attribute.
-                // FIXME(antoyo): find a less hackish way to handle the on-stack attribute.
-                ty::FnPtr(sig_tys, hdr) => cx
-                    .fn_ptr_backend_type(cx.fn_abi_of_fn_ptr(sig_tys.with(hdr), ty::List::empty())),
-                _ => self.scalar_gcc_type_at(cx, scalar, Size::ZERO),
-            };
+            let ty = self.scalar_gcc_type_at(cx, scalar);
             cx.scalar_types.borrow_mut().insert(self.ty, ty);
             return ty;
         }
@@ -240,7 +225,11 @@ impl<'tcx> LayoutGccExt<'tcx> for TyAndLayout<'tcx> {
 
         if let Some((deferred_ty, layout)) = defer {
             let (fields, packed) = struct_fields(cx, layout);
-            cx.set_struct_body(deferred_ty, &fields, packed);
+            cx.set_struct_body(
+                deferred_ty,
+                &fields,
+                &struct_attributes(packed, Some(layout.align)),
+            );
         }
 
         ty
@@ -259,23 +248,15 @@ impl<'tcx> LayoutGccExt<'tcx> for TyAndLayout<'tcx> {
         &self,
         cx: &CodegenCx<'gcc, 'tcx>,
         scalar: &abi::Scalar,
-        offset: Size,
     ) -> Type<'gcc> {
         match scalar.primitive() {
-            Int(i, true) => cx.type_from_integer(i),
-            Int(i, false) => cx.type_from_unsigned_integer(i),
+            Bool => cx.type_u8(),
+            Int(i, Signedness::Signed) => cx.type_from_integer(i),
+            Int(i, Signedness::Unsigned) => cx.type_from_unsigned_integer(i),
             Float(f) => cx.type_from_float(f),
-            Pointer(address_space) => {
-                // If we know the alignment, pick something better than i8.
-                let pointee = if let Some(pointee) = self.pointee_info_at(cx, offset)
-                    && pointee.align > rustc_abi::Align::ONE
-                {
-                    cx.type_pointee_for_align(pointee.align)
-                } else {
-                    cx.type_i8()
-                };
-                cx.type_ptr_to_ext(pointee, address_space)
-            }
+            // Data pointers are opaque, like LLVM's `ptr`: a typed pointee would have to match the
+            // C/C++ declaration of the same function exactly, or GCC's LTO reports a type mismatch.
+            Pointer(address_space) => cx.type_ptr_ext(address_space),
         }
     }
 
@@ -287,8 +268,8 @@ impl<'tcx> LayoutGccExt<'tcx> for TyAndLayout<'tcx> {
         // This must produce the same result for `repr(transparent)` wrappers as for the inner type!
         // In other words, this should generally not look at the type at all, but only at the
         // layout.
-        let (a, b, b_offset) = match self.backend_repr {
-            BackendRepr::ScalarPair { ref a, ref b, b_offset } => (a, b, b_offset),
+        let (a, b) = match self.backend_repr {
+            BackendRepr::ScalarPair { ref a, ref b, .. } => (a, b),
             _ => bug!("TyAndLayout::scalar_pair_element_llty({:?}): not applicable", self),
         };
         let scalar = [a, b][index];
@@ -304,19 +285,7 @@ impl<'tcx> LayoutGccExt<'tcx> for TyAndLayout<'tcx> {
             return cx.type_i1();
         }
 
-        let offset = if index == 0 { Size::ZERO } else { b_offset };
-        self.scalar_gcc_type_at(cx, scalar, offset)
-    }
-
-    fn pointee_info_at<'a>(&self, cx: &CodegenCx<'a, 'tcx>, offset: Size) -> Option<PointeeInfo> {
-        if let Some(&pointee) = cx.pointee_infos.borrow().get(&(self.ty, offset)) {
-            return pointee;
-        }
-
-        let result = Ty::ty_and_layout_pointee_info_at(*self, cx, offset);
-
-        cx.pointee_infos.borrow_mut().insert((self.ty, offset), result);
-        result
+        self.scalar_gcc_type_at(cx, scalar)
     }
 }
 
@@ -346,13 +315,12 @@ impl<'gcc, 'tcx> LayoutTypeCodegenMethods<'tcx> for CodegenCx<'gcc, 'tcx> {
         fn_abi.ptr_to_gcc_type(self)
     }
 
-    fn reg_backend_type(&self, _ty: &Reg) -> Type<'gcc> {
-        unimplemented!();
+    fn reg_backend_type(&self, ty: &Reg) -> Type<'gcc> {
+        ty.gcc_type(self)
     }
 
     fn fn_decl_backend_type(&self, fn_abi: &FnAbi<'tcx, Ty<'tcx>>) -> Type<'gcc> {
-        // FIXME(antoyo): Should we do something with `FnAbiGcc::fn_attributes`?
-        let FnAbiGcc { return_type, arguments_type, is_c_variadic, .. } = fn_abi.gcc_type(self);
-        self.context.new_function_pointer_type(None, return_type, &arguments_type, is_c_variadic)
+        // Call sites cast the callee to this type, so it must carry the indirect-return flag too.
+        fn_abi.ptr_to_gcc_type(self)
     }
 }

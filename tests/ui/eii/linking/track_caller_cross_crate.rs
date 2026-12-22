@@ -2,8 +2,6 @@
 //@ check-run-results
 //@ aux-build: track_caller_cross_other_crate.rs
 //@ compile-flags: -O
-//@ ignore-backends: gcc
-//@ ignore-windows
 // Tests that `#[track_caller]` on an EII declaration in one crate is derived
 // onto an explicit implementation in another crate.
 

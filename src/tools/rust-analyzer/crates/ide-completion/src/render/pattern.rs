@@ -48,8 +48,7 @@ pub(crate) fn render_variant_pat(
     pattern_ctx: &PatternContext,
     path_ctx: Option<&PathCompletionCtx<'_>>,
     variant: hir::EnumVariant,
-    local_name: Option<Name>,
-    path: Option<&hir::ModPath>,
+    path: &hir::ModPath,
 ) -> Option<CompletionItem> {
     let _p = tracing::info_span!("render_variant_pat").entered();
 
@@ -57,20 +56,10 @@ pub(crate) fn render_variant_pat(
     let (visible_fields, fields_omitted) = visible_fields(ctx.completion, &fields, variant)?;
     let enum_ty = variant.parent_enum(ctx.db()).ty(ctx.db());
 
-    let (name, escaped_name) = match path {
-        Some(path) => (
-            path.display_verbatim(ctx.db()).to_smolstr(),
-            path.display(ctx.db(), ctx.completion.edition).to_smolstr(),
-        ),
-        None => {
-            let name = local_name.unwrap_or_else(|| variant.name(ctx.db()));
-
-            (
-                name.as_str().to_smolstr(),
-                name.display(ctx.db(), ctx.completion.edition).to_smolstr(),
-            )
-        }
-    };
+    let (name, escaped_name) = (
+        path.display_verbatim(ctx.db()).to_smolstr(),
+        path.display(ctx.db(), ctx.completion.edition).to_smolstr(),
+    );
 
     let (label, lookup, pat) = match path_ctx {
         Some(PathCompletionCtx { has_call_parens: true, .. }) => {
@@ -125,7 +114,7 @@ fn build_completion<'db>(
         label,
         ctx.completion.edition,
     );
-    item.set_documentation(ctx.docs(def))
+    item.set_documentation(def.docs(ctx.db()))
         .set_deprecated(
             ctx.is_deprecated(def, None /* the two current `def` arguments to this function, `Struct` and `EnumVariant`, both can't be assoc items */),
         )
@@ -203,7 +192,7 @@ fn render_record_as_pat(
         None => {
             format!(
                 "{name} {{ {}{} }}",
-                fields.map(|field| field.name(db).display_no_db(edition).to_smolstr()).format(", "),
+                fields.map(|field| field.name(db).display(db, edition).to_smolstr()).format(", "),
                 if fields_omitted { ", .." } else { "" },
                 name = name
             )

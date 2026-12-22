@@ -11,11 +11,11 @@ mod probe;
 
 use either::Either;
 use hir_expand::name::Name;
-use salsa::Update;
+use salsa::SalsaValue;
 use span::Edition;
 use tracing::{debug, instrument};
 
-use base_db::{Crate, salsa::update_fallback_db};
+use base_db::Crate;
 use hir_def::{
     AssocItemId, BlockIdLt, BuiltinDeriveImplId, ConstId, FunctionId, GenericParamId, HasModule,
     ImplId, ItemContainerId, ModuleId, TraitId,
@@ -31,9 +31,10 @@ use hir_def::{
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use rustc_type_ir::{
-    TypeVisitableExt, VisitorResult,
+    TypeFoldable, TypeVisitableExt, VisitorResult,
     fast_reject::{TreatParams, simplify_type},
     inherent::{BoundExistentialPredicates, IntoKind},
+    try_visit,
 };
 use stdx::impl_from;
 use triomphe::Arc;
@@ -48,13 +49,13 @@ use crate::{
         SimplifiedType, SolverDefId, TraitRef, Ty, TyKind, TypingMode, Unnormalized,
         infer::{
             BoundRegionConversionTime, DbInternerInferExt, InferCtxt, InferOk,
+            resolve::ReplaceInferWithError,
             select::ImplSource,
             traits::{Obligation, ObligationCause, PredicateObligations},
         },
         obligation_ctxt::ObligationCtxt,
         util::clauses_as_obligations,
     },
-    ret,
     traits::ParamEnvAndCrate,
 };
 
@@ -73,7 +74,7 @@ pub struct MethodResolutionContext<'a, 'db> {
     pub receiver_span: Span,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, salsa::Update)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, salsa::SalsaValue)]
 pub enum CandidateId {
     FunctionId(FunctionId),
     ConstId(ConstId),
@@ -449,10 +450,7 @@ pub(crate) fn lookup_impl_method_query<'db>(
 
     (
         impl_fn,
-        GenericArgs::new_from_iter(
-            interner,
-            impl_subst.iter().chain(fn_subst.iter().skip(trait_params)),
-        ),
+        GenericArgs::new_from_iter(impl_subst.iter().chain(fn_subst.iter().skip(trait_params))),
     )
 }
 
@@ -510,8 +508,15 @@ pub(crate) fn find_matching_impl<'db>(
         return None;
     }
 
+    // Selection may leave region inference variables unresolved; replace them before they escape
+    // this inference context.
+    //
+    // FIXME: decide whether inferred regions should be replaced with error or erased.
     match impl_source {
-        ImplSource::UserDefined(impl_source) => Some((impl_source.impl_def_id, impl_source.args)),
+        ImplSource::UserDefined(impl_source) => Some((
+            impl_source.impl_def_id,
+            impl_source.args.fold_with(&mut ReplaceInferWithError::new(infcx.interner)),
+        )),
         ImplSource::Param(_) | ImplSource::Builtin(..) => None,
     }
 }
@@ -558,9 +563,12 @@ pub fn simplified_type_module(db: &dyn HirDatabase, ty: &SimplifiedType<'_>) -> 
     }
 }
 
-#[derive(Debug, PartialEq, Eq, Update)]
+#[derive(Debug, PartialEq, Eq, SalsaValue)]
 pub struct InherentImpls<'db> {
-    #[update(bounds(SolverDefId<'db>: Update), unsafe(with(update_fallback_db::<'db, _>)))]
+    // SAFETY: necessary due to `SimplifiedType<'db>`.
+    // It's safe to retain, as it only contains `SolverDefId<'db>` (which is `SalsaValue`),
+    // and no `&'db` references.
+    #[salsa_value(unsafe(prove(SolverDefId<'db>: SalsaValue)))]
     map: FxHashMap<SimplifiedType<'db>, Box<[ImplId]>>,
 }
 
@@ -644,9 +652,12 @@ impl<'db> InherentImpls<'db> {
     }
 }
 
-#[derive(Debug, PartialEq, Update)]
+#[derive(Debug, PartialEq, SalsaValue)]
 struct OneTraitImpls<'db> {
-    #[update(bounds(SolverDefId<'db>: Update), unsafe(with(update_fallback_db::<'db, _>)))]
+    // SAFETY: necessary due to `SimplifiedType<'db>`.
+    // It's safe to retain, as it only contains `SolverDefId<'db>` (which is `SalsaValue`),
+    // and no `&'db` references.
+    #[salsa_value(unsafe(prove(SolverDefId<'db>: SalsaValue)))]
     non_blanket_impls: FxHashMap<SimplifiedType<'db>, (Box<[ImplId]>, Box<[BuiltinDeriveImplId]>)>,
     blanket_impls: Box<[ImplId]>,
 }
@@ -672,7 +683,7 @@ impl<'db> OneTraitImplsBuilder<'db> {
     }
 }
 
-#[derive(Debug, PartialEq, Update)]
+#[derive(Debug, PartialEq, SalsaValue)]
 pub struct TraitImpls<'db> {
     map: FxHashMap<TraitId, OneTraitImpls<'db>>,
 }
@@ -700,13 +711,42 @@ impl<'db> TraitImpls<'db> {
         if result.map.is_empty() { None } else { Some(Box::new(result)) }
     }
 
-    #[salsa::tracked(returns(deref))]
-    pub fn for_crate_and_deps(db: &'db dyn HirDatabase, krate: Crate) -> Box<[Arc<Self>]> {
-        krate.transitive_deps(db).iter().map(|&dep| Self::for_crate(db, dep).clone()).collect()
+    #[salsa::tracked(returns(ref))]
+    fn for_crate_and_deps(
+        db: &'db dyn HirDatabase,
+        krate: Crate,
+    ) -> (Box<[Arc<Self>]>, FxHashMap<TraitId, Box<[u32]>>) {
+        let mut crates_by_trait = FxHashMap::<_, Vec<_>>::default();
+        let impls = krate
+            .transitive_deps(db)
+            .into_iter()
+            .enumerate()
+            .map(|(index, dep)| {
+                let impls = Self::for_crate(db, dep);
+                let index = u32::try_from(index).unwrap();
+                for &trait_ in impls.map.keys() {
+                    crates_by_trait.entry(trait_).or_default().push(index);
+                }
+                impls.clone()
+            })
+            .collect();
+        let crates_by_trait =
+            crates_by_trait.into_iter().map(|(id, indices)| (id, indices.into_boxed_slice()));
+        (impls, crates_by_trait.collect())
     }
 }
 
 impl<'db> TraitImpls<'db> {
+    pub(crate) fn for_crate_and_deps_for_trait(
+        db: &'db dyn HirDatabase,
+        krate: Crate,
+        trait_: TraitId,
+    ) -> impl Iterator<Item = &'db Self> + Clone {
+        let (impls, crates_by_trait) = Self::for_crate_and_deps(db, krate);
+        let indices = crates_by_trait.get(&trait_).map(Box::as_ref).unwrap_or_default();
+        indices.iter().map(|&index| impls[index as usize].as_ref())
+    }
+
     fn collect_def_map(db: &'db dyn HirDatabase, def_map: &DefMap) -> Self {
         let lang_items = hir_def::lang_item::lang_items(db, def_map.krate());
         let mut map = FxHashMap::default();
@@ -836,33 +876,34 @@ impl<'db> TraitImpls<'db> {
         }
     }
 
-    pub fn for_each_crate_and_block<R: VisitorResult>(
+    pub(crate) fn for_each_blanket_impl<R: VisitorResult, I: Iterator<Item = &'db Self>>(
         db: &'db dyn HirDatabase,
-        krate: Crate,
+        trait_: TraitId,
         block: Option<BlockIdLt<'db>>,
-        for_each: &mut dyn FnMut(&TraitImpls<'db>) -> R,
+        in_self_and_deps: impl FnOnce() -> I,
+        mut for_each: impl FnMut(ImplId) -> R,
     ) -> R {
         let blocks = std::iter::successors(block, |block| block.module(db).block(db));
-        for impl_ in blocks.filter_map(|block| Self::for_block(db, block)) {
-            ret!(for_each(impl_));
-        }
-        for impl_ in Self::for_crate_and_deps(db, krate) {
-            ret!(for_each(impl_));
+        let impls = blocks
+            .filter_map(|block| Self::for_block(db, block))
+            .chain(std::iter::once_with(in_self_and_deps).flatten());
+        for impls in impls {
+            for &impl_ in impls.blanket_impls(trait_) {
+                try_visit!(for_each(impl_));
+            }
         }
         R::output()
     }
 
-    /// Like [`Self::for_each_crate_and_block()`], but takes in account two blocks, one for a trait and one for a self type.
-    pub fn for_each_crate_and_block_trait_and_type<R: VisitorResult>(
+    pub(crate) fn for_each_crate_and_block_trait_and_type<R: VisitorResult>(
         db: &'db dyn HirDatabase,
-        krate: Crate,
+        in_self_and_deps: impl Iterator<Item = &'db Self>,
         type_block: Option<BlockIdLt<'db>>,
         trait_block: Option<BlockIdLt<'db>>,
         for_each: &mut dyn FnMut(&TraitImpls<'db>) -> R,
     ) -> R {
-        let in_self_and_deps = TraitImpls::for_crate_and_deps(db, krate);
         for impl_ in in_self_and_deps {
-            ret!(for_each(impl_));
+            try_visit!(for_each(impl_));
         }
 
         // We must not provide duplicate impls to the solver. Therefore we work with the following strategy:
@@ -885,14 +926,14 @@ impl<'db> TraitImpls<'db> {
             for impl_ in
                 blocks_iter(trait_block).filter_map(|block| TraitImpls::for_block(db, block))
             {
-                ret!(for_each(impl_));
+                try_visit!(for_each(impl_));
             }
         } else {
             for impl_ in for_each_block(trait_block, type_block) {
-                ret!(for_each(impl_));
+                try_visit!(for_each(impl_));
             }
             for impl_ in for_each_block(type_block, trait_block) {
-                ret!(for_each(impl_));
+                try_visit!(for_each(impl_));
             }
         }
         R::output()

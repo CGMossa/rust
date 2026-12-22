@@ -24,10 +24,12 @@ mod arch;
 
 // This module needs to be public because the `is_{arch}_feature_detected!`
 // macros expand calls to items within it in user crates.
-#[doc(hidden)]
 #[unstable(feature = "stdarch_internal", issue = "none")]
 pub use self::arch::__is_feature_detected;
 pub(crate) use self::arch::Feature;
+#[doc(hidden)]
+#[unstable(feature = "stdarch_internal", issue = "none")]
+pub use self::cache::LocalCache;
 
 mod bit;
 mod cache;
@@ -90,6 +92,13 @@ fn check_for(x: Feature) -> bool {
     cache::test(x as u32)
 }
 
+/// Performs run-time feature detection using a `LocalCache`.
+#[inline]
+#[allow(dead_code)]
+fn check_for_cached(cache: &mut LocalCache, x: Feature) -> bool {
+    cache.test(x as u32)
+}
+
 /// Returns an `Iterator<Item=(&'static str, bool)>` where
 /// `Item.0` is the feature name, and `Item.1` is a `bool` which
 /// is `true` if the feature is supported by the host and `false` otherwise.
@@ -111,15 +120,11 @@ pub fn features() -> impl Iterator<Item = (&'static str, bool)> {
             target_arch = "loongarch32",
             target_arch = "loongarch64",
             target_arch = "s390x",
-        ) => {
-            (0_u8..Feature::_last as u8).map(|discriminant: u8| {
-                #[allow(bindings_with_variant_name)] // RISC-V has Feature::f
-                let f: Feature = unsafe { core::mem::transmute(discriminant) };
-                let name: &'static str = f.to_str();
-                let enabled: bool = check_for(f);
-                (name, enabled)
-            })
-        }
+        ) => Feature::ALL.iter().copied().map(|feat| {
+            let name: &'static str = feat.to_str();
+            let enabled: bool = check_for(feat);
+            (name, enabled)
+        }),
         _ => None.into_iter(),
     }
 }

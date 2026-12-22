@@ -14,7 +14,7 @@
 //! let output = Command::new("echo")
 //!     .arg("Hello world")
 //!     .output()
-//!     .expect("Failed to execute command");
+//!     .expect("echo command should execute successfully");
 //!
 //! assert_eq!(b"Hello world\n", output.stdout.as_slice());
 //! ```
@@ -23,6 +23,18 @@
 //! to spawn a process. In particular, [`output`] spawns the child process and
 //! waits until the process terminates, while [`spawn`] will return a [`Child`]
 //! that represents the spawned child process.
+//!
+//! Spawning a command may return an error if:
+//! - The command does not exist, or is not in the platform-specific PATH search list.
+//! - A platform-specific limit on memory, number of processes, or number of threads is reached.
+//! - The current process doesn't have enough permissions to spawn the command.
+//! - A dynamic library required by the command could not be found.
+//!
+//! This list is not exhaustive. Other errors may occur depending on the platform.
+//!
+//! Note that the function will error only while attempting to spawn the child. If the child is
+//! successfully spawned, any error that happens afterwards will be reported through
+//! its [`ExitStatus`].
 //!
 //! # Handling I/O
 //!
@@ -41,20 +53,20 @@
 //!     .arg("Oh no, a tpyo!")
 //!     .stdout(Stdio::piped())
 //!     .spawn()
-//!     .expect("Failed to start echo process");
+//!     .expect("echo command should start");
 //!
 //! // Note that `echo_child` is moved here, but we won't be needing
 //! // `echo_child` anymore
-//! let echo_out = echo_child.stdout.expect("Failed to open echo stdout");
+//! let echo_out = echo_child.stdout.expect("child stdout should open");
 //!
 //! let mut sed_child = Command::new("sed")
 //!     .arg("s/tpyo/typo/")
 //!     .stdin(Stdio::from(echo_out))
 //!     .stdout(Stdio::piped())
 //!     .spawn()
-//!     .expect("Failed to start sed process");
+//!     .expect("sed command should start");
 //!
-//! let output = sed_child.wait_with_output().expect("Failed to wait on sed");
+//! let output = sed_child.wait_with_output().expect("wait_with_output on sed should succeed");
 //! assert_eq!(b"Oh no, a typo!\n", output.stdout.as_slice());
 //! ```
 //!
@@ -69,21 +81,21 @@
 //!     .stdin(Stdio::piped())
 //!     .stdout(Stdio::piped())
 //!     .spawn()
-//!     .expect("failed to execute child");
+//!     .expect("child should start");
 //!
 //! // If the child process fills its stdout buffer, it may end up
 //! // waiting until the parent reads the stdout, and not be able to
 //! // read stdin in the meantime, causing a deadlock.
 //! // Writing from another thread ensures that stdout is being read
 //! // at the same time, avoiding the problem.
-//! let mut stdin = child.stdin.take().expect("failed to get stdin");
+//! let mut stdin = child.stdin.take().expect("stdin should be able to be retrieved");
 //! std::thread::spawn(move || {
-//!     stdin.write_all(b"test").expect("failed to write to stdin");
+//!     stdin.write_all(b"test").expect("writing to stdin should succeed");
 //! });
 //!
 //! let output = child
 //!     .wait_with_output()
-//!     .expect("failed to wait on child");
+//!     .expect("wait_with_output on child should succeed");
 //!
 //! assert_eq!(b"test", output.stdout.as_slice());
 //! ```
@@ -157,11 +169,13 @@
         target_os = "xous",
         target_os = "trusty",
         target_os = "hermit",
+        target_os = "l4re",
     ))
 ))]
 mod tests;
 
-use crate::convert::Infallible;
+use core::intrinsics;
+
 use crate::ffi::OsStr;
 use crate::io::prelude::*;
 use crate::io::{self, BorrowedCursor, IoSlice, IoSliceMut};
@@ -206,9 +220,9 @@ use crate::{fmt, format_args_nl, fs, str};
 /// let mut child = Command::new("/bin/cat")
 ///     .arg("file.txt")
 ///     .spawn()
-///     .expect("failed to execute child");
+///     .expect("child should spawn");
 ///
-/// let ecode = child.wait().expect("failed to wait on child");
+/// let ecode = child.wait().expect("child should be running");
 ///
 /// assert!(ecode.success());
 /// ```
@@ -223,7 +237,7 @@ pub struct Child {
     /// has been captured. You might find it helpful to do
     ///
     /// ```ignore (incomplete)
-    /// let stdin = child.stdin.take().expect("handle present");
+    /// let stdin = child.stdin.take().expect("handle should be present");
     /// ```
     ///
     /// to avoid partially moving the `child` and thus blocking yourself from calling
@@ -235,7 +249,7 @@ pub struct Child {
     /// has been captured. You might find it helpful to do
     ///
     /// ```ignore (incomplete)
-    /// let stdout = child.stdout.take().expect("handle present");
+    /// let stdout = child.stdout.take().expect("handle should be present");
     /// ```
     ///
     /// to avoid partially moving the `child` and thus blocking yourself from calling
@@ -247,7 +261,7 @@ pub struct Child {
     /// has been captured. You might find it helpful to do
     ///
     /// ```ignore (incomplete)
-    /// let stderr = child.stderr.take().expect("handle present");
+    /// let stderr = child.stderr.take().expect("handle should be present");
     /// ```
     ///
     /// to avoid partially moving the `child` and thus blocking yourself from calling
@@ -332,7 +346,7 @@ impl Write for ChildStdin {
     }
 
     fn is_write_vectored(&self) -> bool {
-        io::Write::is_write_vectored(&&*self)
+        io::Write::is_write_vectored(&self)
     }
 
     #[inline]
@@ -536,20 +550,20 @@ impl fmt::Debug for ChildStderr {
 /// to be changed (for example, by adding arguments) prior to spawning:
 ///
 /// ```
-/// # if cfg!(not(all(target_vendor = "apple", not(target_os = "macos")))) {
+/// # if cfg!(all(not(all(target_vendor = "apple", not(target_os = "macos"))), not(skip_unsupported_miri_tests))) {
 /// use std::process::Command;
 ///
 /// let output = if cfg!(target_os = "windows") {
 ///     Command::new("cmd")
 ///         .args(["/C", "echo hello"])
 ///         .output()
-///         .expect("failed to execute process")
+///         .expect("process should execute successfully")
 /// } else {
 ///     Command::new("sh")
 ///         .arg("-c")
 ///         .arg("echo hello")
 ///         .output()
-///         .expect("failed to execute process")
+///         .expect("process should execute successfully")
 /// };
 ///
 /// let hello = output.stdout;
@@ -564,8 +578,8 @@ impl fmt::Debug for ChildStderr {
 ///
 /// let mut echo_hello = Command::new("sh");
 /// echo_hello.arg("-c").arg("echo hello");
-/// let hello_1 = echo_hello.output().expect("failed to execute process");
-/// let hello_2 = echo_hello.output().expect("failed to execute process");
+/// let hello_1 = echo_hello.output().expect("process should execute successfully");
+/// let hello_2 = echo_hello.output().expect("process should execute successfully");
 /// ```
 ///
 /// Similarly, you can call builder methods after spawning a process and then
@@ -577,7 +591,7 @@ impl fmt::Debug for ChildStderr {
 /// let mut list_dir = Command::new("ls");
 ///
 /// // Execute `ls` in the current directory of the program.
-/// list_dir.status().expect("process failed to execute");
+/// list_dir.status().expect("process should execute successfully");
 ///
 /// println!();
 ///
@@ -585,7 +599,7 @@ impl fmt::Debug for ChildStderr {
 /// list_dir.current_dir("/");
 ///
 /// // And then execute `ls` again but in the root directory.
-/// list_dir.status().expect("process failed to execute");
+/// list_dir.status().expect("process should execute successfully");
 /// ```
 #[stable(feature = "process", since = "1.0.0")]
 #[cfg_attr(not(test), rustc_diagnostic_item = "Command")]
@@ -609,7 +623,9 @@ impl Command {
     /// Builder methods are provided to change these defaults and
     /// otherwise configure the process.
     ///
-    /// If `program` is not an absolute path, the `PATH` environment variable
+    /// If `program` contains a path separator, it is interpreted either as an absolute
+    /// path or as a relative path starting from the current working directory.
+    /// If `program` does not contain a path separator, the `PATH` environment variable
     /// will be searched in an OS-defined way.
     ///
     /// # Platform-specific behavior
@@ -632,7 +648,7 @@ impl Command {
     ///
     /// On Windows, Rust resolves the executable path before spawning, rather
     /// than passing the name to `CreateProcessW` for resolution. When
-    /// `program` is not an absolute path, the following locations are searched
+    /// `program` does not contain a path separator, the following locations are searched
     /// in order:
     ///
     /// 1. The child's `PATH`, if explicitly set via [`env`].
@@ -661,7 +677,7 @@ impl Command {
     ///
     /// Command::new("sh")
     ///     .spawn()
-    ///     .expect("sh command failed to start");
+    ///     .expect("sh command should start");
     /// ```
     ///
     /// # Caveats
@@ -677,7 +693,7 @@ impl Command {
     /// Command::new("ls")
     ///     .arg("-l") // arg passed separately
     ///     .spawn()
-    ///     .expect("ls command failed to start");
+    ///     .expect("ls command should start");
     /// ```
     ///
     /// [`arg`]: Self::arg
@@ -743,7 +759,7 @@ impl Command {
     ///     .arg("-l")
     ///     .arg("-a")
     ///     .spawn()
-    ///     .expect("ls command failed to start");
+    ///     .expect("ls command should start");
     /// ```
     #[stable(feature = "process", since = "1.0.0")]
     pub fn arg<S: AsRef<OsStr>>(&mut self, arg: S) -> &mut Command {
@@ -789,7 +805,7 @@ impl Command {
     /// Command::new("ls")
     ///     .args(["-l", "-a"])
     ///     .spawn()
-    ///     .expect("ls command failed to start");
+    ///     .expect("ls command should start");
     /// ```
     #[stable(feature = "process", since = "1.0.0")]
     pub fn args<I, S>(&mut self, args: I) -> &mut Command
@@ -825,7 +841,7 @@ impl Command {
     /// Command::new("ls")
     ///     .env("PATH", "/bin")
     ///     .spawn()
-    ///     .expect("ls command failed to start");
+    ///     .expect("ls command should start");
     /// ```
     #[stable(feature = "process", since = "1.0.0")]
     pub fn env<K, V>(&mut self, key: K, val: V) -> &mut Command
@@ -869,7 +885,7 @@ impl Command {
     ///     .env_clear()
     ///     .envs(&filtered_env)
     ///     .spawn()
-    ///     .expect("printenv failed to start");
+    ///     .expect("printenv command should start");
     /// ```
     #[stable(feature = "command_envs", since = "1.19.0")]
     pub fn envs<I, K, V>(&mut self, vars: I) -> &mut Command
@@ -967,7 +983,7 @@ impl Command {
     /// Command::new("ls")
     ///     .current_dir("/bin")
     ///     .spawn()
-    ///     .expect("ls command failed to start");
+    ///     .expect("ls command should start");
     /// ```
     ///
     /// [`canonicalize`]: crate::fs::canonicalize
@@ -996,7 +1012,7 @@ impl Command {
     /// Command::new("ls")
     ///     .stdin(Stdio::null())
     ///     .spawn()
-    ///     .expect("ls command failed to start");
+    ///     .expect("ls command should start");
     /// ```
     #[stable(feature = "process", since = "1.0.0")]
     pub fn stdin<T: Into<Stdio>>(&mut self, cfg: T) -> &mut Command {
@@ -1023,7 +1039,7 @@ impl Command {
     /// Command::new("ls")
     ///     .stdout(Stdio::null())
     ///     .spawn()
-    ///     .expect("ls command failed to start");
+    ///     .expect("ls command should start");
     /// ```
     #[stable(feature = "process", since = "1.0.0")]
     pub fn stdout<T: Into<Stdio>>(&mut self, cfg: T) -> &mut Command {
@@ -1050,7 +1066,7 @@ impl Command {
     /// Command::new("ls")
     ///     .stderr(Stdio::null())
     ///     .spawn()
-    ///     .expect("ls command failed to start");
+    ///     .expect("ls command should start");
     /// ```
     #[stable(feature = "process", since = "1.0.0")]
     pub fn stderr<T: Into<Stdio>>(&mut self, cfg: T) -> &mut Command {
@@ -1089,7 +1105,7 @@ impl Command {
     ///
     /// Command::new("ls")
     ///     .spawn()
-    ///     .expect("ls command failed to start");
+    ///     .expect("ls command should start");
     /// ```
     #[stable(feature = "process", since = "1.0.0")]
     pub fn spawn(&mut self) -> io::Result<Child> {
@@ -1166,7 +1182,7 @@ impl Command {
     /// let status = Command::new("/bin/cat")
     ///     .arg("file.txt")
     ///     .status()
-    ///     .expect("failed to execute process");
+    ///     .expect("process should execute successfully");
     ///
     /// println!("process finished with: {status}");
     ///
@@ -1174,10 +1190,7 @@ impl Command {
     /// ```
     #[stable(feature = "process", since = "1.0.0")]
     pub fn status(&mut self) -> io::Result<ExitStatus> {
-        self.inner
-            .spawn(imp::Stdio::Inherit, true)
-            .map(Child::from_inner)
-            .and_then(|mut p| p.wait())
+        imp::status(&mut self.inner).map(ExitStatus)
     }
 
     /// Returns the path to the program that was given to [`Command::new`].
@@ -1238,6 +1251,7 @@ impl Command {
     /// # Examples
     ///
     /// ```
+    /// # if cfg!(all(windows, skip_unsupported_miri_tests)) { return; }
     /// use std::ffi::OsStr;
     /// use std::process::Command;
     ///
@@ -1272,6 +1286,7 @@ impl Command {
     ///
     /// ```
     /// #![feature(command_resolved_envs)]
+    /// # if cfg!(all(windows, skip_unsupported_miri_tests)) { return; }
     /// use std::process::Command;
     /// use std::ffi::{OsString, OsStr};
     /// use std::env;
@@ -1339,8 +1354,8 @@ impl Command {
 #[stable(feature = "rust1", since = "1.0.0")]
 impl fmt::Debug for Command {
     /// Format the program and arguments of a Command for display. Any
-    /// non-utf8 data is lossily converted using the utf8 replacement
-    /// character.
+    /// non-utf8 data is either escaped or lossily converted using the
+    /// [utf8 replacement character].
     ///
     /// The default format approximates a shell invocation of the program along with its
     /// arguments. It does not include most of the other command properties. The output is not guaranteed to work
@@ -1350,6 +1365,7 @@ impl fmt::Debug for Command {
     /// Note that the debug implementation is platform-specific.
     ///
     /// [the alternate syntax]: fmt#sign0
+    /// [utf8 replacement character]: char::REPLACEMENT_CHARACTER
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.inner.fmt(f)
     }
@@ -1497,7 +1513,7 @@ impl Output {
     /// ```
     /// # #![allow(unused_features)]
     /// #![feature(exit_status_error)]
-    /// # #[cfg(all(unix, not(target_os = "android"), not(all(target_vendor = "apple", not(target_os = "macos")))))] {
+    /// # #[cfg(all(unix, not(target_os = "android"), not(all(target_vendor = "apple", not(target_os = "macos"))), not(skip_unsupported_miri_tests)))] {
     /// use std::process::Command;
     /// assert!(Command::new("false").output().unwrap().exit_ok().is_err());
     /// # }
@@ -1557,7 +1573,7 @@ impl Stdio {
     ///     .arg("Hello, world!")
     ///     .stdout(Stdio::piped())
     ///     .output()
-    ///     .expect("Failed to execute command");
+    ///     .expect("process should execute successfully");
     ///
     /// assert_eq!(String::from_utf8_lossy(&output.stdout), "Hello, world!\n");
     /// // Nothing echoed to console
@@ -1573,14 +1589,14 @@ impl Stdio {
     ///     .stdin(Stdio::piped())
     ///     .stdout(Stdio::piped())
     ///     .spawn()
-    ///     .expect("Failed to spawn child process");
+    ///     .expect("rev command should start");
     ///
-    /// let mut stdin = child.stdin.take().expect("Failed to open stdin");
+    /// let mut stdin = child.stdin.take().expect("child stdin should be retrievable");
     /// std::thread::spawn(move || {
-    ///     stdin.write_all("Hello, world!".as_bytes()).expect("Failed to write to stdin");
+    ///     stdin.write_all("Hello, world!".as_bytes()).expect("writing to child stdin should succeed");
     /// });
     ///
-    /// let output = child.wait_with_output().expect("Failed to read stdout");
+    /// let output = child.wait_with_output().expect("child stdout should be able to be read");
     /// assert_eq!(String::from_utf8_lossy(&output.stdout), "!dlrow ,olleH");
     /// ```
     ///
@@ -1609,7 +1625,7 @@ impl Stdio {
     ///     .arg("Hello, world!")
     ///     .stdout(Stdio::inherit())
     ///     .output()
-    ///     .expect("Failed to execute command");
+    ///     .expect("process should execute successfully");
     ///
     /// assert_eq!(String::from_utf8_lossy(&output.stdout), "");
     /// // "Hello, world!" echoed to console
@@ -1650,7 +1666,7 @@ impl Stdio {
     ///     .arg("Hello, world!")
     ///     .stdout(Stdio::null())
     ///     .output()
-    ///     .expect("Failed to execute command");
+    ///     .expect("process should execute successfully");
     ///
     /// assert_eq!(String::from_utf8_lossy(&output.stdout), "");
     /// // Nothing echoed to console
@@ -1665,7 +1681,7 @@ impl Stdio {
     ///     .stdin(Stdio::null())
     ///     .stdout(Stdio::piped())
     ///     .output()
-    ///     .expect("Failed to execute command");
+    ///     .expect("process should execute successfully");
     ///
     /// assert_eq!(String::from_utf8_lossy(&output.stdout), "");
     /// // Ignores any piped-in input
@@ -1720,13 +1736,13 @@ impl From<ChildStdin> for Stdio {
     /// let reverse = Command::new("rev")
     ///     .stdin(Stdio::piped())
     ///     .spawn()
-    ///     .expect("failed reverse command");
+    ///     .expect("rev command should start");
     ///
     /// let _echo = Command::new("echo")
     ///     .arg("Hello, world!")
     ///     .stdout(reverse.stdin.unwrap()) // Converted into a Stdio here
     ///     .output()
-    ///     .expect("failed echo command");
+    ///     .expect("echo command should execute successfully");
     ///
     /// // "!dlrow ,olleH" echoed to console
     /// ```
@@ -1750,12 +1766,12 @@ impl From<ChildStdout> for Stdio {
     ///     .arg("Hello, world!")
     ///     .stdout(Stdio::piped())
     ///     .spawn()
-    ///     .expect("failed echo command");
+    ///     .expect("echo command should start");
     ///
     /// let reverse = Command::new("rev")
     ///     .stdin(hello.stdout.unwrap())  // Converted into a Stdio here
     ///     .output()
-    ///     .expect("failed reverse command");
+    ///     .expect("rev command should execute successfully");
     ///
     /// assert_eq!(reverse.stdout, b"!dlrow ,olleH\n");
     /// ```
@@ -1777,13 +1793,13 @@ impl From<ChildStderr> for Stdio {
     ///     .arg("non_existing_file.txt")
     ///     .stderr(Stdio::piped())
     ///     .spawn()
-    ///     .expect("failed reverse command");
+    ///     .expect("rev command should start");
     ///
     /// let cat = Command::new("cat")
     ///     .arg("-")
     ///     .stdin(reverse.stderr.unwrap()) // Converted into a Stdio here
     ///     .output()
-    ///     .expect("failed echo command");
+    ///     .expect("cat command should execute successfully");
     ///
     /// assert_eq!(
     ///     String::from_utf8_lossy(&cat.stdout),
@@ -1844,7 +1860,7 @@ impl From<io::Stdout> for Stdio {
     /// # Ok(())
     /// # }
     /// #
-    /// # if cfg!(all(unix, not(target_os = "android"), not(all(target_vendor = "apple", not(target_os = "macos"))))) {
+    /// # if cfg!(all(unix, not(target_os = "android"), not(all(target_vendor = "apple", not(target_os = "macos"))), not(skip_unsupported_miri_tests))) {
     /// #     test().unwrap();
     /// # }
     /// ```
@@ -1873,7 +1889,7 @@ impl From<io::Stderr> for Stdio {
     /// # Ok(())
     /// # }
     /// #
-    /// # if cfg!(all(unix, not(target_os = "android"), not(all(target_vendor = "apple", not(target_os = "macos"))))) {
+    /// # if cfg!(all(unix, not(target_os = "android"), not(all(target_vendor = "apple", not(target_os = "macos"))), not(skip_unsupported_miri_tests))) {
     /// #     test().unwrap();
     /// # }
     /// ```
@@ -1945,13 +1961,13 @@ impl ExitStatus {
     ///
     /// ```
     /// #![feature(exit_status_error)]
-    /// # if cfg!(all(unix, not(all(target_vendor = "apple", not(target_os = "macos"))))) {
+    /// # if cfg!(all(unix, not(all(target_vendor = "apple", not(target_os = "macos"))), not(skip_unsupported_miri_tests))) {
     /// use std::process::Command;
     ///
     /// let status = Command::new("ls")
     ///     .arg("/dev/nonexistent")
     ///     .status()
-    ///     .expect("ls could not be executed");
+    ///     .expect("ls command should execute successfully");
     ///
     /// println!("ls: {status}");
     /// status.exit_ok().expect_err("/dev/nonexistent could be listed!");
@@ -1973,7 +1989,7 @@ impl ExitStatus {
     /// let status = Command::new("mkdir")
     ///     .arg("projects")
     ///     .status()
-    ///     .expect("failed to execute mkdir");
+    ///     .expect("mkdir command should execute successfully");
     ///
     /// if status.success() {
     ///     println!("'projects/' directory created");
@@ -2006,7 +2022,7 @@ impl ExitStatus {
     /// let status = Command::new("mkdir")
     ///     .arg("projects")
     ///     .status()
-    ///     .expect("failed to execute mkdir");
+    ///     .expect("mkdir command should execute successfully");
     ///
     /// match status.code() {
     ///     Some(code) => println!("Exited with status code: {code}"),
@@ -2017,6 +2033,31 @@ impl ExitStatus {
     #[stable(feature = "process", since = "1.0.0")]
     pub fn code(&self) -> Option<i32> {
         self.0.code()
+    }
+
+    /// Returns the exit code of the process, if any, as an [`ExitCode`].
+    ///
+    /// On Unix, this will return `None` if the process was terminated by a signal.
+    /// See [`ExitStatus::code`] for more details.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// #![feature(exitstatus_to_exitcode)]
+    /// use std::process::{Command, ExitCode};
+    ///
+    /// fn main() -> ExitCode {
+    ///     let status = Command::new("mkdir")
+    ///         .arg("projects")
+    ///         .status()
+    ///         .expect("mkdir command should execute successfully");
+    ///
+    ///     status.exit_code().unwrap_or(ExitCode::FAILURE)
+    /// }
+    /// ```
+    #[unstable(feature = "exitstatus_to_exitcode", issue = "152049")]
+    pub fn exit_code(self) -> Option<ExitCode> {
+        self.0.exit_code().map(ExitCode)
     }
 }
 
@@ -2048,7 +2089,7 @@ impl fmt::Display for ExitStatus {
 ///
 /// ```
 /// #![feature(exit_status_error)]
-/// # if cfg!(all(unix, not(target_os = "android"), not(all(target_vendor = "apple", not(target_os = "macos"))))) {
+/// # if cfg!(all(unix, not(target_os = "android"), not(all(target_vendor = "apple", not(target_os = "macos"))), not(skip_unsupported_miri_tests))) {
 /// use std::process::{Command, ExitStatusError};
 ///
 /// fn run(cmd: &str) -> Result<(), ExitStatusError> {
@@ -2092,7 +2133,7 @@ impl ExitStatusError {
     ///
     /// ```
     /// #![feature(exit_status_error)]
-    /// # #[cfg(all(unix, not(target_os = "android"), not(all(target_vendor = "apple", not(target_os = "macos")))))] {
+    /// # #[cfg(all(unix, not(target_os = "android"), not(all(target_vendor = "apple", not(target_os = "macos"))), not(skip_unsupported_miri_tests)))] {
     /// use std::process::Command;
     ///
     /// let bad = Command::new("false").status().unwrap().exit_ok().unwrap_err();
@@ -2117,7 +2158,7 @@ impl ExitStatusError {
     /// ```
     /// #![feature(exit_status_error)]
     ///
-    /// # if cfg!(all(unix, not(target_os = "android"), not(all(target_vendor = "apple", not(target_os = "macos"))))) {
+    /// # if cfg!(all(unix, not(target_os = "android"), not(all(target_vendor = "apple", not(target_os = "macos"))), not(skip_unsupported_miri_tests))) {
     /// use std::num::NonZero;
     /// use std::process::Command;
     ///
@@ -2206,6 +2247,7 @@ impl crate::error::Error for ExitStatusError {}
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[stable(feature = "process_exitcode", since = "1.61.0")]
+#[must_use]
 pub struct ExitCode(imp::ExitCode);
 
 #[stable(feature = "process_exitcode", since = "1.61.0")]
@@ -2334,7 +2376,7 @@ impl Child {
     ///
     /// let mut command = Command::new("yes");
     /// if let Ok(mut child) = command.spawn() {
-    ///     child.kill().expect("command couldn't be killed");
+    ///     child.kill().expect("process should be killed");
     /// } else {
     ///     println!("yes command didn't start");
     /// }
@@ -2385,7 +2427,7 @@ impl Child {
     ///
     /// let mut command = Command::new("ls");
     /// if let Ok(mut child) = command.spawn() {
-    ///     child.wait().expect("command wasn't running");
+    ///     child.wait().expect("child should be running");
     ///     println!("Child has finished its execution!");
     /// } else {
     ///     println!("ls command didn't start");
@@ -2458,11 +2500,11 @@ impl Child {
     ///     .arg("file.txt")
     ///     .stdout(Stdio::piped())
     ///     .spawn()
-    ///     .expect("failed to execute child");
+    ///     .expect("child should spawn");
     ///
     /// let output = child
     ///     .wait_with_output()
-    ///     .expect("failed to wait on child");
+    ///     .expect("wait_with_output on child should succeed");
     ///
     /// assert!(output.status.success());
     /// ```
@@ -2631,16 +2673,23 @@ pub fn exit(code: i32) -> ! {
 ///
 /// [panic hook]: crate::panic::set_hook
 #[stable(feature = "process_abort", since = "1.17.0")]
+#[rustc_const_unstable(feature = "const_abort", issue = "166193")]
 #[cold]
 #[cfg_attr(not(test), rustc_diagnostic_item = "process_abort")]
 #[cfg_attr(miri, track_caller)] // even without panics, this helps for Miri backtraces
-pub fn abort() -> ! {
-    crate::sys::abort_internal();
+pub const fn abort() -> ! {
+    // Some code uses `abort` as a non-unwinding alternative to `panic`. That
+    // should work in const, but `sys` code invokes native host functions. So we
+    // invoke `intrinsics::crash` instead to safely hard-abort execution.
+    intrinsics::const_eval_select((), crash, crate::sys::abort_internal)
 }
 
 #[doc(inline)]
 #[unstable(feature = "abort_immediate", issue = "154601")]
-pub use core::process::abort_immediate;
+pub use core::process::crash;
+#[doc(inline)]
+#[unstable(feature = "breakpoint", issue = "133724")]
+pub use core::process::resumable_breakpoint;
 
 /// Returns the OS-assigned process identifier associated with this process.
 ///
@@ -2675,11 +2724,23 @@ pub fn id() -> u32 {
 #[rustc_on_unimplemented(on(
     cause = "MainFunctionType",
     message = "`main` has invalid return type `{Self}`",
-    label = "`main` can only return types that implement `{This}`"
+    label = "`main` can only return types that implement `{this}`"
 ))]
 pub trait Termination {
-    /// Is called to get the representation of the value as status code.
-    /// This status code is returned to the operating system.
+    /// Converts `self` to an [`ExitCode`] which can be interpreted by the operating system. In the
+    /// case of `Result`, this includes "reporting" any errors to the user, ie. writing the
+    /// debug-formatted `Err` case to stderr.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::process::{ExitCode, Termination};
+    ///
+    /// let result: Result<(), &'static str> = Err("uh oh!");
+    ///
+    /// // Will also print 'Error: "uh oh!"' (including double quotes) to stderr
+    /// assert_eq!(ExitCode::FAILURE, result.report());
+    /// ```
     #[stable(feature = "termination_trait_lib", since = "1.61.0")]
     fn report(self) -> ExitCode;
 }
@@ -2696,13 +2757,6 @@ impl Termination for () {
 impl Termination for ! {
     fn report(self) -> ExitCode {
         self
-    }
-}
-
-#[stable(feature = "termination_trait_lib", since = "1.61.0")]
-impl Termination for Infallible {
-    fn report(self) -> ExitCode {
-        match self {}
     }
 }
 

@@ -13,7 +13,7 @@ use crate::core_arch::x86::__m128i;
 use stdarch_test::assert_instr;
 
 #[allow(improper_ctypes)]
-unsafe extern "unadjusted" {
+unsafe extern "llvm-intrinsic" {
     #[link_name = "llvm.x86.aesni.aesdec"]
     fn aesdec(a: __m128i, round_key: __m128i) -> __m128i;
     #[link_name = "llvm.x86.aesni.aesdeclast"]
@@ -83,7 +83,7 @@ pub fn _mm_aesimc_si128(a: __m128i) -> __m128i {
     unsafe { aesimc(a) }
 }
 
-/// Assist in expanding the AES cipher key.
+/// Assists in expanding the AES cipher key.
 ///
 /// Assist in expanding the AES cipher key by computing steps towards
 /// generating a round key for encryption cipher using data from `a` and an

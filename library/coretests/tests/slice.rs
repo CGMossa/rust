@@ -1,3 +1,21 @@
+// tidy-alphabetical-start
+#![feature(ascii_char)]
+#![feature(ascii_char_variants)]
+#![feature(iter_advance_by)]
+#![feature(slice_from_ptr_range)]
+#![feature(slice_internals)]
+#![feature(slice_partition_dedup)]
+#![feature(slice_shift)]
+#![feature(split_as_slice)]
+#![feature(strict_provenance_lints)]
+#![feature(u8_split_ascii_whitespace)]
+// tidy-alphabetical-end
+#![allow(internal_features)]
+#![deny(implicit_provenance_casts)]
+
+#[macro_use]
+mod common;
+
 use core::cell::Cell;
 use core::cmp::Ordering;
 use core::mem::MaybeUninit;
@@ -27,6 +45,27 @@ fn test_contains_bytewise_types() {
     assert!(optional_nonzeros.contains(&Some(one)));
     assert!(optional_nonzeros.contains(&None));
     assert!(!optional_nonzeros.contains(&Some(two)));
+
+    let minus_one = NonZero::new(-1_i8).unwrap();
+    let signed_one = NonZero::new(1_i8).unwrap();
+    let signed_two = NonZero::new(2_i8).unwrap();
+    let mut signed_nonzeros = [minus_one; 64];
+    signed_nonzeros[31] = signed_one;
+    assert!(signed_nonzeros.contains(&minus_one));
+    assert!(signed_nonzeros.contains(&signed_one));
+    assert!(!signed_nonzeros.contains(&signed_two));
+
+    let mut optional_signed_nonzeros = [Some(minus_one); 64];
+    optional_signed_nonzeros[31] = None;
+    assert!(optional_signed_nonzeros.contains(&Some(minus_one)));
+    assert!(optional_signed_nonzeros.contains(&None));
+    assert!(!optional_signed_nonzeros.contains(&Some(signed_one)));
+
+    let mut orderings = [Ordering::Less; 64];
+    orderings[31] = Ordering::Greater;
+    assert!(orderings.contains(&Ordering::Less));
+    assert!(orderings.contains(&Ordering::Greater));
+    assert!(!orderings.contains(&Ordering::Equal));
 
     let a = core::ascii::Char::CapitalA;
     let q = core::ascii::Char::CapitalQ;
@@ -1658,7 +1697,7 @@ fn brute_force_rotate_test_1() {
 }
 
 #[test]
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 #[cfg_attr(miri, ignore)] // Miri is too slow
 fn select_nth_unstable() {
     use core::cmp::Ordering::{Equal, Greater, Less};
@@ -1666,7 +1705,7 @@ fn select_nth_unstable() {
     use rand::Rng;
     use rand::seq::IndexedRandom;
 
-    let mut rng = crate::test_rng();
+    let mut rng = common::test_rng();
 
     for len in (2..21).chain(500..501) {
         let mut orig = vec![0; len];
@@ -1812,6 +1851,17 @@ pub mod memchr {
     #[test]
     fn no_match() {
         assert_eq!(None, memchr(b'a', b"xyz"));
+    }
+
+    #[test]
+    fn each_alignment() {
+        let mut data = [1u8; 64];
+        let needle = 2;
+        let pos = 40;
+        data[pos] = needle;
+        for start in 0..16 {
+            assert_eq!(Some(pos - start), memchr(needle, &data[start..]));
+        }
     }
 
     #[test]
@@ -2577,4 +2627,31 @@ fn test_shift_right() {
     case([1, 2, 3], [4, 5], [1, 2], [3, 4, 5]);
     case([1, 2, 3, 4], [5], [1], [2, 3, 4, 5]);
     case([1, 2, 3, 4, 5], [], [], [1, 2, 3, 4, 5]);
+}
+
+#[test]
+fn test_split_ascii_whitespace_non_ascii() {
+    let bytes = b"\xff \x80 \xc2\xa0";
+
+    assert_eq!(
+        bytes.split_ascii_whitespace().collect::<Vec<_>>(),
+        vec![&b"\xff"[..], &b"\x80"[..], &b"\xc2\xa0"[..]],
+    );
+}
+
+#[test]
+fn test_split_ascii_whitespace_remainder() {
+    let bytes = b"  Mary \t had  ";
+    let mut split = bytes.split_ascii_whitespace();
+
+    assert_eq!(split.remainder(), Some(&bytes[..]));
+
+    assert_eq!(split.next(), Some(&b"Mary"[..]));
+    assert_eq!(split.remainder(), Some(&b"\t had  "[..]));
+
+    assert_eq!(split.next(), Some(&b"had"[..]));
+    assert_eq!(split.remainder(), Some(&b" "[..]));
+
+    assert_eq!(split.next(), None);
+    assert_eq!(split.remainder(), None);
 }

@@ -1,25 +1,22 @@
+use rustc_attr_ir::lang_items::LangItem;
 use rustc_errors::ErrorGuaranteed;
-use rustc_hir::LangItem;
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::DefId;
 use rustc_infer::infer::TyCtxtInferExt;
-use rustc_middle::bug;
 use rustc_middle::query::Providers;
 use rustc_middle::traits::{BuiltinImplSource, CodegenObligationError};
 use rustc_middle::ty::{
-    self, ClosureKind, GenericArgsRef, Instance, PseudoCanonicalInput, TyCtxt, TypeVisitableExt,
+    self, ClosureKind, GenericArgs, Instance, PseudoCanonicalInput, TyCtxt, TypeVisitableExt,
     Unnormalized,
 };
-use rustc_span::sym;
+use rustc_span::{bug, sym};
 use rustc_trait_selection::traits;
 use tracing::debug;
 use traits::translate_args;
 
-use crate::diagnostics::UnexpectedFnPtrAssociatedItem;
-
 fn resolve_instance_raw<'tcx>(
     tcx: TyCtxt<'tcx>,
-    key: ty::PseudoCanonicalInput<'tcx, (DefId, GenericArgsRef<'tcx>)>,
+    key: ty::PseudoCanonicalInput<'tcx, (DefId, GenericArgs<'tcx>)>,
 ) -> Result<Option<Instance<'tcx>>, ErrorGuaranteed> {
     let PseudoCanonicalInput { typing_env, value: (def_id, args) } = key;
 
@@ -41,7 +38,7 @@ fn resolve_instance_raw<'tcx>(
 
             let shim = if ty.needs_drop(tcx, typing_env) {
                 debug!(" => nontrivial drop glue");
-                match *ty.kind() {
+                match ty.kind() {
                     ty::Coroutine(coroutine_def_id, ..) => {
                         // FIXME: sync drop of coroutine with async drop (generate both versions?)
                         // Currently just ignored
@@ -71,7 +68,7 @@ fn resolve_instance_raw<'tcx>(
             let ty = args.type_at(0);
 
             if ty.needs_async_drop(tcx, typing_env) {
-                match *ty.kind() {
+                match ty.kind() {
                     ty::Closure(..)
                     | ty::CoroutineClosure(..)
                     | ty::Coroutine(..)
@@ -114,7 +111,7 @@ fn resolve_associated_item<'tcx>(
     trait_item_id: DefId,
     typing_env: ty::TypingEnv<'tcx>,
     trait_id: DefId,
-    rcvr_args: GenericArgsRef<'tcx>,
+    rcvr_args: GenericArgs<'tcx>,
 ) -> Result<Option<Instance<'tcx>>, ErrorGuaranteed> {
     debug!(?trait_item_id, ?typing_env, ?trait_id, ?rcvr_args, "resolve_associated_item");
 
@@ -159,26 +156,14 @@ fn resolve_associated_item<'tcx>(
                 // Non-specializable items are always projectable.
                 true
             } else {
-                // Only reveal a specializable default if we're past type-checking
-                // and the obligation is monomorphic, otherwise passes such as
-                // transmute checking and polymorphic MIR optimizations could
-                // get a result which isn't correct for all monomorphizations.
-                match typing_env.typing_mode().assert_not_erased() {
-                    ty::TypingMode::Coherence
-                    | ty::TypingMode::Typeck { .. }
-                    | ty::TypingMode::PostTypeckUntilBorrowck { .. }
-                    | ty::TypingMode::Reflection
-                    | ty::TypingMode::PostBorrowck { .. } => false,
-                    ty::TypingMode::PostAnalysis | ty::TypingMode::Codegen => {
-                        !trait_ref.still_further_specializable()
-                    }
-                }
+                as_normalized_as_typing_mode_permits(typing_env, trait_ref)
             };
             if !eligible {
                 return Ok(None);
             }
 
-            let typing_env = typing_env.with_post_analysis_normalized(tcx);
+            let PseudoCanonicalInput { typing_env, value: rcvr_args } =
+                typing_env.with_post_analysis_normalized_invalidating_rigid_aliases(tcx, rcvr_args);
             let (infcx, param_env) = tcx.infer_ctxt().build_with_typing_env(typing_env);
             let args = rcvr_args.rebase_onto(tcx, trait_def_id, impl_data.args);
             let args = translate_args(
@@ -253,66 +238,105 @@ fn resolve_associated_item<'tcx>(
                 return Ok(Some(ty::Instance::new_raw(trait_item_id, rcvr_args)));
             }
 
-            if trait_ref.has_non_region_infer() || trait_ref.has_non_region_param() {
+            if !as_normalized_as_typing_mode_permits(typing_env, trait_ref) {
                 // We only resolve totally substituted vtable entries.
                 None
             } else {
-                let vtable_base = tcx.first_method_vtable_slot(trait_ref);
-                let offset = tcx
-                    .own_existential_vtable_entries(trait_id)
-                    .iter()
-                    .copied()
-                    .position(|def_id| def_id == trait_item_id);
-                offset.map(|offset| Instance {
-                    def: ty::InstanceKind::Virtual(trait_item_id, vtable_base + offset),
-                    args: rcvr_args,
+                tcx.first_method_vtable_slot(trait_ref).and_then(|vtable_base| {
+                    let offset = tcx
+                        .own_existential_vtable_entries(trait_id)
+                        .iter()
+                        .copied()
+                        .position(|def_id| def_id == trait_item_id);
+
+                    offset.map(|offset| Instance {
+                        def: ty::InstanceKind::Virtual(trait_item_id, vtable_base + offset),
+                        args: rcvr_args,
+                    })
                 })
             }
         }
         traits::ImplSource::Builtin(BuiltinImplSource::Misc | BuiltinImplSource::Trivial, _) => {
             if tcx.is_lang_item(trait_ref.def_id, LangItem::Clone) {
-                // FIXME(eddyb) use lang items for methods instead of names.
-                let name = tcx.item_name(trait_item_id);
-                if name == sym::clone {
-                    let self_ty = trait_ref.self_ty();
-                    match self_ty.kind() {
-                        ty::FnDef(..) | ty::FnPtr(..) => (),
-                        ty::Coroutine(..)
-                        | ty::CoroutineWitness(..)
-                        | ty::Closure(..)
-                        | ty::CoroutineClosure(..)
-                        | ty::Tuple(..) => {}
-                        _ => return Ok(None),
-                    };
+                let self_ty = trait_ref.self_ty();
+                match self_ty.kind() {
+                    ty::FnDef(..)
+                    | ty::FnPtr(..)
+                    | ty::Coroutine(..)
+                    | ty::CoroutineWitness(..)
+                    | ty::Closure(..)
+                    | ty::CoroutineClosure(..)
+                    | ty::Tuple(..) => {}
+                    _ => return Ok(None),
+                };
 
-                    Some(Instance {
+                match tcx.as_lang_item(trait_item_id) {
+                    Some(LangItem::CloneFn) => Some(Instance {
                         def: ty::InstanceKind::Shim(ty::ShimKind::Clone(trait_item_id, self_ty)),
                         args: rcvr_args,
-                    })
-                } else {
-                    assert_eq!(name, sym::clone_from);
-
-                    // Use the default `fn clone_from` from `trait Clone`.
-                    let args = tcx.erase_and_anonymize_regions(rcvr_args);
-                    Some(ty::Instance::new_raw(trait_item_id, args))
+                    }),
+                    Some(LangItem::CloneFromFn) => {
+                        // Use the default `fn clone_from` from `trait Clone`.
+                        let args = tcx.erase_and_anonymize_regions(rcvr_args);
+                        Some(ty::Instance::new_raw(trait_item_id, args))
+                    }
+                    _ => bug!("unknown `Clone` item"),
                 }
             } else if tcx.is_lang_item(trait_ref.def_id, LangItem::FnPtrTrait) {
-                if tcx.is_lang_item(trait_item_id, LangItem::FnPtrAddr) {
-                    let self_ty = trait_ref.self_ty();
-                    if !matches!(self_ty.kind(), ty::FnPtr(..)) {
-                        return Ok(None);
-                    }
-                    Some(Instance {
-                        def: ty::InstanceKind::Shim(ty::ShimKind::FnPtrAddr(
+                let self_ty = trait_ref.self_ty();
+                if !matches!(self_ty.kind(), ty::FnPtr(..)) {
+                    return Ok(None);
+                }
+                match tcx.as_lang_item(trait_item_id) {
+                    Some(LangItem::FnPtrFromPtr) => Some(Instance {
+                        def: ty::InstanceKind::Shim(ty::ShimKind::FnPtrFromPtr(
                             trait_item_id,
                             self_ty,
                         )),
                         args: rcvr_args,
-                    })
-                } else {
-                    tcx.dcx().emit_fatal(UnexpectedFnPtrAssociatedItem {
-                        span: tcx.def_span(trait_item_id),
-                    })
+                    }),
+                    _ => bug!("Unknown item for FnPtr: {:?}", trait_item_id),
+                }
+            } else if tcx.is_lang_item(trait_ref.def_id, LangItem::FnAddrTrait) {
+                let self_ty = trait_ref.self_ty();
+                if !matches!(self_ty.kind(), ty::FnPtr(..) | ty::FnDef(..) | ty::Closure(..)) {
+                    return Ok(None);
+                }
+                match tcx.as_lang_item(trait_item_id) {
+                    Some(LangItem::FnAddrAsPtr) => Some(Instance {
+                        def: ty::InstanceKind::Shim(ty::ShimKind::FnAddrAsPtr(
+                            trait_item_id,
+                            self_ty,
+                        )),
+                        args: rcvr_args,
+                    }),
+                    Some(LangItem::FnAddrAddrFn) => Some(Instance {
+                        def: ty::InstanceKind::Item(trait_item_id),
+                        args: rcvr_args,
+                    }),
+                    _ => bug!("Unknown item for FnAddr: {:?}", trait_item_id),
+                }
+            } else if tcx.is_lang_item(trait_ref.def_id, LangItem::FnStaticTrait) {
+                let self_ty = trait_ref.self_ty();
+                if !matches!(self_ty.kind(), ty::FnDef(..) | ty::Closure(..)) {
+                    return Ok(None);
+                }
+                match tcx.as_lang_item(trait_item_id) {
+                    Some(LangItem::FnStaticInstance) => Some(Instance {
+                        def: ty::InstanceKind::Shim(ty::ShimKind::FnStaticInstance(
+                            trait_item_id,
+                            self_ty,
+                        )),
+                        args: rcvr_args,
+                    }),
+                    Some(LangItem::FnStaticAsPtr) => Some(Instance {
+                        def: ty::InstanceKind::Shim(ty::ShimKind::FnStaticAsPtr(
+                            trait_item_id,
+                            self_ty,
+                        )),
+                        args: rcvr_args,
+                    }),
+                    _ => bug!("Unknown item for FnStatic: {:?}", trait_item_id),
                 }
             } else if let Some(target_kind) = tcx.fn_trait_kind_from_def_id(trait_ref.def_id) {
                 // FIXME: This doesn't check for malformed libcore that defines, e.g.,
@@ -331,7 +355,7 @@ fn resolve_associated_item<'tcx>(
                         tcx.item_name(trait_item_id)
                     )
                 }
-                match *rcvr_args.type_at(0).kind() {
+                match rcvr_args.type_at(0).kind() {
                     ty::Closure(closure_def_id, args) => {
                         Some(Instance::resolve_closure(tcx, closure_def_id, args, target_kind))
                     }
@@ -369,7 +393,7 @@ fn resolve_associated_item<'tcx>(
                 }
             } else if let Some(target_kind) = tcx.async_fn_trait_kind_from_def_id(trait_ref.def_id)
             {
-                match *rcvr_args.type_at(0).kind() {
+                match rcvr_args.type_at(0).kind() {
                     ty::CoroutineClosure(coroutine_closure_def_id, args) => {
                         if target_kind == ClosureKind::FnOnce
                             && args.as_coroutine_closure().kind() != ClosureKind::FnOnce
@@ -432,6 +456,26 @@ fn resolve_associated_item<'tcx>(
         traits::ImplSource::Param(..)
         | traits::ImplSource::Builtin(BuiltinImplSource::TraitUpcasting { .. }, _) => None,
     })
+}
+
+/// Only reveal a specializable default if we're past type-checking
+/// and the obligation is monomorphic, otherwise passes such as
+/// transmute checking and polymorphic MIR optimizations could
+/// get a result which isn't correct for all monomorphizations.
+fn as_normalized_as_typing_mode_permits(
+    typing_env: ty::TypingEnv<'_>,
+    trait_ref: ty::TraitRef<'_>,
+) -> bool {
+    match typing_env.typing_mode().assert_not_erased() {
+        ty::TypingMode::Coherence
+        | ty::TypingMode::Typeck { .. }
+        | ty::TypingMode::PostTypeckThroughBorrowck { .. }
+        | ty::TypingMode::Reflection
+        | ty::TypingMode::PostBorrowck { .. } => false,
+        ty::TypingMode::PostAnalysis | ty::TypingMode::Codegen => {
+            !trait_ref.still_further_specializable()
+        }
+    }
 }
 
 pub(crate) fn provide(providers: &mut Providers) {

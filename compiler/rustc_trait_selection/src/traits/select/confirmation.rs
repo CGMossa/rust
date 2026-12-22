@@ -9,16 +9,14 @@
 
 use std::ops::ControlFlow;
 
-use rustc_data_structures::stack::ensure_sufficient_stack;
-use rustc_hir::lang_items::LangItem;
+use rustc_attr_ir::lang_items::LangItem;
 use rustc_infer::infer::{BoundRegionConversionTime, DefineOpaqueTypes, InferOk};
 use rustc_infer::traits::ObligationCauseCode;
 use rustc_middle::traits::{BuiltinImplSource, SignatureMismatchData};
-use rustc_middle::ty::{
-    self, GenericArgsRef, Region, SizedTraitKind, Ty, TyCtxt, Unnormalized, Upcast,
-};
-use rustc_middle::{bug, span_bug};
+use rustc_middle::ty::{self, GenericArgs, SizedTraitKind, Ty, Unnormalized, Upcast};
+use rustc_next_trait_solver::solve::flatten_answer_tree;
 use rustc_span::def_id::DefId;
+use rustc_span::{bug, span_bug};
 use thin_vec::thin_vec;
 use tracing::{debug, instrument};
 
@@ -168,8 +166,6 @@ impl<'cx, 'tcx> SelectionContext<'cx, 'tcx> {
         let candidate_predicate = candidate_predicate
             .as_trait_clause()
             .expect("projection candidate is not a trait predicate");
-        let candidate_predicate =
-            util::lazily_elaborate_sizedness_candidate(self.infcx, obligation, candidate_predicate);
 
         let candidate = candidate_predicate.map_bound(|t| t.trait_ref);
 
@@ -190,8 +186,13 @@ impl<'cx, 'tcx> SelectionContext<'cx, 'tcx> {
 
         obligations.extend(
             self.infcx
-                .at(&obligation.cause, obligation.param_env)
-                .eq(DefineOpaqueTypes::No, placeholder_trait_predicate, candidate)
+                .eq_raw(
+                    &obligation.cause,
+                    obligation.param_env,
+                    DefineOpaqueTypes::No,
+                    placeholder_trait_predicate,
+                    candidate,
+                )
                 .map(|InferOk { obligations, .. }| obligations)
                 .map_err(|_| SelectionError::Unimplemented)?,
         );
@@ -205,13 +206,6 @@ impl<'cx, 'tcx> SelectionContext<'cx, 'tcx> {
         param: ty::PolyTraitRef<'tcx>,
     ) -> PredicateObligations<'tcx> {
         debug!(?obligation, ?param, "confirm_param_candidate");
-
-        let param = util::lazily_elaborate_sizedness_candidate(
-            self.infcx,
-            obligation,
-            param.upcast(self.infcx.tcx),
-        )
-        .map_bound(|p| p.trait_ref);
 
         // During evaluation, we already checked that this
         // where-clause trait-ref could be unified with the obligation
@@ -263,6 +257,8 @@ impl<'cx, 'tcx> SelectionContext<'cx, 'tcx> {
                 | LangItem::DiscriminantKind
                 | LangItem::Field
                 | LangItem::FnPtrTrait
+                | LangItem::FnAddrTrait
+                | LangItem::FnStaticTrait
                 | LangItem::PointeeTrait
                 | LangItem::Tuple
                 | LangItem::Unpin,
@@ -286,69 +282,7 @@ impl<'cx, 'tcx> SelectionContext<'cx, 'tcx> {
         &mut self,
         obligation: &PolyTraitObligation<'tcx>,
     ) -> Result<PredicateObligations<'tcx>, SelectionError<'tcx>> {
-        use rustc_transmute::{Answer, Assume, Condition};
-
-        /// Flatten the `Condition` tree into a conjunction of obligations.
-        #[instrument(level = "debug", skip(tcx, obligation))]
-        fn flatten_answer_tree<'tcx>(
-            tcx: TyCtxt<'tcx>,
-            obligation: &PolyTraitObligation<'tcx>,
-            cond: Condition<Region<'tcx>, Ty<'tcx>>,
-            assume: Assume,
-        ) -> PredicateObligations<'tcx> {
-            match cond {
-                // FIXME(bryangarza): Add separate `IfAny` case, instead of treating as `IfAll`
-                // Not possible until the trait solver supports disjunctions of obligations
-                Condition::IfAll(conds) | Condition::IfAny(conds) => conds
-                    .into_iter()
-                    .flat_map(|cond| flatten_answer_tree(tcx, obligation, cond, assume))
-                    .collect(),
-                Condition::Immutable { ty } => {
-                    let trait_ref = ty::TraitRef::new(
-                        tcx,
-                        tcx.require_lang_item(LangItem::Freeze, obligation.cause.span),
-                        [ty::GenericArg::from(ty)],
-                    );
-                    thin_vec![Obligation::with_depth(
-                        tcx,
-                        obligation.cause.clone(),
-                        obligation.recursion_depth + 1,
-                        obligation.param_env,
-                        trait_ref,
-                    )]
-                }
-                Condition::Outlives { long, short } => {
-                    let outlives = ty::OutlivesClause(long, short);
-                    thin_vec![Obligation::with_depth(
-                        tcx,
-                        obligation.cause.clone(),
-                        obligation.recursion_depth + 1,
-                        obligation.param_env,
-                        outlives,
-                    )]
-                }
-                Condition::Transmutable { src, dst } => {
-                    let transmute_trait = obligation.predicate.def_id();
-                    let assume = obligation.predicate.skip_binder().trait_ref.args.const_at(2);
-                    let trait_ref = ty::TraitRef::new(
-                        tcx,
-                        transmute_trait,
-                        [
-                            ty::GenericArg::from(dst),
-                            ty::GenericArg::from(src),
-                            ty::GenericArg::from(assume),
-                        ],
-                    );
-                    thin_vec![Obligation::with_depth(
-                        tcx,
-                        obligation.cause.clone(),
-                        obligation.recursion_depth + 1,
-                        obligation.param_env,
-                        trait_ref,
-                    )]
-                }
-            }
-        }
+        use rustc_middle::ty::transmute::Answer;
 
         let predicate = self.infcx.enter_forall_and_leak_universe(obligation.predicate);
 
@@ -368,9 +302,21 @@ impl<'cx, 'tcx> SelectionContext<'cx, 'tcx> {
         let maybe_transmutable = transmute_env.is_transmutable(src, dst, assume);
 
         let fully_flattened = match maybe_transmutable {
-            Answer::No(_) => Err(SelectionError::Unimplemented)?,
-            Answer::If(cond) => flatten_answer_tree(self.tcx(), obligation, cond, assume),
+            Answer::No(_) => return Err(SelectionError::Unimplemented),
             Answer::Yes => PredicateObligations::new(),
+            Answer::If(cond) => {
+                flatten_answer_tree(self.tcx(), obligation.predicate.skip_binder(), cond)
+                    .into_iter()
+                    .map(|predicate| {
+                        Obligation::new(
+                            self.infcx.tcx,
+                            obligation.cause.clone(),
+                            obligation.param_env,
+                            predicate,
+                        )
+                    })
+                    .collect()
+            }
         };
 
         debug!(?fully_flattened);
@@ -386,47 +332,44 @@ impl<'cx, 'tcx> SelectionContext<'cx, 'tcx> {
         &mut self,
         obligation: &PolyTraitObligation<'tcx>,
     ) -> Result<PredicateObligations<'tcx>, SelectionError<'tcx>> {
-        ensure_sufficient_stack(|| {
-            assert_eq!(obligation.predicate.polarity(), ty::PredicatePolarity::Positive);
+        assert_eq!(obligation.predicate.polarity(), ty::ClausePolarity::Positive);
 
-            let self_ty =
-                obligation.predicate.self_ty().map_bound(|ty| self.infcx.shallow_resolve(ty));
-            let self_ty = self.infcx.enter_forall_and_leak_universe(self_ty);
+        let self_ty = obligation.predicate.self_ty().map_bound(|ty| self.infcx.shallow_resolve(ty));
+        let self_ty = self.infcx.enter_forall_and_leak_universe(self_ty);
 
-            let constituents = self.constituent_types_for_auto_trait(self_ty)?;
-            let constituents = self.infcx.enter_forall_and_leak_universe(constituents);
+        let constituents = self.constituent_types_for_auto_trait(self_ty)?;
+        let constituents = self.infcx.enter_forall_and_leak_universe(constituents);
 
-            let cause = obligation.derived_cause(ObligationCauseCode::BuiltinDerived);
-            let mut obligations = self.collect_predicates_for_types(
-                obligation.param_env,
-                cause.clone(),
-                obligation.recursion_depth + 1,
-                obligation.predicate.def_id(),
-                constituents.types,
-            );
+        let cause = obligation.derived_cause(ObligationCauseCode::BuiltinDerived);
+        let mut obligations = self.collect_predicates_for_types(
+            obligation.param_env,
+            cause.clone(),
+            obligation.recursion_depth + 1,
+            obligation.predicate.def_id(),
+            constituents.types,
+        );
 
-            // Only normalize these goals if `-Zhigher-ranked-assumptions` is enabled, since
-            // we don't want to cause ourselves to do extra work if we're not even able to
-            // take advantage of these assumption clauses.
-            if self.tcx().sess.opts.unstable_opts.higher_ranked_assumptions {
-                // FIXME(coroutine_clone): We could uplift this into `collect_predicates_for_types`
-                // and do this for `Copy`/`Clone` too, but that's feature-gated so it doesn't really
-                // matter yet.
-                for assumption in constituents.assumptions {
-                    let assumption = normalize_with_depth_to(
-                        self,
-                        obligation.param_env,
-                        cause.clone(),
-                        obligation.recursion_depth + 1,
-                        Unnormalized::new_wip(assumption),
-                        &mut obligations,
-                    );
-                    self.infcx.register_region_assumption(assumption);
-                }
+        // Only normalize these goals if `-Zhigher-ranked-assumptions` is enabled, since
+        // we don't want to cause ourselves to do extra work if we're not even able to
+        // take advantage of these assumption clauses.
+        if self.tcx().sess.opts.unstable_opts.higher_ranked_assumptions {
+            // FIXME(coroutine_clone): We could uplift this into `collect_predicates_for_types`
+            // and do this for `Copy`/`Clone` too, but that's feature-gated so it doesn't really
+            // matter yet.
+            for assumption in constituents.assumptions {
+                let assumption = normalize_with_depth_to(
+                    self,
+                    obligation.param_env,
+                    cause.clone(),
+                    obligation.recursion_depth + 1,
+                    Unnormalized::new_wip(assumption),
+                    &mut obligations,
+                );
+                self.infcx.register_region_assumption(assumption);
             }
+        }
 
-            Ok(obligations)
-        })
+        Ok(obligations)
     }
 
     fn confirm_impl_candidate(
@@ -440,26 +383,25 @@ impl<'cx, 'tcx> SelectionContext<'cx, 'tcx> {
         // this time not in a probe.
         let args = self.rematch_impl(impl_def_id, obligation);
         debug!(?args, "impl args");
-        ensure_sufficient_stack(|| {
-            self.vtable_impl(
-                impl_def_id,
-                args,
-                &obligation.cause,
-                obligation.recursion_depth + 1,
-                obligation.param_env,
-                obligation.predicate,
-            )
-        })
+
+        self.vtable_impl(
+            impl_def_id,
+            args,
+            &obligation.cause,
+            obligation.recursion_depth + 1,
+            obligation.param_env,
+            obligation.predicate,
+        )
     }
 
     fn vtable_impl(
         &mut self,
         impl_def_id: DefId,
-        args: Normalized<'tcx, GenericArgsRef<'tcx>>,
+        args: Normalized<'tcx, GenericArgs<'tcx>>,
         cause: &ObligationCause<'tcx>,
         recursion_depth: usize,
         param_env: ty::ParamEnv<'tcx>,
-        parent_trait_pred: ty::Binder<'tcx, ty::TraitPredicate<'tcx>>,
+        parent_trait_pred: ty::Binder<'tcx, ty::TraitClause<'tcx>>,
     ) -> ImplSourceUserDefinedData<'tcx, PredicateObligation<'tcx>> {
         debug!(?impl_def_id, ?args, ?recursion_depth, "vtable_impl");
 
@@ -494,7 +436,7 @@ impl<'cx, 'tcx> SelectionContext<'cx, 'tcx> {
 
         let trait_predicate = self.infcx.enter_forall_and_leak_universe(obligation.predicate);
         let self_ty = self.infcx.shallow_resolve(trait_predicate.self_ty());
-        let ty::Dynamic(data, ..) = *self_ty.kind() else {
+        let ty::Dynamic(data, ..) = self_ty.kind() else {
             span_bug!(obligation.cause.span, "object candidate with non-object");
         };
 
@@ -511,27 +453,34 @@ impl<'cx, 'tcx> SelectionContext<'cx, 'tcx> {
         let mut nested = PredicateObligations::new();
 
         let mut supertraits = util::supertraits(tcx, ty::Binder::dummy(object_trait_ref));
-        let unnormalized_upcast_trait_ref =
-            supertraits.nth(index).expect("supertraits iterator no longer has as many elements");
-
-        let upcast_trait_ref = self.infcx.instantiate_binder_with_fresh_vars(
-            obligation.cause.span,
-            BoundRegionConversionTime::HigherRankedType,
-            unnormalized_upcast_trait_ref,
-        );
+        let unnormalized_upcast_trait_ref = supertraits
+            .nth(index)
+            .expect("supertraits iterator no longer has as many elements")
+            .map(|trait_ref| {
+                self.infcx.instantiate_binder_with_fresh_vars(
+                    obligation.cause.span,
+                    BoundRegionConversionTime::HigherRankedType,
+                    trait_ref,
+                )
+            });
         let upcast_trait_ref = normalize_with_depth_to(
             self,
             obligation.param_env,
             obligation.cause.clone(),
             obligation.recursion_depth + 1,
-            ty::Unnormalized::new_wip(upcast_trait_ref),
+            unnormalized_upcast_trait_ref,
             &mut nested,
         );
 
         nested.extend(
             self.infcx
-                .at(&obligation.cause, obligation.param_env)
-                .eq(DefineOpaqueTypes::No, trait_predicate.trait_ref, upcast_trait_ref)
+                .eq_raw(
+                    &obligation.cause,
+                    obligation.param_env,
+                    DefineOpaqueTypes::No,
+                    trait_predicate.trait_ref,
+                    upcast_trait_ref,
+                )
                 .map(|InferOk { obligations, .. }| obligations)
                 .map_err(|_| SelectionError::Unimplemented)?,
         );
@@ -670,7 +619,7 @@ impl<'cx, 'tcx> SelectionContext<'cx, 'tcx> {
     ) -> Result<PredicateObligations<'tcx>, SelectionError<'tcx>> {
         let placeholder_predicate = self.infcx.enter_forall_and_leak_universe(obligation.predicate);
         let self_ty = self.infcx.shallow_resolve(placeholder_predicate.self_ty());
-        let ty::Coroutine(coroutine_def_id, args) = *self_ty.kind() else {
+        let ty::Coroutine(coroutine_def_id, args) = self_ty.kind() else {
             bug!("closure candidate for non-closure {:?}", obligation);
         };
 
@@ -700,7 +649,7 @@ impl<'cx, 'tcx> SelectionContext<'cx, 'tcx> {
     ) -> Result<PredicateObligations<'tcx>, SelectionError<'tcx>> {
         let placeholder_predicate = self.infcx.enter_forall_and_leak_universe(obligation.predicate);
         let self_ty = self.infcx.shallow_resolve(placeholder_predicate.self_ty());
-        let ty::Coroutine(coroutine_def_id, args) = *self_ty.kind() else {
+        let ty::Coroutine(coroutine_def_id, args) = self_ty.kind() else {
             bug!("closure candidate for non-closure {:?}", obligation);
         };
 
@@ -730,7 +679,7 @@ impl<'cx, 'tcx> SelectionContext<'cx, 'tcx> {
     ) -> Result<PredicateObligations<'tcx>, SelectionError<'tcx>> {
         let placeholder_predicate = self.infcx.enter_forall_and_leak_universe(obligation.predicate);
         let self_ty = self.infcx.shallow_resolve(placeholder_predicate.self_ty());
-        let ty::Coroutine(coroutine_def_id, args) = *self_ty.kind() else {
+        let ty::Coroutine(coroutine_def_id, args) = self_ty.kind() else {
             bug!("closure candidate for non-closure {:?}", obligation);
         };
 
@@ -760,7 +709,7 @@ impl<'cx, 'tcx> SelectionContext<'cx, 'tcx> {
     ) -> Result<PredicateObligations<'tcx>, SelectionError<'tcx>> {
         let placeholder_predicate = self.infcx.enter_forall_and_leak_universe(obligation.predicate);
         let self_ty = self.infcx.shallow_resolve(placeholder_predicate.self_ty());
-        let ty::Coroutine(coroutine_def_id, args) = *self_ty.kind() else {
+        let ty::Coroutine(coroutine_def_id, args) = self_ty.kind() else {
             bug!("closure candidate for non-closure {:?}", obligation);
         };
 
@@ -792,7 +741,7 @@ impl<'cx, 'tcx> SelectionContext<'cx, 'tcx> {
         let placeholder_predicate = self.infcx.enter_forall_and_leak_universe(obligation.predicate);
         let self_ty: Ty<'_> = self.infcx.shallow_resolve(placeholder_predicate.self_ty());
 
-        let trait_ref = match *self_ty.kind() {
+        let trait_ref = match self_ty.kind() {
             ty::Closure(..) => {
                 self.closure_trait_ref_unnormalized(self_ty, obligation.predicate.def_id())
             }
@@ -824,7 +773,7 @@ impl<'cx, 'tcx> SelectionContext<'cx, 'tcx> {
         let tcx = self.tcx();
 
         let mut nested = PredicateObligations::new();
-        let (trait_ref, kind_ty) = match *self_ty.kind() {
+        let (trait_ref, kind_ty) = match self_ty.kind() {
             ty::CoroutineClosure(_, args) => {
                 let args = args.as_coroutine_closure();
                 let trait_ref = args.coroutine_closure_sig().map_bound(|sig| {
@@ -972,20 +921,23 @@ impl<'cx, 'tcx> SelectionContext<'cx, 'tcx> {
         );
         // Normalize the obligation and expected trait refs together, because why not
         let Normalized { obligations: nested, value: (obligation_trait_ref, found_trait_ref) } =
-            ensure_sufficient_stack(|| {
-                normalize_with_depth(
-                    self,
-                    obligation.param_env,
-                    obligation.cause.clone(),
-                    obligation.recursion_depth + 1,
-                    Unnormalized::new_wip((obligation.predicate.trait_ref, found_trait_ref)),
-                )
-            });
+            normalize_with_depth(
+                self,
+                obligation.param_env,
+                obligation.cause.clone(),
+                obligation.recursion_depth + 1,
+                Unnormalized::new_wip((obligation.predicate.trait_ref, found_trait_ref)),
+            );
 
         // needed to define opaque types for tests/ui/type-alias-impl-trait/assoc-projection-ice.rs
         self.infcx
-            .at(&obligation.cause, obligation.param_env)
-            .eq(DefineOpaqueTypes::Yes, obligation_trait_ref, found_trait_ref)
+            .eq_raw(
+                &obligation.cause,
+                obligation.param_env,
+                DefineOpaqueTypes::Yes,
+                obligation_trait_ref,
+                found_trait_ref,
+            )
             .map(|InferOk { mut obligations, .. }| {
                 obligations.extend(nested);
                 obligations
@@ -1012,16 +964,16 @@ impl<'cx, 'tcx> SelectionContext<'cx, 'tcx> {
         let a_ty = self.infcx.shallow_resolve(predicate.self_ty());
         let b_ty = self.infcx.shallow_resolve(predicate.trait_ref.args.type_at(1));
 
-        let ty::Dynamic(a_data, a_region) = *a_ty.kind() else {
+        let ty::Dynamic(a_data, a_region) = a_ty.kind() else {
             bug!("expected `dyn` type in `confirm_trait_upcasting_unsize_candidate`")
         };
-        let ty::Dynamic(b_data, b_region) = *b_ty.kind() else {
+        let ty::Dynamic(b_data, b_region) = b_ty.kind() else {
             bug!("expected `dyn` type in `confirm_trait_upcasting_unsize_candidate`")
         };
 
         let source_principal = a_data.principal().unwrap().with_self_ty(tcx, a_ty);
         let unnormalized_upcast_principal =
-            ty::Unnormalized::new_wip(util::supertraits(tcx, source_principal).nth(idx).unwrap());
+            util::supertraits(tcx, source_principal).nth(idx).unwrap();
 
         let nested = self
             .match_upcast_principal(
@@ -1052,7 +1004,7 @@ impl<'cx, 'tcx> SelectionContext<'cx, 'tcx> {
 
         Ok(match (source.kind(), target.kind()) {
             // `dyn Trait + Kx + 'a` -> `dyn Trait + Ky + 'b` (auto traits and lifetime subtyping).
-            (&ty::Dynamic(data_a, r_a), &ty::Dynamic(data_b, r_b)) => {
+            (ty::Dynamic(data_a, r_a), ty::Dynamic(data_b, r_b)) => {
                 // See `assemble_candidates_for_unsizing` for more info.
                 // We already checked the compatibility of auto traits within `assemble_candidates_for_unsizing`.
                 let existential_predicates = if data_b.principal().is_some() {
@@ -1091,8 +1043,13 @@ impl<'cx, 'tcx> SelectionContext<'cx, 'tcx> {
                 // only the **lifetime bound** is changed.
                 let InferOk { mut obligations, .. } = self
                     .infcx
-                    .at(&obligation.cause, obligation.param_env)
-                    .sup(DefineOpaqueTypes::Yes, target, source_trait)
+                    .sup_raw(
+                        &obligation.cause,
+                        obligation.param_env,
+                        DefineOpaqueTypes::Yes,
+                        target,
+                        source_trait,
+                    )
                     .map_err(|_| SelectionError::Unimplemented)?;
 
                 // Register one obligation for 'a: 'b.
@@ -1109,7 +1066,7 @@ impl<'cx, 'tcx> SelectionContext<'cx, 'tcx> {
             }
 
             // `T` -> `dyn Trait`
-            (_, &ty::Dynamic(data, r)) => {
+            (_, ty::Dynamic(data, r)) => {
                 let mut object_dids = data.auto_traits().chain(data.principal_def_id());
                 if let Some(did) = object_dids.find(|did| !tcx.is_dyn_compatible(*did)) {
                     return Err(SelectionError::TraitDynIncompatible(did));
@@ -1155,18 +1112,17 @@ impl<'cx, 'tcx> SelectionContext<'cx, 'tcx> {
             }
 
             // `[T; n]` -> `[T]`
-            (&ty::Array(a, _), &ty::Slice(b)) => {
+            (ty::Array(a, _), ty::Slice(b)) => {
                 let InferOk { obligations, .. } = self
                     .infcx
-                    .at(&obligation.cause, obligation.param_env)
-                    .eq(DefineOpaqueTypes::Yes, b, a)
+                    .eq_raw(&obligation.cause, obligation.param_env, DefineOpaqueTypes::Yes, b, a)
                     .map_err(|_| SelectionError::Unimplemented)?;
 
                 ImplSource::Builtin(BuiltinImplSource::Misc, obligations)
             }
 
             // `Struct<T>` -> `Struct<U>`
-            (&ty::Adt(def, args_a), &ty::Adt(_, args_b)) => {
+            (ty::Adt(def, args_a), ty::Adt(_, args_b)) => {
                 let unsizing_params = tcx.unsizing_params_for_adt(def.did());
                 if unsizing_params.is_empty() {
                     return Err(SelectionError::Unimplemented);
@@ -1206,8 +1162,13 @@ impl<'cx, 'tcx> SelectionContext<'cx, 'tcx> {
                 let new_struct = Ty::new_adt(tcx, def, args);
                 let InferOk { obligations, .. } = self
                     .infcx
-                    .at(&obligation.cause, obligation.param_env)
-                    .eq(DefineOpaqueTypes::Yes, target, new_struct)
+                    .eq_raw(
+                        &obligation.cause,
+                        obligation.param_env,
+                        DefineOpaqueTypes::Yes,
+                        target,
+                        new_struct,
+                    )
                     .map_err(|_| SelectionError::Unimplemented)?;
                 nested.extend(obligations);
 
@@ -1239,7 +1200,7 @@ impl<'cx, 'tcx> SelectionContext<'cx, 'tcx> {
 
         let tcx = self.tcx();
         let self_ty = obligation.predicate.self_ty();
-        match *self_ty.skip_binder().kind() {
+        match self_ty.skip_binder().kind() {
             // `&mut T` and `&T` always implement `BikeshedGuaranteedNoDrop`.
             ty::Ref(..) => {}
             // `ManuallyDrop<T>` always implements `BikeshedGuaranteedNoDrop`.
@@ -1313,6 +1274,9 @@ impl<'cx, 'tcx> SelectionContext<'cx, 'tcx> {
             ty::Infer(ty::TyVar(_) | ty::FreshTy(_) | ty::FreshIntTy(_) | ty::FreshFloatTy(_)) => {
                 panic!("unexpected type `{self_ty:?}`")
             }
+
+            // FIXME(scrabsha)
+            ty::View(..) => unimplemented!(),
         }
 
         ImplSource::Builtin(BuiltinImplSource::Misc, obligations)
@@ -1329,7 +1293,7 @@ impl<'cx, 'tcx> SelectionContext<'cx, 'tcx> {
         let self_ty = obligation.predicate.self_ty();
         let ty_lifetime = obligation.predicate.map_bound(|p| p.trait_ref.args.region_at(1));
 
-        match *self_ty.skip_binder().kind() {
+        match self_ty.skip_binder().kind() {
             ty::Dynamic(_bounds, lifetime) => {
                 obligations.push(obligation.with(
                     tcx,

@@ -2,14 +2,15 @@ use std::fmt::Debug;
 use std::hash::Hash;
 use std::iter;
 use std::marker::PhantomData;
+use std::ops::ControlFlow;
 
 use rustc_ast_ir::Mutability;
 #[cfg(feature = "nightly")]
 use rustc_macros::{Decodable_NoContext, Encodable_NoContext, StableHash};
 
 use crate::inherent::*;
-use crate::visit::TypeVisitableExt as _;
-use crate::{self as ty, Interner};
+use crate::visit::{TypeSuperVisitable, TypeVisitable, TypeVisitableExt as _};
+use crate::{self as ty, Const, Interner, TypeVisitor, ValTreeKind};
 
 /// See `simplify_type`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -37,6 +38,7 @@ pub enum SimplifiedType<DefId> {
     Coroutine(DefId),
     CoroutineWitness(DefId),
     Function(usize),
+    View(DefId),
     UnsafeBinder,
     Placeholder,
     Error,
@@ -79,6 +81,9 @@ pub enum TreatParams {
 /// The idea is to get something simple that we can use to quickly decide if two types could unify,
 /// for example during method lookup. If this function returns `Some(x)` it can only unify with
 /// types for which this method returns either `Some(x)` as well or `None`.
+///
+/// See also `is_trivially_ground_ty` for the accompanying "trivially ground" concept which is
+/// further used to optimize handling of certain generic ADT cases.
 ///
 /// A special case here are parameters and projections, which are only injective
 /// if they are treated as placeholders.
@@ -142,6 +147,7 @@ pub fn simplify_type<I: Interner>(
             TreatParams::AsRigid | TreatParams::InstantiateWithInfer => None,
         },
         ty::Foreign(def_id) => Some(SimplifiedType::Foreign(def_id.into())),
+        ty::View(def, _, _) => Some(SimplifiedType::View(def.def_id().into())),
         ty::Error(_) => Some(SimplifiedType::Error),
         ty::Bound(..) | ty::Infer(_) => None,
     }
@@ -157,6 +163,117 @@ impl<DefId> SimplifiedType<DefId> {
             | SimplifiedType::Coroutine(d)
             | SimplifiedType::CoroutineWitness(d) => Some(d),
             _ => None,
+        }
+    }
+}
+
+/// Returns the trait impl's self ty, if it is trivially ground.
+pub fn trait_impl_trivially_ground_self_ty<I: Interner>(
+    cx: I,
+    impl_def_id: I::ImplId,
+) -> Option<I::Ty> {
+    let self_ty = cx.impl_trait_ref(impl_def_id).skip_binder().self_ty();
+    is_trivially_ground_ty::<I>(self_ty).then_some(self_ty)
+}
+
+/// Roughly speaking, a "trivially ground" type must be ground (variable free) and normalized (in
+/// the simplest representation). This is interesting because two `Ty`s that are "trivially ground"
+/// unify iff they are equal. I.e. they can be unified with `==`, which is very fast.
+///
+/// The following things are trivially ground.
+/// - Leaf types with no type/const/region arguments: `bool`, `char`, integers, floats, `str`,
+///   `!`, and foreign types.
+/// - Certain non-leaf types (ADTs, tuples, arrays, slices, raw pointers) whose generic type and
+///   const arguments are themselves trivially ground.
+///
+/// The following things are not trivially ground.
+/// - Inference variables of any kind.
+/// - Type parameters.
+/// - Regions of any kind.
+/// - Escaping bound variables (because equal bound variables can differ in how they are named).
+/// - Aliases of any kind.
+/// - Errors (which are treated like variables in that they can unify with anything).
+/// - Consts, other than trivial leaf consts.
+///
+/// The trivial groundness property is used to optimize candidate selection, most notably in cases
+/// where a single generic ADT is instantiated many times. E.g. `bitmaps` has a type `BitsImpl<N>`
+/// that is instantiated over 1024 distinct values of `N`, all of which impl a single trait `Bits`.
+///
+/// As implied by the qualifier "trivially", this function is conservative and may produce false
+/// negatives. This is ok because the trivial groundness property is only used for optimization
+/// purposes. There is a traversal budget to ensure pathological type nesting doesn't hurt
+/// performance.
+pub fn is_trivially_ground_ty<I: Interner>(ty: I::Ty) -> bool {
+    !ty.has_regions()
+        && ty.visit_with(&mut TriviallyGroundTyVisitor { remaining: 64 }).is_continue()
+}
+
+struct TriviallyGroundTyVisitor {
+    /// How many more ty/const checks are we willing to do?
+    remaining: usize,
+}
+
+impl<I: Interner> TypeVisitor<I> for TriviallyGroundTyVisitor {
+    type Result = ControlFlow<()>;
+
+    fn visit_ty(&mut self, ty: I::Ty) -> Self::Result {
+        if self.remaining == 0 {
+            return ControlFlow::Break(());
+        }
+        self.remaining -= 1;
+
+        match ty.kind() {
+            // Trivially ground leaf types.
+            ty::Bool
+            | ty::Char
+            | ty::Int(_)
+            | ty::Uint(_)
+            | ty::Float(_)
+            | ty::Str
+            | ty::Never
+            | ty::Foreign(_) => ControlFlow::Continue(()),
+
+            // These non-leaf types are trivially ground if the types/consts within are
+            // trivially ground.
+            ty::Adt(..) | ty::Tuple(_) | ty::Array(..) | ty::Slice(..) | ty::RawPtr(..) => {
+                ty.super_visit_with(self)
+            }
+
+            // These are categorized as not trivially ground. Some of them probably could be, but
+            // it hasn't been necessary for the optimizations that involve trivial groundness.
+            ty::Pat(..)
+            | ty::Dynamic(..)
+            | ty::Ref(..)
+            | ty::FnDef(..)
+            | ty::Closure(..)
+            | ty::CoroutineClosure(..)
+            | ty::Coroutine(..)
+            | ty::CoroutineWitness(..)
+            | ty::FnPtr(..)
+            | ty::UnsafeBinder(_)
+            | ty::Placeholder(..)
+            | ty::View(..)
+            | ty::Param(_)
+            | ty::Alias(..)
+            | ty::Error(_)
+            | ty::Bound(..)
+            | ty::Infer(_) => ControlFlow::Break(()),
+        }
+    }
+
+    fn visit_const(&mut self, ct: Const<I>) -> Self::Result {
+        if self.remaining == 0 {
+            return ControlFlow::Break(());
+        }
+        self.remaining -= 1;
+
+        // Only trivial leaf consts are accepted.
+        if let ty::ConstKind::Value(val) = ct.kind()
+            && let ValTreeKind::Leaf(_) = val.valtree().kind()
+        {
+            ControlFlow::Continue(())
+        } else {
+            ControlFlow::Break(())
         }
     }
 }
@@ -234,13 +351,18 @@ impl<I: Interner, const INSTANTIATE_LHS_WITH_INFER: bool, const INSTANTIATE_RHS_
         // recursively reachable via `types_may_unify_inner` which already
         // increments the depth for us.
         let may_unify = |(obl, imp): (I::GenericArg, I::GenericArg)| {
-            match (obl.kind(), imp.kind()) {
+            match obl.kind() {
                 // We don't fast reject based on regions.
-                (ty::GenericArgKind::Lifetime(_), ty::GenericArgKind::Lifetime(_)) => true,
-                (ty::GenericArgKind::Type(obl), ty::GenericArgKind::Type(imp)) => {
+                ty::GenericArgKind::Lifetime(_) => {
+                    debug_assert!(matches!(imp.kind(), ty::GenericArgKind::Lifetime(_)));
+                    true
+                }
+                ty::GenericArgKind::Type(obl) if let ty::GenericArgKind::Type(imp) = imp.kind() => {
                     self.types_may_unify_inner(obl, imp, depth)
                 }
-                (ty::GenericArgKind::Const(obl), ty::GenericArgKind::Const(imp)) => {
+                ty::GenericArgKind::Const(obl)
+                    if let ty::GenericArgKind::Const(imp) = imp.kind() =>
+                {
                     self.consts_may_unify_inner(obl, imp)
                 }
                 _ => panic!("kind mismatch: {obl:?} {imp:?}"),
@@ -297,6 +419,9 @@ impl<I: Interner, const INSTANTIATE_LHS_WITH_INFER: bool, const INSTANTIATE_RHS_
             | ty::Foreign(_)
             | ty::Placeholder(_)
             | ty::UnsafeBinder(_) => {}
+
+            // FIXME(scrabsha)
+            ty::View(..) => unimplemented!(),
         };
 
         // The type system needs to support exponentially large types
@@ -470,18 +595,27 @@ impl<I: Interner, const INSTANTIATE_LHS_WITH_INFER: bool, const INSTANTIATE_RHS_
 
             ty::UnsafeBinder(lhs_ty) => match rhs.kind() {
                 ty::UnsafeBinder(rhs_ty) => {
-                    self.types_may_unify(lhs_ty.skip_binder(), rhs_ty.skip_binder())
+                    self.types_may_unify_inner(lhs_ty.skip_binder(), rhs_ty.skip_binder(), depth)
                 }
                 _ => false,
             },
 
             ty::Error(..) => true,
+
+            ty::View(lhs_def, lhs_args, lhs_fields) => match rhs.kind() {
+                ty::View(rhs_def, rhs_args, rhs_fields) => {
+                    lhs_def == rhs_def
+                        && self.args_may_unify_inner(lhs_args, rhs_args, depth)
+                        && self.types_may_unify_inner(lhs_fields, rhs_fields, depth)
+                }
+                _ => false,
+            },
         }
     }
 
     // Unlike `types_may_unify_inner`, this does not take a depth as
     // we never recurse from this function.
-    fn consts_may_unify_inner(self, lhs: I::Const, rhs: I::Const) -> bool {
+    fn consts_may_unify_inner(self, lhs: Const<I>, rhs: Const<I>) -> bool {
         match rhs.kind() {
             ty::ConstKind::Param(_) => {
                 if INSTANTIATE_RHS_WITH_INFER {

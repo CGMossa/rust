@@ -1,52 +1,70 @@
 use std::mem;
 use std::ops::ControlFlow;
 
-#[cfg(feature = "nightly")]
-use rustc_macros::StableHash;
 use rustc_type_ir::data_structures::HashSet;
 use rustc_type_ir::inherent::*;
-use rustc_type_ir::region_constraint::RegionConstraint;
+use rustc_type_ir::predicates::Predicate;
+use rustc_type_ir::region_constraint::{Assumptions, RegionConstraint};
 use rustc_type_ir::relate::Relate;
 use rustc_type_ir::relate::solver_relating::RelateExt;
-use rustc_type_ir::search_graph::{CandidateHeadUsages, LowerAvailableDepth, PathKind};
+use rustc_type_ir::search_graph::{
+    CandidateHeadUsages, LowerAvailableDepth, PathKind, RequiredDepth,
+};
 use rustc_type_ir::solve::{
     AccessedOpaques, ExternalRegionConstraints, FetchEligibleAssocItemResponse, MaybeInfo,
     NoSolutionOrRerunNonErased, OpaqueTypesJank, QueryResultOrRerunNonErased, RerunCondition,
-    RerunNonErased, RerunReason, RerunResultExt, SmallCopyList,
+    RerunNonErased, RerunReason, RerunResultExt, TyOrConstInferVar,
 };
+use rustc_type_ir::transmute::Answer;
 use rustc_type_ir::{
-    self as ty, CanonicalVarValues, ClauseKind, InferCtxtLike, Interner, MayBeErased,
-    OpaqueTypeKey, PredicateKind, Region, TypeFoldable, TypeSuperVisitable, TypeVisitable,
-    TypeVisitableExt, TypeVisitor, TypingMode, eager_resolve_vars,
+    self as ty, CanonicalQueryInput, ClauseKind, Const, InferCtxtLike, Interner, MayBeErased,
+    OpaqueTypeKey, PredicateKind, PredicateProxy, Region, RegionVid, TypeFoldable,
+    TypeSuperVisitable, TypeVisitable, TypeVisitableExt, TypeVisitor, TypingMode,
+    TypingModeEqWrapper, max_universe,
 };
 use thin_vec::ThinVec;
 use tracing::{Level, debug, instrument, trace, warn};
 
 use super::has_only_region_constraints;
-use crate::canonical::{
-    canonicalize_goal, canonicalize_response, instantiate_and_apply_query_response,
-    response_no_constraints_raw,
-};
+use crate::canonical::canonicalizer::Canonicalizer;
+use crate::canonical::{instantiate_and_apply_query_response, response_no_constraints_raw};
 use crate::coherence;
 use crate::delegate::SolverDelegate;
 use crate::normalize::{NormalizationFolder, NormalizationWasAmbiguous};
 use crate::placeholder::BoundVarReplacer;
 use crate::solve::eval_ctxt::fast_path::{
-    RerunStalled, compute_goal_fast_path, rerunning_stalled_goal_may_make_progress,
+    RerunStalled, compute_goal_fast_path, inlined_rerunning_stalled_goal_may_make_progress,
+    rerunning_stalled_goal_may_make_progress,
 };
 use crate::solve::fast_path::compute_goal_fast_path_cold;
 use crate::solve::search_graph::SearchGraph;
 use crate::solve::ty::may_use_unstable_feature;
 use crate::solve::{
-    CanonicalInput, CanonicalResponse, Certainty, ExternalConstraintsData, FIXPOINT_STEP_LIMIT,
-    Goal, GoalEvaluation, GoalSource, GoalStalledOn, GoalStalledOnOpaques, HasChanged, MaybeCause,
-    NestedNormalizationGoals, NoSolution, QueryInput, QueryResult, Response, SucceededInErased,
-    VisibleForLeakCheck, inspect,
+    CanonicalResponse, Certainty, ExternalConstraintsData, FIXPOINT_STEP_LIMIT, Goal,
+    GoalEvaluation, GoalSource, GoalStalledOn, GoalStalledOnOpaques, HasChanged, IsIdentity,
+    MaybeCause, NestedNormalizationGoals, NoSolution, QueryInput, QueryResult, Response,
+    SucceededInErased, VisibleForLeakCheck, inspect,
 };
 
 pub mod fast_path;
 mod probe;
 mod solver_region_constraints;
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub(super) enum ForallBinderKind {
+    Other,
+    CoroutineWitness,
+}
+
+impl ForallBinderKind {
+    pub(super) fn for_self_ty<I: Interner>(self_ty: I::Ty) -> Self {
+        if matches!(self_ty.kind(), ty::CoroutineWitness(..)) {
+            Self::CoroutineWitness
+        } else {
+            Self::Other
+        }
+    }
+}
 
 /// The kind of goal we're currently proving.
 ///
@@ -60,24 +78,26 @@ enum CurrentGoalKind {
     /// These are currently the only goals whose impl where-clauses are considered to be
     /// productive steps.
     CoinductiveTrait,
-    // FIXME: Consider renaming `PredicateKind::NormalizesTo` to match with this
-    /// Unlike other goals, `NormalizesTo` goals aren't independent goals but just implementation
-    /// details for handling projections of associated terms. When we encounter a `Projection` goal
-    /// whose `projection_term` is an associated term, we create a `NormalizesTo` goal whose
-    /// expected term is fully unconstrained and evaluate it.
+    /// A `ProjectionGoal`. These are temporarily special wrt to cycle handling.
+    Projection,
+    /// Unlike other goals, `SelectAssocCandidate` goals aren't independent goals but just
+    /// implementation details for handling projections of associated terms. When we encounter a
+    /// `Projection` goal whose `projection_term` is an associated term, we create a
+    /// `SelectAssocCandidate` goal whose expected term is fully unconstrained and evaluate it.
     ///
-    /// This would weaken inference however, as the nested goals of normalizes-to never get the
-    /// inference constraints from the actual expected term. We just gather candidates from the
-    /// normalizes-to goal and return any ambiguous nested goals of it to the caller (`Projection
-    /// goal`). The caller handle and evaluate them as if they were its own nested goals.
+    /// This would weaken inference however, as the nested goals of select-assoc-candidate never
+    /// get the inference constraints from the actual expected term. We just gather candidates from
+    /// the select-assoc-candidate goal and return any ambiguous nested goals of it to the caller
+    /// (`Projection goal`). The caller handle and evaluate them as if they were its own nested
+    /// goals.
     ///
-    /// Because of this, evaluating a normalizes-to goal is computing candidates for projection of
-    /// an associated term and it never leaks out of the solver.
-    ProjectionComputeAssocTermCandidate,
+    /// Because of this, evaluating a select-assoc-candidate goal is computing candidates for
+    /// projection of an associated term and it never leaks out of the solver.
+    SelectAssocCandidate,
 }
 
 impl CurrentGoalKind {
-    fn from_query_input<I: Interner>(cx: I, input: QueryInput<I, I::Predicate>) -> CurrentGoalKind {
+    fn from_query_input<I: Interner>(cx: I, input: QueryInput<I, Predicate<I>>) -> CurrentGoalKind {
         match input.goal.predicate.kind().skip_binder() {
             ty::PredicateKind::Clause(ty::ClauseKind::Trait(pred)) => {
                 if cx.trait_is_coinductive(pred.trait_ref.def_id) {
@@ -86,9 +106,8 @@ impl CurrentGoalKind {
                     CurrentGoalKind::Misc
                 }
             }
-            ty::PredicateKind::NormalizesTo(_) => {
-                CurrentGoalKind::ProjectionComputeAssocTermCandidate
-            }
+            ty::PredicateKind::Clause(ty::ClauseKind::Projection(_)) => CurrentGoalKind::Projection,
+            ty::PredicateKind::SelectAssocCandidate(_) => CurrentGoalKind::SelectAssocCandidate,
             _ => CurrentGoalKind::Misc,
         }
     }
@@ -104,7 +123,7 @@ where
     ///
     /// NOTE: The `InferCtxt` that backs the `EvalCtxt` is intentionally private,
     /// because the `InferCtxt` is much more general than `EvalCtxt`. Methods such
-    /// as  `take_registered_region_obligations` can mess up query responses,
+    /// as  `take_registered_type_outlives_constraints` can mess up query responses,
     /// using `At::normalize` is totally wrong, calling `evaluate_root_goal` can
     /// cause coinductive unsoundness, etc.
     ///
@@ -123,18 +142,8 @@ where
     /// What kind of goal we're currently computing, see the enum definition
     /// for more info.
     current_goal_kind: CurrentGoalKind,
-    pub(super) var_values: CanonicalVarValues<I>,
+    pub(super) var_values: I::GenericArgs,
 
-    /// The highest universe index nameable by the caller.
-    ///
-    /// When we enter a new binder inside of the query we create new universes
-    /// which the caller cannot name. We have to be careful with variables from
-    /// these new universes when creating the query response.
-    ///
-    /// Both because these new universes can prevent us from reaching a fixpoint
-    /// if we have a coinductive cycle and because that's the only way we can return
-    /// new placeholders to the caller.
-    pub(super) max_input_universe: ty::UniverseIndex,
     /// The opaque types from the canonical input. We only need to return opaque types
     /// which have been added to the storage while evaluating this goal.
     pub(super) initial_opaque_types_storage_num_entries:
@@ -142,7 +151,7 @@ where
 
     pub(super) search_graph: &'a mut SearchGraph<D>,
 
-    nested_goals: Vec<(GoalSource, Goal<I, I::Predicate>, Option<GoalStalledOn<I>>)>,
+    nested_goals: Vec<(GoalSource, Goal<I, Predicate<I>>, Option<GoalStalledOn>)>,
 
     pub(super) origin_span: I::Span,
 
@@ -155,16 +164,9 @@ where
     tainted: Result<(), NoSolution>,
 
     /// Tracks accesses of opaque types while in [`TypingMode::ErasedNotCoherence`].
-    pub(super) opaque_accesses: AccessedOpaques<I>,
+    pub(super) opaque_accesses: AccessedOpaques,
 
     pub(super) inspect: inspect::EvaluationStepBuilder<D>,
-}
-
-#[derive(PartialEq, Eq, Debug, Hash, Clone, Copy)]
-#[cfg_attr(feature = "nightly", derive(StableHash))]
-pub enum GenerateProofTree {
-    Yes,
-    No,
 }
 
 pub trait SolverDelegateEvalExt: SolverDelegate {
@@ -174,10 +176,14 @@ pub trait SolverDelegateEvalExt: SolverDelegate {
     /// search graph which would break cycle detection.
     fn evaluate_root_goal(
         &self,
-        goal: Goal<Self::Interner, <Self::Interner as Interner>::Predicate>,
+        goal: Goal<Self::Interner, Predicate<Self::Interner>>,
         span: <Self::Interner as Interner>::Span,
-        stalled_on: Option<GoalStalledOn<Self::Interner>>,
+        stalled_on: Option<GoalStalledOn>,
     ) -> Result<GoalEvaluation<Self::Interner>, NoSolution>;
+
+    /// Checks whether a stalled goal would remain stalled if re-evaluated, without consuming
+    /// `stalled_on`.
+    fn goal_remains_stalled(&self, stalled_on: &GoalStalledOn) -> bool;
 
     /// Checks whether evaluating `goal` may hold while treating not-yet-defined
     /// opaque types as being kind of rigid.
@@ -185,7 +191,7 @@ pub trait SolverDelegateEvalExt: SolverDelegate {
     /// See the comment on [OpaqueTypesJank] for more details.
     fn root_goal_may_hold_opaque_types_jank(
         &self,
-        goal: Goal<Self::Interner, <Self::Interner as Interner>::Predicate>,
+        goal: Goal<Self::Interner, Predicate<Self::Interner>>,
     ) -> bool;
 
     /// Check whether evaluating `goal` with a depth of `root_depth` may
@@ -198,14 +204,14 @@ pub trait SolverDelegateEvalExt: SolverDelegate {
     fn root_goal_may_hold_with_depth(
         &self,
         root_depth: usize,
-        goal: Goal<Self::Interner, <Self::Interner as Interner>::Predicate>,
+        goal: Goal<Self::Interner, Predicate<Self::Interner>>,
     ) -> bool;
 
     // FIXME: This is only exposed because we need to use it in `analyse.rs`
     // which is not yet uplifted. Once that's done, we should remove this.
     fn evaluate_root_goal_for_proof_tree(
         &self,
-        goal: Goal<Self::Interner, <Self::Interner as Interner>::Predicate>,
+        goal: Goal<Self::Interner, Predicate<Self::Interner>>,
         span: <Self::Interner as Interner>::Span,
     ) -> (
         Result<NestedNormalizationGoals<Self::Interner>, NoSolution>,
@@ -221,17 +227,17 @@ where
     #[instrument(level = "debug", skip(self), ret)]
     fn evaluate_root_goal(
         &self,
-        goal: Goal<I, I::Predicate>,
+        goal: Goal<I, Predicate<I>>,
         span: I::Span,
-        stalled_on: Option<GoalStalledOn<I>>,
+        stalled_on: Option<GoalStalledOn>,
     ) -> Result<GoalEvaluation<I>, NoSolution> {
         // Run fast paths *before* building an `EvalCtxt`, saving a little bit of time.
-        if let RerunStalled::WontMakeProgress(stalled_certainty) =
+        if let RerunStalled::WontMakeProgress(stalled_maybe_info) =
             rerunning_stalled_goal_may_make_progress(self, stalled_on.as_ref())
         {
             return Ok(GoalEvaluation {
                 goal,
-                certainty: stalled_certainty,
+                certainty: Certainty::Maybe(stalled_maybe_info),
                 has_changed: HasChanged::No,
                 stalled_on,
             });
@@ -260,16 +266,22 @@ where
         }
     }
 
+    // This function is very hot and has a single call site.
+    #[inline(always)]
+    fn goal_remains_stalled(&self, stalled_on: &GoalStalledOn) -> bool {
+        match inlined_rerunning_stalled_goal_may_make_progress(self, Some(stalled_on)) {
+            RerunStalled::WontMakeProgress(_) => true,
+            RerunStalled::MayMakeProgress => false,
+        }
+    }
+
     #[instrument(level = "debug", skip(self), ret)]
     fn root_goal_may_hold_opaque_types_jank(
         &self,
-        goal: Goal<Self::Interner, <Self::Interner as Interner>::Predicate>,
+        goal: Goal<Self::Interner, Predicate<Self::Interner>>,
     ) -> bool {
         self.probe(|| {
-            EvalCtxt::enter_root(self, self.cx().recursion_limit(), I::Span::dummy(), |ecx| {
-                ecx.evaluate_goal(GoalSource::Misc, goal, None)
-            })
-            .is_ok_and(|r| match r.certainty {
+            self.evaluate_root_goal(goal, I::Span::dummy(), None).is_ok_and(|r| match r.certainty {
                 Certainty::Yes => true,
                 Certainty::Maybe(MaybeInfo {
                     cause: _,
@@ -286,7 +298,7 @@ where
     fn root_goal_may_hold_with_depth(
         &self,
         root_depth: usize,
-        goal: Goal<Self::Interner, <Self::Interner as Interner>::Predicate>,
+        goal: Goal<Self::Interner, Predicate<Self::Interner>>,
     ) -> bool {
         self.probe(|| {
             EvalCtxt::enter_root(self, root_depth, I::Span::dummy(), |ecx| {
@@ -299,7 +311,7 @@ where
     #[instrument(level = "debug", skip(self))]
     fn evaluate_root_goal_for_proof_tree(
         &self,
-        goal: Goal<I, I::Predicate>,
+        goal: Goal<I, Predicate<I>>,
         span: I::Span,
     ) -> (Result<NestedNormalizationGoals<I>, NoSolution>, inspect::GoalEvaluation<I>) {
         let mut result =
@@ -315,13 +327,13 @@ where
 }
 
 /// The old solver doesn't check depth requirement when looking up cache while the next solver
-/// does so. Thus the next solver is more prone to overflow.
-/// To mitigate breakages, we re-evaluate the overflowed goal with doubled recursion limit
-/// and emit a FCW if it succeeds.
+/// does so. Thus the next solver is more prone to overflow. To mitigate breakages, we re-evaluate
+/// the overflowed goal with doubled recursion limit and emit a FCW if doing so prevents overflow.
+///
 /// See the doc comment on `RECURSION_DEPTH_EXCEEDING_LIMIT` and #159228 for more details.
 fn maybe_evaluate_root_goal_with_higher_recursion_limit<D, I>(
     delegate: &D,
-    goal: Goal<I, I::Predicate>,
+    goal: Goal<I, Predicate<I>>,
     span: I::Span,
     initial_result: &mut Result<GoalEvaluation<I>, NoSolutionOrRerunNonErased>,
 ) where
@@ -343,28 +355,27 @@ fn maybe_evaluate_root_goal_with_higher_recursion_limit<D, I>(
             EvalCtxt::enter_root(delegate, delegate.cx().recursion_limit() * 2, span, |ecx| {
                 ecx.evaluate_goal_no_fast_paths(GoalSource::Misc, goal)
             });
-        if let Ok(goal_evaluation) = &rerun_result
-            && goal_evaluation.certainty.is_yes()
-        {
-            Ok(rerun_result)
-        } else {
+
+        if rerun_result.as_ref().is_ok_and(|evaluation| evaluation.certainty.is_overflow()) {
             Err(())
+        } else {
+            Ok(rerun_result)
         }
     });
     if let Ok(rerun_result) = rerun_result {
-        delegate.cx().emit_next_solver_overflow_fcw(predicate, span);
+        delegate.emit_next_solver_overflow_fcw(goal.with(delegate.cx(), predicate), span);
         *initial_result = rerun_result;
     }
 }
 
 /// The old solver doesn't check depth requirement when looking up cache while the next solver
-/// does so. Thus the next solver is more prone to overflow.
-/// To mitigate breakages, we re-evaluate the overflowed goal with doubled recursion limit
-/// and emit a FCW if it succeeds.
+/// does so. Thus the next solver is more prone to overflow. To mitigate breakages, we re-evaluate
+/// the overflowed goal with doubled recursion limit and emit a FCW if doing so prevents overflow.
+///
 /// See the doc comment on `RECURSION_DEPTH_EXCEEDING_LIMIT` and #159228 for more details.
 fn maybe_evaluate_root_goal_for_proof_tree_with_higher_recursion_limit<D, I>(
     delegate: &D,
-    goal: Goal<I, I::Predicate>,
+    goal: Goal<I, Predicate<I>>,
     span: I::Span,
     initial_result: &mut (
         Result<NestedNormalizationGoals<I>, NoSolution>,
@@ -392,17 +403,16 @@ fn maybe_evaluate_root_goal_for_proof_tree_with_higher_recursion_limit<D, I>(
             span,
             delegate.cx().recursion_limit() * 2,
         );
-        if let Ok(response) = &new_goal_evaluation.result
-            && response.value.certainty.is_yes()
-        {
-            Ok((new_result, new_goal_evaluation))
-        } else {
+
+        if new_goal_evaluation.result.is_ok_and(|response| response.value.certainty.is_overflow()) {
             Err(())
+        } else {
+            Ok((new_result, new_goal_evaluation))
         }
     });
     if let Ok(rerun_result) = rerun_result {
-        let predicate: I::Predicate = goal_evaluation.uncanonicalized_goal.predicate;
-        delegate.cx().emit_next_solver_overflow_fcw(predicate, span);
+        let predicate: Predicate<I> = goal_evaluation.uncanonicalized_goal.predicate;
+        delegate.emit_next_solver_overflow_fcw(goal.with(delegate.cx(), predicate), span);
         *initial_result = rerun_result;
     }
 }
@@ -417,43 +427,29 @@ where
     }
 
     /// Computes the `PathKind` for the step from the current goal to the
-    /// nested goal required due to `source`.
+    /// nested goal. See #136824 for a more detailed reasoning for this why we care about
+    /// the step from a goal to its nested goals.
     ///
-    /// See #136824 for a more detailed reasoning for this behavior. We
-    /// consider cycles to be coinductive if they 'step into' a where-clause
-    /// of a coinductive trait. We will likely extend this function in the future
-    /// and will need to clearly document it in the rustc-dev-guide before
-    /// stabilization.
-    pub(super) fn step_kind_for_source(&self, source: GoalSource) -> PathKind {
-        match source {
-            // We treat these goals as unknown for now. It is likely that most miscellaneous
-            // nested goals will be converted to an inductive variant in the future.
-            //
-            // Having unknown cycles is always the safer option, as changing that to either
-            // succeed or hard error is backwards compatible. If we incorrectly treat a cycle
-            // as inductive even though it should not be, it may be unsound during coherence and
-            // fixing it may cause inference breakage or introduce ambiguity.
-            GoalSource::Misc => PathKind::Unknown,
-            GoalSource::NormalizeGoal(path_kind) => path_kind,
-            GoalSource::ImplWhereBound => match self.current_goal_kind {
-                // We currently only consider a cycle coinductive if it steps
-                // into a where-clause of a coinductive trait.
-                CurrentGoalKind::CoinductiveTrait => PathKind::Coinductive,
-                // We probably want to make all traits coinductive in the future,
-                // so we treat cycles involving where-clauses of not-yet coinductive
-                // traits as ambiguous for now.
-                CurrentGoalKind::Misc | CurrentGoalKind::ProjectionComputeAssocTermCandidate => {
-                    PathKind::Unknown
-                }
-            },
-            // Relating types is always unproductive. If we were to map proof trees to
-            // corecursive functions as explained in #136824, relating types never
-            // introduces a constructor which could cause the recursion to be guarded.
-            GoalSource::TypeRelating => PathKind::Inductive,
-            // These goal sources are likely unproductive and can be changed to
-            // `PathKind::Inductive`. Keeping them as unknown until we're confident
-            // about this and have an example where it is necessary.
-            GoalSource::AliasBoundConstCondition | GoalSource::AliasWellFormed => PathKind::Unknown,
+    /// For now we're entirely ignoring the reason why the current goal depends on the
+    /// nested goal and instead only depend on the current goal itself. This closely
+    /// matches the old solver. This is something we'll likely improve as we go forward
+    /// afterwards.
+    // FIXME(-Znext-solver=coinductive): Nothing interesting going on here right now
+    // and we're ignoring the goal source. We should change this going forward.
+    pub(super) fn step_kind_to_nested(&self, _source: GoalSource) -> PathKind {
+        match self.current_goal_kind {
+            // We currently consider a cycle involving a trait goal for a coinductive
+            // trait as coinductive as long as it otherwise only includes normalization.
+            CurrentGoalKind::CoinductiveTrait => PathKind::Coinductive,
+            // We do need to treat cycles involving only coinductive trait goals
+            // and normalization as coinductive due to trait-system-refactor-initiative#10.
+            CurrentGoalKind::SelectAssocCandidate | CurrentGoalKind::Projection => {
+                PathKind::Unknown
+            }
+            // We probably want to make all traits coinductive in the future,
+            // so we treat cycles involving where-clauses of not-yet coinductive
+            // traits as ambiguous for now.
+            CurrentGoalKind::Misc => PathKind::ForcedAmbiguity,
         }
     }
 
@@ -476,10 +472,9 @@ where
 
             // Only relevant when canonicalizing the response,
             // which we don't do within this evaluation context.
-            max_input_universe: ty::UniverseIndex::ROOT,
             initial_opaque_types_storage_num_entries: Default::default(),
             var_kinds: Default::default(),
-            var_values: CanonicalVarValues::dummy(),
+            var_values: Default::default(),
             current_goal_kind: CurrentGoalKind::Misc,
             origin_span,
             tainted: Ok(()),
@@ -505,14 +500,15 @@ where
     pub(super) fn enter_canonical<T>(
         cx: I,
         search_graph: &'a mut SearchGraph<D>,
-        canonical_input: CanonicalInput<I>,
+        canonical_input: I::CanonicalInput,
         proof_tree_builder: &mut inspect::ProofTreeBuilder<D>,
         f: impl FnOnce(
             &mut EvalCtxt<'_, D>,
-            Goal<I, I::Predicate>,
+            Goal<I, Predicate<I>>,
         ) -> Result<T, NoSolutionOrRerunNonErased>,
-    ) -> (Result<T, NoSolution>, AccessedOpaques<I>) {
+    ) -> (Result<T, NoSolution>, AccessedOpaques) {
         let (ref delegate, input, var_values) = D::build_with_canonical(cx, &canonical_input);
+        let var_values = var_values.var_values;
         for (key, ty) in input.predefined_opaques_in_body.iter() {
             let prev = delegate.register_hidden_type_in_storage(key, ty, I::Span::dummy());
             // It may be possible that two entries in the opaque type storage end up
@@ -536,12 +532,12 @@ where
             assert!(delegate.clone_opaque_types_lookup_table().is_empty());
         }
 
+        debug_assert_eq!(canonical_input.canonical.max_universe, ty::UniverseIndex::ROOT);
         let mut ecx = EvalCtxt {
             delegate,
             var_kinds: canonical_input.canonical.var_kinds,
             var_values,
             current_goal_kind: CurrentGoalKind::from_query_input(cx, input),
-            max_input_universe: canonical_input.canonical.max_universe,
             initial_opaque_types_storage_num_entries,
             search_graph,
             nested_goals: Default::default(),
@@ -552,7 +548,7 @@ where
         };
 
         let result = f(&mut ecx, input.goal);
-        ecx.inspect.probe_final_state(ecx.delegate, ecx.max_input_universe);
+        ecx.inspect.probe_final_state(ecx.delegate);
         proof_tree_builder.finish_evaluation_step(ecx.inspect);
 
         if canonical_input.typing_mode.0.is_erased_not_coherence() {
@@ -581,6 +577,61 @@ where
         )
     }
 
+    /// Whether two canonical responses are exactly equal except for their
+    /// region constraints.
+    pub(super) fn responses_equal_modulo_region_constraints(
+        &self,
+        a: &CanonicalResponse<I>,
+        b: &CanonicalResponse<I>,
+    ) -> bool {
+        if a == b {
+            return true;
+        }
+
+        // We currently only ever use this function if `a` doesn't have region constraints.
+        // This means we only recanonicalize `b`. Could change this if necessary.
+        debug_assert!(a.value.external_constraints.region_constraints.is_empty());
+
+        // This is quite ugly. We instantiate the response as if it were a query input
+        // and then recanonicalize it without its region constraints.
+        //
+        // We can't simply compare all other fields of the response here as there can
+        // be some inference variables and placeholders created inside of a query which
+        // are only mentioned in the region constraints. This then changes the indices
+        // of things canonicalized later.
+        let cx: I = self.cx();
+        let input: CanonicalQueryInput<I, Response<I>> = CanonicalQueryInput {
+            canonical: b.clone(),
+            typing_mode: TypingModeEqWrapper(self.typing_mode()),
+        };
+        let (ref delegate, instantiated_response, _) = D::build_with_canonical(cx, &input);
+        let Response { certainty, var_values, var_values_is_identity, external_constraints } =
+            instantiated_response;
+        let ExternalConstraintsData {
+            region_constraints: _,
+            opaque_types,
+            normalization_nested_goals,
+        } = &*external_constraints;
+        let b_no_regions = Canonicalizer::canonicalize_response(
+            delegate,
+            Response {
+                certainty,
+                var_values,
+                var_values_is_identity,
+                external_constraints: self.cx().mk_external_constraints(ExternalConstraintsData {
+                    region_constraints: match cx.assumptions_on_binders_any() {
+                        true => ExternalRegionConstraints::NextGen(RegionConstraint::new_true()),
+                        false => ExternalRegionConstraints::Old(vec![]),
+                    },
+                    opaque_types: opaque_types.clone(),
+                    normalization_nested_goals: normalization_nested_goals.clone(),
+                }),
+            },
+        );
+
+        a == &b_no_regions
+    }
+
     pub(super) fn ignore_candidate_head_usages(&mut self, usages: CandidateHeadUsages) {
         self.search_graph.ignore_candidate_head_usages(usages);
     }
@@ -590,15 +641,15 @@ where
     fn evaluate_goal(
         &mut self,
         source: GoalSource,
-        goal: Goal<I, I::Predicate>,
-        stalled_on: Option<GoalStalledOn<I>>,
+        goal: Goal<I, Predicate<I>>,
+        stalled_on: Option<GoalStalledOn>,
     ) -> Result<GoalEvaluation<I>, NoSolutionOrRerunNonErased> {
-        if let RerunStalled::WontMakeProgress(stalled_certainty) =
+        if let RerunStalled::WontMakeProgress(stalled_maybe_info) =
             rerunning_stalled_goal_may_make_progress(self.delegate, stalled_on.as_ref())
         {
             return Ok(GoalEvaluation {
                 goal,
-                certainty: stalled_certainty,
+                certainty: Certainty::Maybe(stalled_maybe_info),
                 has_changed: HasChanged::No,
                 stalled_on,
             });
@@ -622,34 +673,144 @@ where
     fn evaluate_goal_no_fast_paths(
         &mut self,
         source: GoalSource,
-        goal: Goal<I, I::Predicate>,
+        goal: Goal<I, Predicate<I>>,
     ) -> Result<GoalEvaluation<I>, NoSolutionOrRerunNonErased> {
-        let (normalization_nested_goals, goal_evaluation) =
-            self.evaluate_goal_raw(source, goal, LowerAvailableDepth::Yes)?;
+        let (normalization_nested_goals, goal_evaluation) = self.evaluate_goal_raw(source, goal)?;
         assert!(normalization_nested_goals.is_empty());
         Ok(goal_evaluation)
     }
 
+    fn evaluate_in_search_graph(
+        &mut self,
+        canonical_goal: I::CanonicalInput,
+        step_kind: PathKind,
+    ) -> (Result<CanonicalResponse<I>, NoSolution>, AccessedOpaques) {
+        let increase_depth_for_nested =
+            match canonical_goal.canonical.value.goal.predicate.kind().skip_binder() {
+                // We don't lower the available depth for the `SelectAssocCandidate` goal, as
+                // evaluating it is an extra step only exists in the new solver that behaves like a
+                // function call rather than an independent nested goal evaluation. So, decreasing
+                // the available depth may end up regressions which hit the recursion limits for
+                // crates compiled well with the old solver.
+                ty::PredicateKind::SelectAssocCandidate(_) => LowerAvailableDepth::No,
+                // We also don't lower depth for witness and rigid opaque when proving auto traits.
+                // This is to mitigate the overflow FCW warnings in deeply nested async calls.
+                // See #159228.
+                //
+                // We're eventually going to remove the witness type so it's okay to ignore the
+                // depth.
+                // For rigid opaques, revealing hidden types can be viewed as normalization so it's
+                // consistent with the `SelectAssocCandidate` reasoning above.
+                ty::PredicateKind::Clause(ty::ClauseKind::Trait(pred)) => {
+                    if self.cx().trait_is_auto(pred.trait_ref.def_id) {
+                        match pred.self_ty().kind() {
+                            ty::CoroutineWitness(..) => LowerAvailableDepth::No,
+                            ty::Alias(
+                                ty::IsRigid::Yes,
+                                ty::AliasTy { kind: ty::Opaque { def_id, .. }, .. },
+                            ) => {
+                                // We only want to skip lowering depth when the proving is done via
+                                // auto trait leakage. If the goal can be proved via item bounds,
+                                // we should lower depth faithfully.
+                                //
+                                // FIXME: We can have param env candidates via TAIT or RTN.
+                                // Ideally we'd instead lower the depth for the nested goal instead.
+                                // Implementing this is a bit harder.
+                                if self
+                                    .cx()
+                                    .item_self_bounds(def_id.into())
+                                    .skip_binder()
+                                    .into_iter()
+                                    .any(|bound| {
+                                        bound
+                                            .as_trait_clause()
+                                            .is_some_and(|b| b.def_id() == pred.def_id())
+                                    })
+                                {
+                                    LowerAvailableDepth::Yes
+                                } else {
+                                    LowerAvailableDepth::No
+                                }
+                            }
+                            ty::Bool
+                            | ty::Char
+                            | ty::Int(..)
+                            | ty::Uint(..)
+                            | ty::Float(..)
+                            | ty::Str
+                            | ty::Pat(..)
+                            | ty::FnPtr(..)
+                            | ty::Array(..)
+                            | ty::Slice(..)
+                            | ty::RawPtr(..)
+                            | ty::Never
+                            | ty::Tuple(..)
+                            | ty::UnsafeBinder(_)
+                            | ty::Param(..)
+                            | ty::Placeholder(..)
+                            | ty::Bound(..)
+                            | ty::Infer(..)
+                            | ty::Alias(_, _)
+                            | ty::Ref(_, _, _)
+                            | ty::Adt(_, _)
+                            | ty::Foreign(_)
+                            | ty::Dynamic(..)
+                            | ty::Error(_)
+                            | ty::FnDef(..)
+                            | ty::Closure(..)
+                            | ty::CoroutineClosure(..)
+                            | ty::Coroutine(..)
+                            | ty::View(..) => LowerAvailableDepth::Yes,
+                        }
+                    } else {
+                        LowerAvailableDepth::Yes
+                    }
+                }
+                ty::PredicateKind::Clause(ty::ClauseKind::HostEffect(_))
+                | ty::PredicateKind::Clause(ty::ClauseKind::Projection(_))
+                | ty::PredicateKind::Clause(ty::ClauseKind::TypeOutlives(_))
+                | ty::PredicateKind::Clause(ty::ClauseKind::RegionOutlives(_))
+                | ty::PredicateKind::Clause(ty::ClauseKind::ConstArgHasType(_, _))
+                | ty::PredicateKind::Clause(ty::ClauseKind::UnstableFeature(_))
+                | ty::PredicateKind::Subtype(_)
+                | ty::PredicateKind::Coerce(_)
+                | ty::PredicateKind::DynCompatible(_)
+                | ty::PredicateKind::Clause(ty::ClauseKind::WellFormed(_))
+                | ty::PredicateKind::Clause(ty::ClauseKind::ConstEvaluatable(_))
+                | ty::PredicateKind::ConstEquate(_, _)
+                | ty::PredicateKind::Ambiguous => LowerAvailableDepth::Yes,
+                ty::PredicateKind::Clause(ty::ClauseKind::CompressedTrait(_)) => unreachable!(),
+            };
+        self.search_graph.evaluate_goal(
+            self.cx(),
+            canonical_goal,
+            step_kind,
+            increase_depth_for_nested,
+            &mut inspect::ProofTreeBuilder::new_noop(),
+        )
+    }
+
     /// Recursively evaluates `goal`, returning the nested goals in case
-    /// the nested goal is a `NormalizesTo` goal.
+    /// the nested goal is a `SelectAssocCandidate` goal.
     ///
     /// As all other goal kinds do not return any nested goals and
-    /// `NormalizesTo` is only used by `Projection`, all other callsites
+    /// `SelectAssocCandidate` is only used by `Projection`, all other callsites
     /// should use [`EvalCtxt::evaluate_goal`] which discards that empty
     /// storage.
     pub(super) fn evaluate_goal_raw(
         &mut self,
         source: GoalSource,
-        goal: Goal<I, I::Predicate>,
-        increase_depth_for_nested: LowerAvailableDepth,
+        goal: Goal<I, Predicate<I>>,
     ) -> Result<(NestedNormalizationGoals<I>, GoalEvaluation<I>), NoSolutionOrRerunNonErased> {
         // We only care about one entry per `OpaqueTypeKey` here,
         // so we only canonicalize the lookup table and ignore
         // duplicate entries.
         let opaque_types = self.delegate.clone_opaque_types_lookup_table();
-        let (goal, opaque_types) = eager_resolve_vars(&**self.delegate, (goal, opaque_types));
+
+        let (goal, opaque_types) =
+            self.delegate.deeply_resolve_via_unification_table((goal, opaque_types));
         let typing_mode = self.typing_mode();
-        let step_kind = self.step_kind_for_source(source);
+        let step_kind = self.step_kind_to_nested(source);
 
         let tracing_span = tracing::span!(
             Level::DEBUG,
@@ -664,7 +825,7 @@ where
             let skip_erased_attempt = match typing_mode {
                 TypingMode::Reflection | TypingMode::Coherence => true,
                 TypingMode::Typeck { .. }
-                | TypingMode::PostTypeckUntilBorrowck { .. }
+                | TypingMode::PostTypeckThroughBorrowck { .. }
                 | TypingMode::PostBorrowck { .. }
                 | TypingMode::Codegen
                 | TypingMode::PostAnalysis
@@ -700,20 +861,15 @@ where
             } else {
                 debug!("trying without opaques: {goal:?}");
 
-                let (orig_values, canonical_goal) = canonicalize_goal(
+                let (orig_values, canonical_goal) = Canonicalizer::canonicalize_goal(
                     self.delegate,
                     goal,
                     &[],
                     TypingMode::ErasedNotCoherence(MayBeErased),
                 );
 
-                let (canonical_result, accessed_opaques) = self.search_graph.evaluate_goal(
-                    self.cx(),
-                    canonical_goal,
-                    step_kind,
-                    increase_depth_for_nested,
-                    &mut inspect::ProofTreeBuilder::new_noop(),
-                );
+                let (canonical_result, accessed_opaques) =
+                    self.evaluate_in_search_graph(canonical_goal, step_kind);
 
                 let should_rerun = should_rerun_after_erased_canonicalization(
                     accessed_opaques,
@@ -745,15 +901,10 @@ where
             }
 
             let (orig_values, canonical_goal) =
-                canonicalize_goal(self.delegate, goal, &opaque_types, typing_mode);
+                Canonicalizer::canonicalize_goal(self.delegate, goal, &opaque_types, typing_mode);
 
-            let (canonical_result, accessed_opaques) = self.search_graph.evaluate_goal(
-                self.cx(),
-                canonical_goal,
-                step_kind,
-                increase_depth_for_nested,
-                &mut inspect::ProofTreeBuilder::new_noop(),
-            );
+            let (canonical_result, accessed_opaques) =
+                self.evaluate_in_search_graph(canonical_goal, step_kind);
             assert!(
                 !accessed_opaques.might_rerun(),
                 "we run without TypingMode::ErasedNotCoherence, so opaques are available, and we don't retry if the outer typing mode is ErasedNotCoherence: {accessed_opaques:?} after {goal:?}"
@@ -781,9 +932,9 @@ where
 
         let (normalization_nested_goals, certainty) = instantiate_and_apply_query_response(
             self.delegate,
-            goal.param_env,
             &orig_values,
             response,
+            canonical_goal.canonical.var_kinds,
             self.origin_span,
         );
 
@@ -799,7 +950,7 @@ where
 
         let stalled_on = match certainty {
             Certainty::Yes => None,
-            Certainty::Maybe { .. } => match has_changed {
+            Certainty::Maybe(maybe_info) => match has_changed {
                 // FIXME: We could recompute a *new* set of stalled variables by walking
                 // through the orig values, resolving, and computing the root vars of anything
                 // that is not resolved. Only when *these* have changed is it meaningful
@@ -807,7 +958,7 @@ where
                 HasChanged::Yes => None,
                 HasChanged::No => Some(self.build_stalled_on(
                     canonical_goal,
-                    certainty,
+                    maybe_info,
                     orig_values,
                     succeeded_in_erased,
                 )),
@@ -822,36 +973,42 @@ where
 
     fn build_stalled_on(
         &self,
-        canonical_goal: CanonicalInput<I>,
-        certainty: Certainty,
-        mut stalled_vars: ThinVec<I::GenericArg>,
-        previously_succeeded_in_erased: SucceededInErased<I>,
-    ) -> GoalStalledOn<I> {
+        canonical_goal: I::CanonicalInput,
+        maybe_info: MaybeInfo,
+        stalled_vars: Vec<I::GenericArg>,
+        previously_succeeded_in_erased: SucceededInErased,
+    ) -> GoalStalledOn {
         // Remove the canonicalized universal vars, since we only care about stalled existentials.
         let mut sub_roots = ThinVec::new();
-        stalled_vars.retain(|arg| match arg.kind() {
-            // Lifetimes can never stall goals.
-            ty::GenericArgKind::Lifetime(_) => false,
-            ty::GenericArgKind::Type(ty) => match ty.kind() {
-                ty::Infer(ty::TyVar(vid)) => {
-                    sub_roots.push(self.delegate.sub_unification_table_root_var(vid));
-                    true
-                }
-                ty::Infer(_) => true,
-                ty::Param(_) | ty::Placeholder(_) => false,
-                _ => unreachable!("unexpected orig_value: {ty:?}"),
-            },
-            ty::GenericArgKind::Const(ct) => match ct.kind() {
-                ty::ConstKind::Infer(_) => true,
-                ty::ConstKind::Param(_) | ty::ConstKind::Placeholder(_) => false,
-                _ => unreachable!("unexpected orig_value: {ct:?}"),
-            },
-        });
+        let stalled_vars = stalled_vars
+            .into_iter()
+            .filter_map(|arg| match arg.kind() {
+                // Lifetimes can never stall goals.
+                ty::GenericArgKind::Lifetime(_) => None,
+                ty::GenericArgKind::Type(ty) => match ty.kind() {
+                    ty::Infer(ty::TyVar(vid)) => {
+                        sub_roots.push(self.delegate.sub_unification_table_root_var(vid));
+                        Some(TyOrConstInferVar::Ty(vid))
+                    }
+                    ty::Infer(ty::IntVar(vid)) => Some(TyOrConstInferVar::TyInt(vid)),
+                    ty::Infer(ty::FloatVar(vid)) => Some(TyOrConstInferVar::TyFloat(vid)),
+                    ty::Param(_) | ty::Placeholder(_) => None,
+                    _ => unreachable!("unexpected orig_value: {ty:?}"),
+                },
+                ty::GenericArgKind::Const(ct) => match ct.kind() {
+                    ty::ConstKind::Infer(ty::InferConst::Var(v)) => {
+                        Some(TyOrConstInferVar::Const(v))
+                    }
+                    ty::ConstKind::Param(_) | ty::ConstKind::Placeholder(_) => None,
+                    _ => unreachable!("unexpected orig_value: {ct:?}"),
+                },
+            })
+            .collect();
 
         GoalStalledOn {
             stalled_vars,
             sub_roots,
-            stalled_certainty: certainty,
+            stalled_maybe_info: maybe_info,
             opaques: GoalStalledOnOpaques::Yes {
                 num_opaques_in_storage: canonical_goal
                     .canonical
@@ -865,11 +1022,11 @@ where
 
     pub(super) fn compute_goal(
         &mut self,
-        goal: Goal<I, I::Predicate>,
+        goal: Goal<I, Predicate<I>>,
     ) -> QueryResultOrRerunNonErased<I> {
         let Goal { param_env, predicate } = goal;
         let kind = predicate.kind();
-        self.enter_forall_with_assumptions(kind, param_env, |ecx, kind| {
+        self.enter_forall_with_assumptions(kind, param_env, ForallBinderKind::Other, |ecx, kind| {
             Ok(match kind {
                 ty::PredicateKind::Clause(ty::ClauseKind::Trait(predicate)) => {
                     ecx.compute_trait_goal(Goal { param_env, predicate }).map(|(r, _via)| r)?
@@ -892,6 +1049,9 @@ where
                 ty::PredicateKind::Clause(ty::ClauseKind::UnstableFeature(symbol)) => {
                     ecx.compute_unstable_feature_goal(param_env, symbol)?
                 }
+                ty::PredicateKind::Clause(ty::ClauseKind::CompressedTrait(_)) => {
+                    unreachable!();
+                }
                 ty::PredicateKind::Subtype(predicate) => {
                     ecx.compute_subtype_goal(Goal { param_env, predicate })?
                 }
@@ -910,8 +1070,8 @@ where
                 ty::PredicateKind::ConstEquate(_, _) => {
                     panic!("ConstEquate should not be emitted when `-Znext-solver` is active")
                 }
-                ty::PredicateKind::NormalizesTo(predicate) => {
-                    ecx.compute_normalizes_to_goal(Goal { param_env, predicate })?
+                ty::PredicateKind::SelectAssocCandidate(predicate) => {
+                    ecx.compute_select_assoc_candidate_goal(Goal { param_env, predicate })?
                 }
                 ty::PredicateKind::Ambiguous => {
                     ecx.evaluate_added_goals_and_make_canonical_response(Certainty::AMBIGUOUS)?
@@ -953,10 +1113,10 @@ where
         // Despite that, replacing it has no effect on performance. We tried.
         // (https://github.com/rust-lang/rust/pull/158126)
         for (source, goal, stalled_on) in mem::take(&mut self.nested_goals) {
-            // We never handle `NormalizesTo` as a nested goal
+            // We never handle `SelectAssocCandidate` as a nested goal
             debug_assert!(!matches!(
                 goal.predicate.kind().skip_binder(),
-                PredicateKind::NormalizesTo(_)
+                PredicateKind::SelectAssocCandidate(_)
             ));
 
             let GoalEvaluation { goal, certainty, has_changed, stalled_on } =
@@ -979,7 +1139,7 @@ where
 
     /// Record impl args in the proof tree for later access by `InspectCandidate`.
     pub(crate) fn record_impl_args(&mut self, impl_args: I::GenericArgs) {
-        self.inspect.record_impl_args(self.delegate, self.max_input_universe, impl_args)
+        self.inspect.record_impl_args(self.delegate, impl_args)
     }
 
     pub(super) fn cx(&self) -> I {
@@ -990,14 +1150,11 @@ where
     pub(super) fn add_goal(
         &mut self,
         source: GoalSource,
-        mut goal: Goal<I, I::Predicate>,
+        mut goal: Goal<I, Predicate<I>>,
     ) -> Result<(), NoSolutionOrRerunNonErased> {
-        goal.predicate = self.normalize(
-            GoalSource::NormalizeGoal(self.step_kind_for_source(source)),
-            goal.param_env,
-            ty::Unnormalized::new_wip(goal.predicate),
-        )?;
-        self.inspect.add_goal(self.delegate, self.max_input_universe, source, goal);
+        goal.predicate =
+            self.normalize(goal.param_env, ty::Unnormalized::new_wip(goal.predicate))?;
+        self.inspect.add_goal(self.delegate, source, goal);
 
         if let Some(GoalEvaluation { goal, certainty, has_changed: _, stalled_on }) =
             compute_goal_fast_path(self.delegate, goal, self.origin_span)
@@ -1019,7 +1176,7 @@ where
     pub(super) fn add_goals(
         &mut self,
         source: GoalSource,
-        goals: impl IntoIterator<Item = Goal<I, I::Predicate>>,
+        goals: impl IntoIterator<Item = Goal<I, Predicate<I>>>,
     ) -> Result<(), NoSolutionOrRerunNonErased> {
         for goal in goals {
             self.add_goal(source, goal)?;
@@ -1039,7 +1196,7 @@ where
         ty
     }
 
-    pub(super) fn next_const_infer(&mut self) -> I::Const {
+    pub(super) fn next_const_infer(&mut self) -> Const<I> {
         let ct = self.delegate.next_const_infer();
         self.inspect.add_var_value(ct);
         ct
@@ -1057,7 +1214,8 @@ where
             | ty::AliasTermKind::OpaqueTy { .. }
             | ty::AliasTermKind::FreeTy { .. } => self.next_ty_infer().into(),
             ty::AliasTermKind::FreeConst { .. }
-            | ty::AliasTermKind::InherentConst { .. }
+            | ty::AliasTermKind::InherentConstSelf { .. }
+            | ty::AliasTermKind::InherentConstImpl { .. }
             | ty::AliasTermKind::AnonConst { .. }
             | ty::AliasTermKind::ProjectionConst { .. } => self.next_const_infer().into(),
         }
@@ -1068,7 +1226,10 @@ where
     /// This is the case if the `term` does not occur in any other part of the predicate
     /// and is able to name all other placeholder and inference variables.
     #[instrument(level = "trace", skip(self), ret)]
-    pub(super) fn term_is_fully_unconstrained(&self, goal: Goal<I, ty::NormalizesTo<I>>) -> bool {
+    pub(super) fn term_is_fully_unconstrained(
+        &self,
+        goal: Goal<I, ty::SelectAssocCandidate<I>>,
+    ) -> bool {
         let universe_of_term = match goal.predicate.term.kind() {
             ty::TermKind::Ty(ty) => {
                 if let ty::Infer(ty::TyVar(vid)) = ty.kind() {
@@ -1079,7 +1240,7 @@ where
             }
             ty::TermKind::Const(ct) => {
                 if let ty::ConstKind::Infer(ty::InferConst::Var(vid)) = ct.kind() {
-                    self.delegate.universe_of_ct(vid).unwrap()
+                    self.delegate.universe_of_const(vid).unwrap()
                 } else {
                     return false;
                 }
@@ -1135,7 +1296,7 @@ where
                 ControlFlow::Continue(())
             }
 
-            fn visit_const(&mut self, c: I::Const) -> Self::Result {
+            fn visit_const(&mut self, c: Const<I>) -> Self::Result {
                 match c.kind() {
                     ty::ConstKind::Infer(ty::InferConst::Var(vid)) => {
                         if let ty::TermKind::Const(term) = self.term.kind()
@@ -1146,7 +1307,7 @@ where
                             return ControlFlow::Break(());
                         }
 
-                        self.check_nameable(self.delegate.universe_of_ct(vid).unwrap())
+                        self.check_nameable(self.delegate.universe_of_const(vid).unwrap())
                     }
                     ty::ConstKind::Placeholder(p) => self.check_nameable(p.universe()),
                     _ => {
@@ -1159,7 +1320,7 @@ where
                 }
             }
 
-            fn visit_predicate(&mut self, p: I::Predicate) -> Self::Result {
+            fn visit_predicate<P: PredicateProxy<I>>(&mut self, p: P) -> Self::Result {
                 if p.has_non_region_infer() || p.has_placeholders() {
                     p.super_visit_with(self)
                 } else {
@@ -1221,10 +1382,12 @@ where
         let goals = self.delegate.relate(param_env, lhs, variance, rhs, self.origin_span)?;
         for &goal in goals.iter() {
             let source = match goal.predicate.kind().skip_binder() {
-                ty::PredicateKind::Subtype { .. }
-                | ty::PredicateKind::Clause(ty::ClauseKind::Projection(..)) => {
-                    GoalSource::TypeRelating
+                ty::PredicateKind::Clause(ty::ClauseKind::Projection(..)) => {
+                    GoalSource::Normalization
                 }
+                // FIXME(-Znext-solver=coinductive): subtyping goals should
+                // likely be unproductive
+                ty::PredicateKind::Subtype { .. } => GoalSource::Misc,
                 // FIXME(-Znext-solver=coinductive): should these WF goals also be unproductive?
                 ty::PredicateKind::Clause(ty::ClauseKind::WellFormed(_)) => GoalSource::Misc,
                 p => unreachable!("unexpected nested goal in `relate`: {p:?}"),
@@ -1245,7 +1408,7 @@ where
         param_env: I::ParamEnv,
         lhs: T,
         rhs: T,
-    ) -> Result<Vec<Goal<I, I::Predicate>>, NoSolution> {
+    ) -> Result<Vec<Goal<I, Predicate<I>>>, NoSolution> {
         Ok(self.delegate.relate(param_env, lhs, ty::Variance::Invariant, rhs, self.origin_span)?)
     }
 
@@ -1267,34 +1430,48 @@ where
         &mut self,
         value: ty::Binder<I, T>,
         param_env: I::ParamEnv,
+        binder_kind: ForallBinderKind,
         f: impl FnOnce(&mut Self, T) -> U,
     ) -> U {
+        let prev_u = self.delegate.universe();
         self.delegate.enter_forall_without_assumptions(value, |value| {
+            // Invariant: we shouldn't insert empty assumptions if assumptions computation fails.
+            // When handling placeholder constraints, we rely on vacancies to force ambiguity.
             let u = self.delegate.universe();
-            let assumptions = if self.cx().assumptions_on_binders() {
-                self.region_assumptions_for_placeholders_in_universe(value.clone(), u, param_env)
-            } else {
-                None
-            };
-            self.delegate.insert_placeholder_assumptions(u, assumptions);
+            if u != prev_u {
+                // Minimal coroutine mode only computes assumptions for coroutine witness binders;
+                // non-coroutine binders get empty assumptions so they propagate constraints to the
+                // root without triggering the missing-assumptions ambiguity check.
+                if self.cx().assumptions_on_binders_full()
+                    || (self.cx().assumptions_on_binders_min_coroutines()
+                        && binder_kind == ForallBinderKind::CoroutineWitness)
+                {
+                    if let Some(assumptions) = self.region_assumptions_for_placeholders_in_universe(
+                        value.clone(),
+                        u,
+                        param_env,
+                    ) {
+                        self.delegate.insert_placeholder_assumptions(u, assumptions);
+                    }
+                } else if self.cx().assumptions_on_binders_min_coroutines() {
+                    self.delegate.insert_placeholder_assumptions(u, Assumptions::empty());
+                }
+            }
+
             f(self, value)
         })
     }
 
-    pub(super) fn resolve_vars_if_possible<T>(&self, value: T) -> T
+    pub(super) fn deeply_resolve_ignoring_regions<T>(&self, value: T) -> T
     where
         T: TypeFoldable<I>,
     {
-        self.delegate.resolve_vars_if_possible(value)
-    }
-
-    pub(super) fn shallow_resolve(&self, ty: I::Ty) -> I::Ty {
-        self.delegate.shallow_resolve(ty)
+        self.delegate.deeply_resolve_ignoring_regions(value)
     }
 
     pub(super) fn eager_resolve_region(&self, r: Region<I>) -> Region<I> {
         if let ty::ReVar(vid) = r.kind() {
-            self.delegate.opportunistic_resolve_lt_var(vid)
+            self.delegate.shallow_resolve_region_var(vid)
         } else {
             r
         }
@@ -1308,8 +1485,12 @@ where
         args
     }
 
-    pub(super) fn register_solver_region_constraint(&self, c: RegionConstraint<I>) {
-        self.delegate.register_solver_region_constraint(c);
+    pub(super) fn register_solver_region_constraint(
+        &self,
+        c: RegionConstraint<I>,
+        vis: VisibleForLeakCheck,
+    ) {
+        self.delegate.register_solver_region_constraint(c, vis, self.origin_span);
     }
 
     pub(super) fn register_ty_outlives(&self, ty: I::Ty, lt: Region<I>) {
@@ -1331,7 +1512,7 @@ where
         &self,
         param_env: I::ParamEnv,
         term: I::Term,
-    ) -> Option<Vec<Goal<I, I::Predicate>>> {
+    ) -> Option<Vec<Goal<I, Predicate<I>>>> {
         self.delegate.well_formed_goals(param_env, term)
     }
 
@@ -1383,53 +1564,150 @@ where
         Ok(())
     }
 
-    // Try to evaluate a const, or return `None` if the const is too generic.
-    // This doesn't mean the const isn't evaluatable, though, and should be treated
-    // as an ambiguity rather than no-solution.
+    // Try to evaluate a const and normalize the type of the resulting value and make a response.
     pub(super) fn evaluate_const(
-        &mut self,
-        param_env: I::ParamEnv,
-        alias_const: ty::AliasConst<I>,
-    ) -> Result<Option<I::Const>, RerunNonErased> {
-        if self.typing_mode().is_erased_not_coherence() {
-            match self.opaque_accesses.rerun_always(RerunReason::EvaluateConst)? {}
-        }
-
-        Ok(self.delegate.evaluate_const(param_env, alias_const))
-    }
-
-    pub(super) fn evaluate_const_and_instantiate_projection_term(
         &mut self,
         param_env: I::ParamEnv,
         projection_term: ty::AliasTerm<I>,
         expected_term: I::Term,
         alias_const: ty::AliasConst<I>,
     ) -> QueryResultOrRerunNonErased<I> {
-        match self.evaluate_const(param_env, alias_const)? {
+        // It's invalid to call CTFE on an item whose clauses don't hold (causes ICEs). Debug assert
+        // that the caller has checked the added clauses.
+        std::debug_assert_matches!(self.try_evaluate_added_goals(), Ok(_));
+
+        let alias_const = self.deeply_resolve_ignoring_regions(alias_const);
+        let cx = self.cx();
+
+        // FIXME: get rid of this once GCE is removed
+        let is_gce = cx.features().generic_const_exprs();
+
+        if self.typing_mode().is_erased_not_coherence()
+            && (alias_const.has_opaque_types() || is_gce)
+        {
+            match self.opaque_accesses.rerun_always(RerunReason::EvaluateConst)? {}
+        }
+
+        let evaluated_const = if is_gce {
+            self.delegate
+                .evaluate_const(param_env, alias_const, |ty| self.normalize(param_env, ty))?
+        } else {
+            // Postpone evaluation of constants that depend on generic parameters or
+            // inference variables.
+            //
+            // We use `TypingMode::PostAnalysis` here which is not *technically* correct
+            // to be revealing opaque types here as borrowcheck has not run yet. However,
+            // CTFE itself uses `TypingMode::PostAnalysis` unconditionally even during
+            // typeck and not doing so has a lot of (undesirable) fallout (#101478, #119821).
+            // As a result we always use a revealed env when resolving the instance to evaluate.
+            //
+            // FIXME: `const_eval_resolve_for_typeck` should probably just modify the env itself
+            // instead of having this logic here
+            let evaluation_input = match alias_const.kind {
+                // Generic params are allowed in `AnonConstKind::RepeatExprCount` for backcompat
+                // reasons as long as evaluation doesn't rely on them to succeed.
+                ty::AliasConstKind::Anon { def_id }
+                    if matches!(
+                        cx.anon_const_kind(def_id.into()),
+                        ty::AnonConstKind::RepeatExprCount
+                    ) =>
+                {
+                    if alias_const.has_non_region_infer() {
+                        // Diagnostics will sometimes replace the identity args of anon consts in
+                        // array repeat expr counts with inference variables so we have to handle this
+                        // even though it is not something we should ever actually encounter.
+                        //
+                        // Array repeat expr counts are allowed to syntactically use generic parameters
+                        // but must not actually depend on them in order to evalaute successfully. This means
+                        // that it is actually fine to evalaute them in their own environment rather than with
+                        // the actually provided generic arguments.
+                        cx.delay_bug("AnonConst with infer args but no error reported");
+                    }
+
+                    // The generic args of repeat expr counts under `min_const_generics` are not supposed to
+                    // affect evaluation of the constant as this would make it a "truly" generic const arg.
+                    // To prevent this we discard all the generic arguments and evalaute with identity args
+                    // and in its own environment instead of the current environment we are normalizing in.
+                    let args = GenericArgs::identity_for_item(cx, def_id.into());
+                    let typing_env = TypingEnv::post_analysis_no_rigid_aliases(cx, def_id.into());
+
+                    Ok((typing_env, args))
+                }
+                _ => {
+                    // We are only dealing with "truly" generic/uninferred constants here:
+                    // - GCEConsts have been handled separately
+                    // - Repeat expr count back compat consts have also been handled separately
+                    // So we are free to simply defer evaluation here.
+                    //
+                    // FIXME: This assumes that `args` are normalized which is not necessarily true
+                    //
+                    // Const patterns are converted to type system constants before being
+                    // evaluated. However, we don't care about them here as pattern evaluation
+                    // logic does not go through type system normalization. If it did this would
+                    // be a backwards compatibility problem as we do not enforce "syntactic" non-
+                    // usage of generic parameters like we do here.
+                    if alias_const.args.has_non_region_param()
+                        || alias_const.args.has_non_region_placeholders()
+                        || alias_const.args.has_non_region_infer()
+                    {
+                        Err(ty::ConstEvalErr::TooGeneric)
+                    } else {
+                        // Since there is no generic parameter, we can just drop the environment
+                        // to prevent query cycle.
+                        let typing_env = TypingEnv::fully_monomorphized();
+                        let args = alias_const.args;
+
+                        Ok((typing_env, args))
+                    }
+                }
+            };
+
+            // FIXME: `def_span` will point at the definition of this const; ideally, we'd point at
+            // where it gets used as a const generic.
+            let span = alias_const.kind.def_span(cx);
+
+            let evaluated = evaluation_input.and_then(|(typing_env, args)| {
+                let alias_const = ty::AliasConst::new(cx, alias_const.kind, args);
+                let erased_alias_const = cx.erase_and_anonymize_regions(alias_const);
+                cx.const_eval_resolve_for_typeck(typing_env, erased_alias_const, span)
+            });
+
+            match evaluated {
+                Ok(val) => {
+                    let ty = self.normalize(param_env, alias_const.type_of(cx))?;
+                    Some(Const::new(cx, ty::ConstKind::Value(ValueConst::new(ty, val))))
+                }
+
+                Err(ty::ConstEvalErr::Reported(e)) => Some(Const::new_error(cx, e)),
+                Err(ty::ConstEvalErr::TooGeneric) => None,
+                Err(ty::ConstEvalErr::NonValtreeable(_)) => {
+                    cx.delay_bug("Type system constant with non valtree'able type evaluated but no error emitted");
+                    None
+                }
+            }
+        };
+
+        match evaluated_const {
             Some(evaluated) => {
                 self.eq(param_env, expected_term, evaluated.into())?;
                 self.evaluate_added_goals_and_make_canonical_response(Certainty::Yes)
             }
-            None if self.cx().features().generic_const_args() => {
-                // HACK(khyperia): calling `resolve_vars_if_possible` here shouldn't be necessary,
-                // `try_evaluate_const` calls `resolve_vars_if_possible` already. However, we want
-                // to check `has_non_region_infer` against the type with vars resolved (i.e. check
-                // if there are vars we failed to resolve), so we need to call it again here.
-                // Perhaps we could split EvaluateConstErr::HasGenericsOrInfers into HasGenerics and
-                // HasInfers or something, make evaluate_const return that, and make this branch be
-                // based on that, rather than checking `has_non_region_infer`.
-                if self.resolve_vars_if_possible(alias_const).has_non_region_infer() {
+            None if cx.features().gca_const_items() => {
+                if alias_const.has_non_region_infer() {
                     self.evaluate_added_goals_and_make_canonical_response(Certainty::AMBIGUOUS)
                 } else {
+                    // Evaluation failed because the const was too generic or was an invalid type
+                    // for const generics. The result of normalization is the alias itself,
+                    // unchanged, but marked as rigid.
+                    //
                     // We do not instantiate to the `alias_const` passed in, but rather
-                    // `goal.predicate.alias`. The `alias_const` passed in might correspond to the `impl`
-                    // form of a constant (with generic arguments corresponding to the impl block),
-                    // however, we want to structurally instantiate to the original, non-rebased,
-                    // trait `Self` form of the constant (with generic arguments being the trait
-                    // `Self` type).
+                    // `projection_term`, which is the unprocessed, original alias contained within
+                    // the goal. The `alias_const` passed in might be a Projection whose DefId is an
+                    // impl of the trait, however, we want to structurally instantiate to the
+                    // original DefId on the trait itself.
                     self.eq(
                         param_env,
-                        projection_term.to_term(self.cx(), ty::IsRigid::Yes),
+                        projection_term.to_term(cx, ty::IsRigid::Yes),
                         expected_term,
                     )?;
                     self.evaluate_added_goals_and_make_canonical_response(Certainty::Yes)
@@ -1446,8 +1724,8 @@ where
         &mut self,
         src: I::Ty,
         dst: I::Ty,
-        assume: I::Const,
-    ) -> Result<Certainty, NoSolution> {
+        assume: Const<I>,
+    ) -> Result<Answer<Region<I>, I::Ty>, NoSolution> {
         self.delegate.is_transmutable(dst, src, assume)
     }
 
@@ -1510,15 +1788,16 @@ where
             previous call to `try_evaluate_added_goals!`"
         );
 
-        let goals_certainty = match self.delegate.cx().assumptions_on_binders() {
+        let goals_certainty = match self.delegate.cx().assumptions_on_binders_any() {
             true => {
                 let certainty = self.eagerly_handle_placeholders()?;
                 certainty.and(goals_certainty)
             }
             false => {
                 // We only check for leaks from universes which were entered inside
-                // of the query.
-                self.delegate.leak_check(self.max_input_universe).map_err(|NoSolution| {
+                // of the query. Query inputs are always canonicalized in the root
+                // universe, so these are all universes above the root.
+                self.delegate.leak_check(ty::UniverseIndex::ROOT).map_err(|NoSolution| {
                     trace!("failed the leak check");
                     NoSolution
                 })?;
@@ -1533,10 +1812,10 @@ where
                 // inference variable. This means that we dropped information which could
                 // have been important. We handle this by instead returning the nested goals
                 // to the caller, where they are then handled. We only do so if we do not
-                // need to recompute the `NormalizesTo` goal afterwards to avoid repeatedly
+                // need to recompute the `SelectAssocCandidate` goal afterwards to avoid repeatedly
                 // uplifting its nested goals. This is the case if the `shallow_certainty` is
                 // `Certainty::Yes`.
-                (CurrentGoalKind::ProjectionComputeAssocTermCandidate, Certainty::Yes) => {
+                (CurrentGoalKind::SelectAssocCandidate, Certainty::Yes) => {
                     let goals = std::mem::take(&mut self.nested_goals);
                     // As we return all ambiguous nested goals, we can ignore the certainty
                     // returned by `self.try_evaluate_added_goals()`.
@@ -1580,8 +1859,9 @@ where
 
         let external_constraints =
             self.compute_external_query_constraints(certainty, normalization_nested_goals);
-        let (var_values, mut external_constraints) =
-            eager_resolve_vars(&**self.delegate, (self.var_values, external_constraints));
+        let (var_values, mut external_constraints) = self
+            .delegate
+            .deeply_resolve_via_unification_table((self.var_values, external_constraints));
 
         // Remove any trivial or duplicated region constraints once we've resolved regions
         let mut unique = HashSet::default();
@@ -1589,15 +1869,18 @@ where
             r.retain(|(outlives, _)| !outlives.is_trivial() && unique.insert(*outlives));
         }
 
-        let canonical = canonicalize_response(
+        filter_irrelevant_region_constraints(self.delegate, var_values, &mut external_constraints);
+
+        let mut canonical = Canonicalizer::canonicalize_response(
             self.delegate,
-            self.max_input_universe,
             Response {
-                var_values,
                 certainty,
+                var_values,
+                var_values_is_identity: IsIdentity::No, // updated below, after canonicalization
                 external_constraints: self.cx().mk_external_constraints(external_constraints),
             },
         );
+        canonical.value.update_var_values_is_identity();
 
         Ok(canonical)
     }
@@ -1610,12 +1893,7 @@ where
         &self,
         maybe: MaybeInfo,
     ) -> CanonicalResponse<I> {
-        response_no_constraints_raw(
-            self.cx(),
-            self.max_input_universe,
-            self.var_kinds,
-            Certainty::Maybe(maybe),
-        )
+        response_no_constraints_raw(self.cx(), self.var_kinds, Certainty::Maybe(maybe))
     }
 
     /// Computes the region constraints and *new* opaque types registered when
@@ -1639,9 +1917,10 @@ where
         // region constraints from an ambiguous nested goal. This is tested in both
         // `tests/ui/higher-ranked/leak-check/leak-check-in-selection-5-ambig.rs` and
         // `tests/ui/higher-ranked/leak-check/leak-check-in-selection-6-ambig-unify.rs`.
-        let region_constraints = if self.cx().assumptions_on_binders() {
+        let region_constraints = if self.cx().assumptions_on_binders_any() {
             ExternalRegionConstraints::NextGen(if let Certainty::Yes = certainty {
-                self.delegate.get_solver_region_constraint()
+                let constraint = self.delegate.get_solver_region_constraint();
+                constraint
             } else {
                 RegionConstraint::new_true()
             })
@@ -1670,11 +1949,10 @@ where
 
     pub(super) fn normalize<T: TypeFoldable<I>>(
         &mut self,
-        source: GoalSource,
         param_env: I::ParamEnv,
         value: ty::Unnormalized<I, T>,
     ) -> Result<T, NoSolutionOrRerunNonErased> {
-        let value = self.delegate.resolve_vars_if_possible(value.skip_normalization());
+        let value = self.delegate.deeply_resolve_ignoring_regions(value.skip_normalization());
 
         if !self.cx().renormalize_rigid_aliases() && !value.has_non_rigid_aliases() {
             return Ok(value);
@@ -1684,9 +1962,10 @@ where
         let infcx = self.delegate.deref();
         let mut folder = NormalizationFolder::new(infcx, vec![], |alias_term| {
             let infer_term = self.next_term_infer_of_alias_kind(alias_term);
-            let pred = ty::ProjectionPredicate { projection_term: alias_term, term: infer_term };
+            let pred = ty::ProjectionClause { projection_term: alias_term, term: infer_term };
             let goal = Goal::new(self.cx(), param_env, pred);
-            self.inspect.add_goal(self.delegate, self.max_input_universe, source, goal);
+            let source = GoalSource::Normalization;
+            self.inspect.add_goal(self.delegate, source, goal);
             let GoalEvaluation { goal, certainty, has_changed: _, stalled_on } =
                 self.evaluate_goal(source, goal, None)?;
             let normalization_was_ambiguous = match certainty {
@@ -1697,9 +1976,91 @@ where
                 }
             };
 
-            Ok((self.resolve_vars_if_possible(infer_term), normalization_was_ambiguous))
+            Ok((self.deeply_resolve_ignoring_regions(infer_term), normalization_was_ambiguous))
         });
         value.try_fold_with(&mut folder)
+    }
+}
+
+fn filter_irrelevant_region_constraints<D, I>(
+    delegate: &D,
+    var_values: I::GenericArgs,
+    external_constraints: &mut ExternalConstraintsData<I>,
+) where
+    D: SolverDelegate<Interner = I>,
+    I: Interner,
+{
+    #[derive(Default)]
+    struct NonTrivialVars {
+        vars: HashSet<RegionVid>,
+    }
+    impl<I> TypeVisitor<I> for NonTrivialVars
+    where
+        I: Interner,
+    {
+        type Result = ();
+        fn visit_ty(&mut self, t: I::Ty) {
+            // If a nested type doesn't have any `ReVar`s, then we won't insert
+            // anything into `vars` anyway, so skip for better perf.
+            if !t.has_infer_regions() {
+                return;
+            }
+            t.super_visit_with(self);
+        }
+        fn visit_const(&mut self, c: Const<I>) {
+            // The same goes for consts.
+            if !c.has_infer_regions() {
+                return;
+            }
+            c.super_visit_with(self);
+        }
+        fn visit_region(&mut self, r: Region<I>) {
+            if let ty::ReVar(vid) = r.kind() {
+                self.vars.insert(vid);
+            }
+        }
+    }
+
+    let ExternalConstraintsData { region_constraints, opaque_types, normalization_nested_goals } =
+        external_constraints;
+
+    // If we have a constraint like `'re: '?1`, where '?1 can name 're and '?1 appears
+    // only on the RHS of region constraints, then this kind of constraint is also trivial,
+    // since we're able to pick '?1 := glb('re, other_regions), and by definition of glb,
+    // `'re: glb`.
+    if let ExternalRegionConstraints::Old(r) = region_constraints
+        && !r.is_empty()
+    {
+        let mut vis = NonTrivialVars::default();
+        var_values.visit_with(&mut vis);
+        // We have to visit each component of `external_constraints` individually here
+        // because we skip the RHS of outlives constraints, and `TypeVisitor` doesn't
+        // have a method we can easily override in order to do this.
+        opaque_types.visit_with(&mut vis);
+        normalization_nested_goals.visit_with(&mut vis);
+        for (constraint, _) in r.iter() {
+            match constraint {
+                ty::RegionConstraint::Outlives(ty::OutlivesClause(sup, _)) => {
+                    sup.visit_with(&mut vis)
+                }
+                ty::RegionConstraint::Eq(eq) => eq.visit_with(&mut vis),
+            }
+        }
+
+        r.retain(|(outlives, _)| {
+            if let ty::RegionConstraint::Outlives(ty::OutlivesClause(sup, re)) = *outlives
+                && let Some(sup_re) = sup.as_region()
+                && let ty::RegionKind::ReVar(vid) = re.kind()
+                // This is only safe if we call `eager_resolve_vars` before calling,
+                // this function, which we do.
+                && delegate.universe_of_region(vid).unwrap()
+                    .can_name(max_universe(&**delegate, sup_re))
+            {
+                vis.vars.contains(&vid)
+            } else {
+                true
+            }
+        });
     }
 }
 
@@ -1712,24 +2073,10 @@ enum RerunDecision {
 
 #[tracing::instrument(ret)]
 fn should_rerun_after_erased_canonicalization<I: Interner>(
-    AccessedOpaques { reason: _, rerun }: AccessedOpaques<I>,
+    AccessedOpaques { reason: _, rerun }: AccessedOpaques,
     original_typing_mode: TypingMode<I>,
     parent_opaque_types: &[(OpaqueTypeKey<I>, I::Ty)],
 ) -> RerunDecision {
-    let parent_opaque_def_ids = parent_opaque_types.iter().map(|(key, _)| key.def_id.into());
-    let opaque_in_storage = |opaques: I::LocalDefIds, def_ids: SmallCopyList<_>| {
-        if def_ids.as_ref().is_empty() {
-            RerunDecision::No
-        } else if opaques
-            .iter()
-            .chain(parent_opaque_def_ids)
-            .any(|opaque| def_ids.as_ref().contains(&opaque))
-        {
-            RerunDecision::Yes
-        } else {
-            RerunDecision::No
-        }
-    };
     let any_opaque_has_infer_as_hidden = || {
         if parent_opaque_types.iter().any(|(_, ty)| ty.is_ty_var()) {
             RerunDecision::Yes
@@ -1751,15 +2098,15 @@ fn should_rerun_after_erased_canonicalization<I: Interner>(
         (RerunCondition::Always, _) => RerunDecision::Yes,
         // =============================
         (
-            RerunCondition::OpaqueInStorage(..),
+            RerunCondition::InPostAnalysis,
             TypingMode::PostAnalysis | TypingMode::Codegen | TypingMode::Reflection,
         ) => RerunDecision::Yes,
         (
-            RerunCondition::OpaqueInStorage(defids),
-            TypingMode::PostBorrowck { defined_opaque_types: opaques }
-            | TypingMode::Typeck { defining_opaque_types_and_generators: opaques }
-            | TypingMode::PostTypeckUntilBorrowck { defining_opaque_types: opaques },
-        ) => opaque_in_storage(opaques, defids),
+            RerunCondition::InPostAnalysis,
+            TypingMode::PostBorrowck { .. }
+            | TypingMode::Typeck { .. }
+            | TypingMode::PostTypeckThroughBorrowck { .. },
+        ) => RerunDecision::No,
         // =============================
         (RerunCondition::AnyOpaqueHasInferAsHidden, TypingMode::Typeck { .. }) => {
             any_opaque_has_infer_as_hidden()
@@ -1770,30 +2117,20 @@ fn should_rerun_after_erased_canonicalization<I: Interner>(
             | TypingMode::PostAnalysis
             | TypingMode::Codegen
             | TypingMode::Reflection
-            | TypingMode::PostTypeckUntilBorrowck { .. },
+            | TypingMode::PostTypeckThroughBorrowck { .. },
         ) => RerunDecision::No,
         // =============================
         (
-            RerunCondition::OpaqueInStorageOrAnyOpaqueHasInferAsHidden(_),
+            RerunCondition::InPostAnalysisOrAnyOpaqueHasInferAsHidden,
             TypingMode::PostAnalysis | TypingMode::Codegen | TypingMode::Reflection,
         ) => RerunDecision::Yes,
-        (
-            RerunCondition::OpaqueInStorageOrAnyOpaqueHasInferAsHidden(defids),
-            TypingMode::Typeck { defining_opaque_types_and_generators: opaques },
-        ) => {
-            if let RerunDecision::Yes = any_opaque_has_infer_as_hidden() {
-                RerunDecision::Yes
-            } else if let RerunDecision::Yes = opaque_in_storage(opaques, defids) {
-                RerunDecision::Yes
-            } else {
-                RerunDecision::No
-            }
+        (RerunCondition::InPostAnalysisOrAnyOpaqueHasInferAsHidden, TypingMode::Typeck { .. }) => {
+            any_opaque_has_infer_as_hidden()
         }
         (
-            RerunCondition::OpaqueInStorageOrAnyOpaqueHasInferAsHidden(defids),
-            TypingMode::PostBorrowck { defined_opaque_types: opaques }
-            | TypingMode::PostTypeckUntilBorrowck { defining_opaque_types: opaques },
-        ) => opaque_in_storage(opaques, defids),
+            RerunCondition::InPostAnalysisOrAnyOpaqueHasInferAsHidden,
+            TypingMode::PostBorrowck { .. } | TypingMode::PostTypeckThroughBorrowck { .. },
+        ) => RerunDecision::No,
     }
 }
 
@@ -1803,20 +2140,21 @@ pub fn evaluate_root_goal_for_proof_tree_raw_provider<
     I: Interner,
 >(
     cx: I,
-    canonical_goal: CanonicalInput<I>,
+    canonical_goal: I::CanonicalInput,
     root_depth: usize,
-) -> (QueryResult<I>, I::Probe) {
+) -> (QueryResult<I>, I::Probe, RequiredDepth) {
     let mut inspect = inspect::ProofTreeBuilder::new();
-    let (canonical_result, accessed_opaques) = SearchGraph::<D>::evaluate_root_goal_for_proof_tree(
-        cx,
-        root_depth,
-        canonical_goal,
-        &mut inspect,
-    );
+    let ((canonical_result, accessed_opaques), required_depth) =
+        SearchGraph::<D>::evaluate_root_goal_for_proof_tree(
+            cx,
+            root_depth,
+            canonical_goal,
+            &mut inspect,
+        );
     let final_revision = inspect.unwrap();
 
     assert!(!accessed_opaques.might_rerun());
-    (canonical_result, cx.mk_probe(final_revision))
+    (canonical_result, cx.mk_probe(final_revision), required_depth)
 }
 
 /// Evaluate a goal to build a proof tree.
@@ -1825,18 +2163,18 @@ pub fn evaluate_root_goal_for_proof_tree_raw_provider<
 /// [EvalCtxt] and uses a separate cache.
 pub(super) fn evaluate_root_goal_for_proof_tree<D: SolverDelegate<Interner = I>, I: Interner>(
     delegate: &D,
-    goal: Goal<I, I::Predicate>,
+    goal: Goal<I, Predicate<I>>,
     origin_span: I::Span,
     root_depth: usize,
 ) -> (Result<NestedNormalizationGoals<I>, NoSolution>, inspect::GoalEvaluation<I>) {
     let opaque_types = delegate.clone_opaque_types_lookup_table();
-    let (goal, opaque_types) = eager_resolve_vars(&**delegate, (goal, opaque_types));
+    let (goal, opaque_types) = delegate.deeply_resolve_via_unification_table((goal, opaque_types));
     let typing_mode = delegate.typing_mode_raw().assert_not_erased();
 
     let (orig_values, canonical_goal) =
-        canonicalize_goal(delegate, goal, &opaque_types, typing_mode.into());
+        Canonicalizer::canonicalize_goal(delegate, goal, &opaque_types, typing_mode.into());
 
-    let (canonical_result, final_revision) =
+    let (canonical_result, final_revision, required_depth) =
         delegate.cx().evaluate_root_goal_for_proof_tree_raw(canonical_goal, root_depth);
 
     let proof_tree = inspect::GoalEvaluation {
@@ -1844,6 +2182,7 @@ pub(super) fn evaluate_root_goal_for_proof_tree<D: SolverDelegate<Interner = I>,
         orig_values,
         final_revision,
         result: canonical_result,
+        required_depth,
     };
 
     let response = match canonical_result {
@@ -1853,9 +2192,9 @@ pub(super) fn evaluate_root_goal_for_proof_tree<D: SolverDelegate<Interner = I>,
 
     let (normalization_nested_goals, _certainty) = instantiate_and_apply_query_response(
         delegate,
-        goal.param_env,
         &proof_tree.orig_values,
         response,
+        canonical_goal.canonical.var_kinds,
         origin_span,
     );
 

@@ -1,8 +1,10 @@
 use rustc_data_structures::fx::FxHashSet;
+use rustc_infer::traits::TraitErrors;
 use rustc_infer::traits::query::type_op::DropckOutlives;
 use rustc_middle::traits::query::{DropckConstraint, DropckOutlivesResult};
 use rustc_middle::ty::{self, EarlyBinder, ParamEnvAnd, Ty, TyCtxt, Unnormalized};
 use rustc_span::Span;
+use thin_vec::ThinVec;
 use tracing::{debug, instrument};
 
 use crate::solve::NextSolverError;
@@ -46,12 +48,12 @@ pub fn trivial_dropck_outlives<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
         | ty::Error(_) => true,
 
         // `T is PAT` and `[T]` have same properties as T.
-        ty::Pat(ty, _) | ty::Slice(ty) => trivial_dropck_outlives(tcx, *ty),
+        ty::Pat(ty, _) | ty::Slice(ty) => trivial_dropck_outlives(tcx, ty),
         ty::Array(ty, size) => {
             // Empty array never has a dtor. See issue #110288.
             match size.try_to_target_usize(tcx) {
                 Some(0) => true,
-                _ => trivial_dropck_outlives(tcx, *ty),
+                _ => trivial_dropck_outlives(tcx, ty),
             }
         }
 
@@ -86,6 +88,9 @@ pub fn trivial_dropck_outlives<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
         | ty::Bound(..)
         | ty::Coroutine(..)
         | ty::UnsafeBinder(_) => false,
+
+        // FIXME(scrabsha)
+        ty::View(..) => unimplemented!(),
     }
 }
 
@@ -104,7 +109,7 @@ pub fn compute_dropck_outlives_with_errors<'tcx, E>(
     ocx: &ObligationCtxt<'_, 'tcx, E>,
     goal: ParamEnvAnd<'tcx, DropckOutlives<'tcx>>,
     span: Span,
-) -> Result<DropckOutlivesResult<'tcx>, Vec<E>>
+) -> Result<DropckOutlivesResult<'tcx>, ThinVec<E>>
 where
     E: FromSolverError<'tcx, NextSolverError<'tcx>> + FromSolverError<'tcx, OldSolverError<'tcx>>,
 {
@@ -200,7 +205,7 @@ where
                 // obligations, and we may have pending obligations from the
                 // branch above (from other types).
                 let errors = ocx.evaluate_obligations_error_on_ambiguity();
-                if !errors.is_empty() {
+                if let TraitErrors::HasErrors(errors) = errors {
                     return Err(errors);
                 }
 
@@ -267,7 +272,7 @@ pub fn dtorck_constraint_for_ty_inner<'tcx>(
         return;
     }
 
-    match *ty.kind() {
+    match ty.kind() {
         ty::Bool
         | ty::Char
         | ty::Int(_)
@@ -286,36 +291,25 @@ pub fn dtorck_constraint_for_ty_inner<'tcx>(
 
         ty::Pat(ety, _) | ty::Array(ety, _) | ty::Slice(ety) => {
             // single-element containers, behave like their element
-            rustc_data_structures::stack::ensure_sufficient_stack(|| {
-                dtorck_constraint_for_ty_inner(tcx, typing_env, span, depth + 1, ety, constraints)
-            });
+            dtorck_constraint_for_ty_inner(tcx, typing_env, span, depth + 1, ety, constraints);
         }
 
-        ty::Tuple(tys) => rustc_data_structures::stack::ensure_sufficient_stack(|| {
+        ty::Tuple(tys) => {
             for ty in tys.iter() {
                 dtorck_constraint_for_ty_inner(tcx, typing_env, span, depth + 1, ty, constraints);
             }
-        }),
+        }
 
-        ty::Closure(_, args) => rustc_data_structures::stack::ensure_sufficient_stack(|| {
+        ty::Closure(_, args) => {
             for ty in args.as_closure().upvar_tys() {
                 dtorck_constraint_for_ty_inner(tcx, typing_env, span, depth + 1, ty, constraints);
             }
-        }),
+        }
 
         ty::CoroutineClosure(_, args) => {
-            rustc_data_structures::stack::ensure_sufficient_stack(|| {
-                for ty in args.as_coroutine_closure().upvar_tys() {
-                    dtorck_constraint_for_ty_inner(
-                        tcx,
-                        typing_env,
-                        span,
-                        depth + 1,
-                        ty,
-                        constraints,
-                    );
-                }
-            })
+            for ty in args.as_coroutine_closure().upvar_tys() {
+                dtorck_constraint_for_ty_inner(tcx, typing_env, span, depth + 1, ty, constraints);
+            }
         }
 
         ty::Coroutine(def_id, args) => {
@@ -426,5 +420,8 @@ pub fn dtorck_constraint_for_ty_inner<'tcx>(
             // be fully resolved.
             tcx.dcx().span_delayed_bug(span, format!("Unresolved type in dropck: {:?}.", ty));
         }
+
+        // FIXME(scrabsha)
+        ty::View(..) => unimplemented!(),
     }
 }

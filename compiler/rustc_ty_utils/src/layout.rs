@@ -1,20 +1,17 @@
 use std::range::{RangeFrom, RangeToInclusive};
 
-use hir::def_id::DefId;
-use rustc_abi as abi;
 use rustc_abi::Integer::{I8, I32};
 use rustc_abi::Primitive::{self, Float, Int, Pointer};
 use rustc_abi::{
-    AddressSpace, BackendRepr, FIRST_VARIANT, FieldIdx, FieldsShape, HasDataLayout, Layout,
-    LayoutCalculatorError, LayoutData, Niche, ReprOptions, Scalar, Size, StructKind, TagEncoding,
-    VariantIdx, Variants, WrappingRange,
+    self as abi, AddressSpace, BackendRepr, FIRST_VARIANT, FieldIdx, FieldsShape, HasDataLayout,
+    Layout, LayoutCalculatorError, LayoutData, Niche, NicheOptimizations, ReprOptions, Scalar,
+    Signedness, Size, StructKind, TagEncoding, VariantIdx, Variants, WrappingRange,
 };
-use rustc_data_structures::Limit;
+use rustc_attr_ir::find_attr;
+use rustc_attr_ir::lang_items::LangItem;
 use rustc_hashes::Hash64;
-use rustc_hir as hir;
-use rustc_hir::find_attr;
+use rustc_hir::def_id::DefId;
 use rustc_index::{Idx as _, IndexVec};
-use rustc_middle::bug;
 use rustc_middle::query::Providers;
 use rustc_middle::traits::ObligationCause;
 use rustc_middle::ty::layout::{
@@ -26,7 +23,9 @@ use rustc_middle::ty::{
     TypeVisitableExt, Unnormalized,
 };
 use rustc_session::{DataTypeKind, FieldInfo, FieldKind, SizeKind, VariantInfo};
-use rustc_span::{Symbol, sym};
+use rustc_span::{Symbol, bug, sym};
+use rustc_structures::Limit;
+use rustc_target::spec::{Arch, HasTargetSpec};
 use tracing::{debug, instrument};
 
 use crate::diagnostics::NonPrimitiveSimdType;
@@ -42,20 +41,18 @@ fn layout_of<'tcx>(
     tcx: TyCtxt<'tcx>,
     query: ty::PseudoCanonicalInput<'tcx, Ty<'tcx>>,
 ) -> Result<TyAndLayout<'tcx>, &'tcx LayoutError<'tcx>> {
-    let PseudoCanonicalInput { typing_env: original_typing_env, value: original_ty } = query;
+    let PseudoCanonicalInput { typing_env, value: original_ty } = query;
     debug!(?original_ty);
 
     // Optimization: We convert to TypingMode::PostAnalysis and convert opaque types in
     // the where bounds to their hidden types. This reduces overall uncached invocations
     // of `layout_of` and is thus a small performance improvement.
-    let typing_env = original_typing_env.with_post_analysis_normalized(tcx);
+    //
     // Switching to `PostAnalysis` typing mode will reveal opaque types that's marked
     // as rigid in the original typing env.
-    let unnormalized_ty = if typing_env != original_typing_env {
-        ty::set_aliases_to_non_rigid(tcx, original_ty)
-    } else {
-        ty::Unnormalized::new_wip(original_ty)
-    };
+    let PseudoCanonicalInput { typing_env, value: unnormalized_ty } =
+        typing_env.with_post_analysis_normalized_invalidating_rigid_aliases(tcx, original_ty);
+    let unnormalized_ty = ty::Unnormalized::new_wip(unnormalized_ty);
 
     // FIXME: We might want to have two different versions of `layout_of`:
     // One that can be called after typecheck has completed and can use
@@ -88,7 +85,7 @@ fn layout_of<'tcx>(
         }
         ty::TypingMode::Coherence
         | ty::TypingMode::Typeck { .. }
-        | ty::TypingMode::PostTypeckUntilBorrowck { .. }
+        | ty::TypingMode::PostTypeckThroughBorrowck { .. }
         | ty::TypingMode::PostBorrowck { .. }
         | ty::TypingMode::Reflection
         | ty::TypingMode::ErasedNotCoherence(_)
@@ -130,7 +127,7 @@ fn map_error<'tcx>(
             // This is sometimes not a compile error if there are trivially false where clauses.
             // See `tests/ui/layout/trivial-bounds-sized.rs` for an example.
             assert!(field.layout.is_unsized(), "invalid layout error {err:#?}");
-            if cx.typing_env.param_env.caller_bounds().is_empty() {
+            if cx.typing_env.param_env.is_empty() {
                 cx.tcx().dcx().delayed_bug(format!(
                     "encountered unexpected unsized field in layout of {ty:?}: {field:#?}"
                 ));
@@ -236,11 +233,11 @@ fn layout_of_uncached<'tcx>(
     let univariant = |tys: &[Ty<'tcx>], kind| {
         let fields = tys.iter().map(|ty| cx.layout_of(*ty)).try_collect::<IndexVec<_, _>>()?;
         let repr = ReprOptions::default();
-        map_layout(cx.calc.univariant(&fields, &repr, kind))
+        map_layout(cx.calc.layout_of_univariant(&fields, &repr, kind))
     };
     debug_assert!(!ty.has_non_region_infer());
 
-    Ok(match *ty.kind() {
+    Ok(match ty.kind() {
         ty::Pat(ty, pat) => {
             let layout = cx.layout_of(ty)?.layout;
             let mut layout = LayoutData::clone(&layout.0);
@@ -260,7 +257,7 @@ fn layout_of_uncached<'tcx>(
                         // this error anymore without first having hit a trait solver error.
                         // Very fuzzy on the details here, but pattern types are an internal impl detail,
                         // so we can just go with this for now
-                        if scalar.is_signed() {
+                        if scalar.signedness().is_signed() {
                             let range = scalar.valid_range_mut();
                             let start = layout.size.sign_extend(range.start);
                             let end = layout.size.sign_extend(range.end);
@@ -336,7 +333,7 @@ fn layout_of_uncached<'tcx>(
                                 })
                                 .collect();
                             let mut variants = variants?;
-                            if !scalar.is_signed() {
+                            if scalar.signedness().is_unsigned() {
                                 let guar = tcx.dcx().err(format!(
                                     "only signed integer base types are allowed for or-pattern pattern types at present"
                                 ));
@@ -414,19 +411,19 @@ fn layout_of_uncached<'tcx>(
         ty::Bool => tcx.mk_layout(LayoutData::scalar(
             cx,
             Scalar::Initialized {
-                value: Int(I8, false),
+                value: Primitive::Bool,
                 valid_range: WrappingRange { start: 0, end: 1 },
             },
         )),
         ty::Char => tcx.mk_layout(LayoutData::scalar(
             cx,
             Scalar::Initialized {
-                value: Int(I32, false),
+                value: Int(I32, Signedness::Unsigned),
                 valid_range: WrappingRange { start: 0, end: 0x10FFFF },
             },
         )),
-        ty::Int(ity) => scalar(Int(abi::Integer::from_int_ty(dl, ity), true)),
-        ty::Uint(ity) => scalar(Int(abi::Integer::from_uint_ty(dl, ity), false)),
+        ty::Int(ity) => scalar(Int(abi::Integer::from_int_ty(dl, ity), Signedness::Signed)),
+        ty::Uint(ity) => scalar(Int(abi::Integer::from_uint_ty(dl, ity), Signedness::Unsigned)),
         ty::Float(fty) => scalar(Float(abi::Float::from_float_ty(fty))),
         ty::FnPtr(..) => {
             let mut ptr = scalar_unit(Pointer(dl.instruction_address_space));
@@ -435,7 +432,7 @@ fn layout_of_uncached<'tcx>(
         }
 
         // The never type.
-        ty::Never => tcx.mk_layout(LayoutData::never_type(cx)),
+        ty::Never => tcx.mk_layout(LayoutData::never_type()),
 
         // Potentially-wide pointers.
         ty::Ref(_, pointee, _) | ty::RawPtr(pointee, _) => {
@@ -484,8 +481,8 @@ fn layout_of_uncached<'tcx>(
                 };
 
                 let metadata_layout = cx.layout_of(metadata_ty)?;
-                // If the metadata is a 1-zst, then the pointer is thin.
-                if metadata_layout.is_1zst() {
+                // If the metadata has trivial ABI, then the pointer is thin.
+                if metadata_layout.trivial_abi {
                     return Ok(tcx.mk_layout(LayoutData::scalar(cx, data_ptr)));
                 }
 
@@ -501,7 +498,9 @@ fn layout_of_uncached<'tcx>(
                     ty::Foreign(..) => {
                         return Ok(tcx.mk_layout(LayoutData::scalar(cx, data_ptr)));
                     }
-                    ty::Slice(_) | ty::Str => scalar_unit(Int(dl.ptr_sized_integer(), false)),
+                    ty::Slice(_) | ty::Str => {
+                        scalar_unit(Int(dl.ptr_sized_integer(), Signedness::Unsigned))
+                    }
                     ty::Dynamic(..) => {
                         let mut vtable = scalar_unit(Pointer(AddressSpace::ZERO));
                         vtable.valid_range_mut().start = 1;
@@ -524,19 +523,19 @@ fn layout_of_uncached<'tcx>(
                 .ok_or_else(|| error(cx, LayoutError::Unknown(ty)))?;
 
             let element = cx.layout_of(element)?;
-            map_layout(cx.calc.array_like(&element, Some(count)))?
+            map_layout(cx.calc.layout_of_array_like(&element, Some(count)))?
         }
         ty::Slice(element) => {
             let element = cx.layout_of(element)?;
-            map_layout(cx.calc.array_like(&element, None).map(|mut layout| {
+            map_layout(cx.calc.layout_of_array_like(&element, None).map(|mut layout| {
                 // a randomly chosen value to distinguish slices
                 layout.randomization_seed = Hash64::new(0x2dcba99c39784102);
                 layout
             }))?
         }
         ty::Str => {
-            let element = scalar(Int(I8, false));
-            map_layout(cx.calc.array_like(&element, None).map(|mut layout| {
+            let element = scalar(Int(I8, Signedness::Unsigned));
+            map_layout(cx.calc.layout_of_array_like(&element, None).map(|mut layout| {
                 // another random value
                 layout.randomization_seed = Hash64::new(0xc1325f37d127be22);
                 layout
@@ -546,7 +545,7 @@ fn layout_of_uncached<'tcx>(
         // Odd unit types.
         ty::FnDef(..) | ty::Dynamic(_, _) | ty::Foreign(..) => {
             let sized = matches!(ty.kind(), ty::FnDef(..));
-            tcx.mk_layout(LayoutData::unit(cx, sized))
+            tcx.mk_layout(LayoutData::unit(sized))
         }
 
         ty::Coroutine(def_id, args) => {
@@ -554,7 +553,7 @@ fn layout_of_uncached<'tcx>(
                 ty::TypingMode::Codegen => {}
                 ty::TypingMode::Coherence
                 | ty::TypingMode::Typeck { .. }
-                | ty::TypingMode::PostTypeckUntilBorrowck { .. }
+                | ty::TypingMode::PostTypeckThroughBorrowck { .. }
                 | ty::TypingMode::PostBorrowck { .. }
                 | ty::TypingMode::Reflection
                 | ty::TypingMode::ErasedNotCoherence(_)
@@ -587,7 +586,7 @@ fn layout_of_uncached<'tcx>(
 
             let layout = cx
                 .calc
-                .coroutine(
+                .layout_of_coroutine(
                     &local_layouts,
                     prefix_layouts,
                     &info.variant_fields,
@@ -639,7 +638,7 @@ fn layout_of_uncached<'tcx>(
             };
 
             let element_layout = cx.layout_of(element_ty)?;
-            map_layout(cx.calc.scalable_vector_type(
+            map_layout(cx.calc.layout_of_scalable_vector_type(
                 element_layout,
                 element_count as u64,
                 number_of_vectors,
@@ -653,16 +652,29 @@ fn layout_of_uncached<'tcx>(
             // * #[repr(simd)] struct S([T; 4])
             //
             // where T is a primitive scalar (integer/float/pointer).
-            let Some(ty::Array(e_ty, e_len)) = def
+            let field_ty = def
                 .is_struct()
                 .then(|| &def.variant(FIRST_VARIANT).fields)
                 .filter(|fields| fields.len() == 1)
-                .map(|fields| *fields[FieldIdx::ZERO].ty(tcx, args).skip_norm_wip().kind())
-            else {
+                .map(|fields| {
+                    // The fields type is not part of ty, so the normalization of ty in
+                    // layout_of has not covered it.
+                    let field_ty = fields[FieldIdx::ZERO].ty(tcx, args);
+                    tcx.try_normalize_erasing_regions(cx.typing_env, field_ty).map_err(|err| {
+                        let field_ty = field_ty.skip_normalization();
+                        error(cx, LayoutError::NormalizationFailure(field_ty, err))
+                    })
+                })
+                .transpose()?;
+            let Some(ty::Array(e_ty, e_len)) = field_ty.map(|field_ty| field_ty.kind()) else {
                 // Invalid SIMD types should have been caught by typeck by now.
                 let guar = tcx.dcx().delayed_bug("#[repr(simd)] was applied to an invalid ADT");
                 return Err(error(cx, LayoutError::ReferencesError(guar)));
             };
+
+            if let Err(guar) = e_len.error_reported() {
+                return Err(error(cx, LayoutError::ReferencesError(guar)));
+            }
 
             let e_len = extract_const_value(cx, ty, e_len)?
                 .try_to_target_usize(tcx)
@@ -684,7 +696,7 @@ fn layout_of_uncached<'tcx>(
                 }
             }
 
-            map_layout(cx.calc.simd_type(e_ly, e_len, def.repr().packed()))?
+            map_layout(cx.calc.layout_of_simd_type(e_ly, e_len, def.repr().packed()))?
         }
 
         // ADTs.
@@ -714,11 +726,26 @@ fn layout_of_uncached<'tcx>(
             }
 
             // UnsafeCell and UnsafePinned both disable niche optimizations
-            let is_special_no_niche = def.is_unsafe_cell() || def.is_unsafe_pinned();
+            let niche_optimizations = match def.is_unsafe_cell() || def.is_unsafe_pinned() {
+                true => NicheOptimizations::Disabled,
+                false => NicheOptimizations::Enabled,
+            };
 
             let discr_range_of_repr = |min: RangeFrom<i128>, max: RangeToInclusive<u128>| {
                 abi::Integer::discr_range_of_repr(tcx, ty, &def.repr(), min.start, max.last)
             };
+
+            // We shouldn't be computing the layout of discrs that fail typeck
+            if def.is_enum() {
+                for v in def.variants() {
+                    if let ty::VariantDiscr::Explicit(def_id) = v.discr
+                        && let Some(local_did) = def_id.as_local()
+                        && let Some(guar) = tcx.typeck(local_did).tainted_by_errors
+                    {
+                        return Err(error(cx, LayoutError::ReferencesError(guar)));
+                    }
+                }
+            }
 
             let discriminants_iter = || {
                 def.is_enum()
@@ -738,13 +765,13 @@ fn layout_of_uncached<'tcx>(
                         .is_sized(tcx, typing_env)
                 });
 
-            let layout = cx
+            let mut layout = cx
                 .calc
                 .layout_of_struct_or_enum(
                     &def.repr(),
                     &variants,
                     def.is_enum(),
-                    is_special_no_niche,
+                    niche_optimizations,
                     discr_range_of_repr,
                     discriminants_iter(),
                     !maybe_unsized,
@@ -773,7 +800,7 @@ fn layout_of_uncached<'tcx>(
                     &def.repr(),
                     &variants,
                     def.is_enum(),
-                    is_special_no_niche,
+                    niche_optimizations,
                     discr_range_of_repr,
                     discriminants_iter(),
                     !maybe_unsized,
@@ -805,7 +832,53 @@ fn layout_of_uncached<'tcx>(
                 }
             }
 
+            if tcx.is_lang_item(def.did(), LangItem::F16B) {
+                let bfloat = scalar_unit(Primitive::Float(abi::Float::F16B));
+                assert_eq!(layout.size, abi::Float::F16B.size());
+                layout.align = abi::Float::F16B.align(cx);
+                layout.backend_repr = BackendRepr::Scalar(bfloat);
+            }
+
+            let arch = &tcx.target_spec().arch;
+
+            if tcx.is_lang_item(def.did(), LangItem::PpcF128) {
+                std::assert_matches!(arch, Arch::PowerPC | Arch::PowerPC64);
+
+                let ppcf128 = scalar_unit(Primitive::Float(abi::Float::PpcF128));
+                assert_eq!(layout.size, abi::Float::PpcF128.size());
+                layout.align = abi::Float::PpcF128.align(cx);
+                layout.backend_repr = BackendRepr::Scalar(ppcf128);
+            }
+
+            if tcx.is_lang_item(def.did(), LangItem::X87F80Raw) {
+                std::assert_matches!(arch, Arch::X86 | Arch::X86_64);
+
+                // The lang item has no fields: give it a scalar layout.
+                return Ok(scalar(Primitive::Float(abi::Float::X87F80)));
+            }
+
+            if tcx.is_lang_item(def.did(), LangItem::X87F80) {
+                std::assert_matches!(arch, Arch::X86 | Arch::X86_64);
+
+                // A wrapper around `x87_f80_raw` that adds the target-specific alignment.
+                // It is an ordinary aggregate with trailing padding.
+                assert_eq!(layout.size, abi::Float::X87F80.size());
+                layout.align = cx.data_layout().x87_f80_align;
+                layout.unadjusted_abi_align = layout.align;
+                layout.size = layout.size.align_to(layout.align);
+                layout.backend_repr = BackendRepr::Memory { sized: true };
+                layout.largest_niche = None;
+            }
+
             tcx.mk_layout(layout)
+        }
+
+        // View types
+        ty::View(def, args, _) => {
+            let corresponding_adt = Ty::new_adt(tcx, def, args);
+            let pseudo_canonicalized =
+                PseudoCanonicalInput { typing_env: cx.typing_env, value: corresponding_adt };
+            tcx.layout_of(pseudo_canonicalized)?.layout
         }
 
         ty::UnsafeBinder(bound_ty) => {
@@ -829,7 +902,7 @@ fn layout_of_uncached<'tcx>(
             // Due to trivial bounds, this can even be the case if the alias does not reference
             // any generic parameters, e.g. a `for<'a> u32: Trait<'a>` where-bound means that
             // `<u32 as Trait<'static>>::Assoc` is rigid.
-            let err = if ty.has_param() || !cx.typing_env.param_env.caller_bounds().is_empty() {
+            let err = if ty.has_param() || !cx.typing_env.param_env.is_empty() {
                 LayoutError::TooGeneric(ty)
             } else {
                 LayoutError::ReferencesError(cx.tcx().dcx().delayed_bug(format!(
@@ -850,7 +923,7 @@ fn record_layout_for_printing<'tcx>(cx: &LayoutCx<'tcx>, layout: TyAndLayout<'tc
     // Ignore layouts that are done with non-empty environments or
     // non-monomorphic layouts, as the user only wants to see the stuff
     // resulting from the final codegen session.
-    if layout.ty.has_non_region_param() || !cx.typing_env.param_env.caller_bounds().is_empty() {
+    if layout.ty.has_non_region_param() || !cx.typing_env.param_env.is_empty() {
         return;
     }
 
@@ -860,7 +933,7 @@ fn record_layout_for_printing<'tcx>(cx: &LayoutCx<'tcx>, layout: TyAndLayout<'tc
         cx.tcx().sess.code_stats.record_type_size(
             kind,
             type_desc,
-            layout.align.abi,
+            layout.align,
             layout.size,
             packed,
             opt_discr_size,
@@ -868,7 +941,7 @@ fn record_layout_for_printing<'tcx>(cx: &LayoutCx<'tcx>, layout: TyAndLayout<'tc
         );
     };
 
-    match *layout.ty.kind() {
+    match layout.ty.kind() {
         ty::Adt(adt_def, _) => {
             debug!("print-type-size t: `{:?}` process adt", layout.ty);
             let adt_kind = adt_def.adt_kind();
@@ -970,7 +1043,7 @@ fn variant_info_for_coroutine<'tcx>(
     cx: &LayoutCx<'tcx>,
     layout: TyAndLayout<'tcx>,
     def_id: DefId,
-    args: ty::GenericArgsRef<'tcx>,
+    args: ty::GenericArgs<'tcx>,
 ) -> (Vec<VariantInfo>, Option<Size>) {
     use itertools::Itertools;
 

@@ -22,14 +22,14 @@ impl SelfKind {
             } else if let ty::Adt(adt_def, args) = ty.kind()
                 && matches!(cx.tcx.get_diagnostic_name(adt_def.did()), Some(sym::Rc | sym::Arc))
             {
-                args.types().next() == Some(parent_ty)
+                args.iter().next().and_then(ty::GenericArg::as_type) == Some(parent_ty)
             } else {
                 false
             }
         }
 
         fn matches_ref<'a>(cx: &LateContext<'a>, mutability: Mutability, parent_ty: Ty<'a>, ty: Ty<'a>) -> bool {
-            if let ty::Ref(_, t, m) = *ty.kind() {
+            if let ty::Ref(_, t, m) = ty.kind() {
                 return m == mutability && t == parent_ty;
             }
 

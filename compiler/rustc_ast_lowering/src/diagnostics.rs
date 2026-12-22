@@ -1,5 +1,5 @@
 use rustc_errors::codes::*;
-use rustc_errors::{DiagArgFromDisplay, DiagSymbolList};
+use rustc_errors::{DiagArgFromDisplay, DiagArgValue, DiagSymbolList, IntoDiagArg};
 use rustc_macros::{Diagnostic, Subdiagnostic};
 use rustc_span::{Ident, Span, Symbol};
 
@@ -113,6 +113,14 @@ pub(crate) struct UnderscoreExprLhsAssign {
 }
 
 #[derive(Diagnostic)]
+#[diag("cannot take address of a temporary", code = E0745)]
+pub(crate) struct AddressOfTemporaryTaken {
+    #[primary_span]
+    #[label("temporary value")]
+    pub span: Span,
+}
+
+#[derive(Diagnostic)]
 #[diag("`await` is only allowed inside `async` functions and blocks", code = E0728)]
 pub(crate) struct AwaitOnlyInAsyncFnAndBlocks {
     #[primary_span]
@@ -126,7 +134,12 @@ pub(crate) struct AwaitOnlyInAsyncFnAndBlocks {
 #[diag("a function cannot be both `comptime` and `const`")]
 pub(crate) struct ConstComptimeFn {
     #[primary_span]
-    #[suggestion("remove the `const`", applicability = "machine-applicable", code = "")]
+    #[suggestion(
+        "remove the `const`",
+        applicability = "machine-applicable",
+        code = "",
+        style = "label"
+    )]
     #[note("`const` implies the function can be called at runtime, too")]
     pub span: Span,
     #[label("`comptime` because of this")]
@@ -148,8 +161,17 @@ pub(crate) struct ClosureCannotBeStatic {
 }
 
 #[derive(Diagnostic)]
-#[diag("`move(expr)` is only supported in plain closures")]
-pub(crate) struct MoveExprOnlyInPlainClosures {
+#[diag("`move(expr)` is only supported in closures, `async`, `gen`, and `async gen` blocks")]
+pub(crate) struct MoveExprOnlyInSupportedContexts {
+    #[primary_span]
+    pub span: Span,
+}
+
+#[derive(Diagnostic)]
+#[diag(
+    "nested `move(expr)` requires another enclosing closure, `async`, `gen`, or `async gen` block"
+)]
+pub(crate) struct NestedMoveExprWithoutEnclosingContext {
     #[primary_span]
     pub span: Span,
 }
@@ -257,6 +279,18 @@ pub(crate) enum InvalidAsmTemplateModifierRegClassSub {
     SupportModifier { class_name: Symbol, modifiers: DiagSymbolList<char> },
     #[note("the `{$class_name}` register class does not support template modifiers")]
     DoesNotSupportModifier { class_name: Symbol },
+
+    /// Enabling a feature is needed to use the requested modifier.
+    #[note(
+        "the `{$class_name}` register class only supports the following template modifiers on stable: {$stable_modifiers}"
+    )]
+    #[note("enabling the `{$feature}` feature will allow using: {$all_modifiers}")]
+    ModifierIsGated {
+        class_name: Symbol,
+        feature: Symbol,
+        stable_modifiers: DiagSymbolList<char>,
+        all_modifiers: DiagSymbolList<char>,
+    },
 }
 
 #[derive(Diagnostic)]
@@ -377,16 +411,28 @@ pub(crate) struct MatchArmWithNoBody {
 pub(crate) struct NeverPatternWithBody {
     #[primary_span]
     #[label("this will never be executed")]
-    #[suggestion("remove this expression", code = "", applicability = "maybe-incorrect")]
     pub span: Span,
+    #[suggestion(
+        "remove the match arm body, leaving only the pattern",
+        code = "",
+        applicability = "maybe-incorrect",
+        style = "verbose"
+    )]
+    pub remove_span: Span,
 }
 
 #[derive(Diagnostic)]
 #[diag("a guard on a never pattern will never be run")]
 pub(crate) struct NeverPatternWithGuard {
     #[primary_span]
-    #[suggestion("remove this guard", code = "", applicability = "maybe-incorrect")]
     pub span: Span,
+    #[suggestion(
+        "remove the guard, leaving only the pattern",
+        code = "",
+        applicability = "maybe-incorrect",
+        style = "verbose"
+    )]
+    pub remove_span: Span,
 }
 
 #[derive(Diagnostic)]
@@ -576,6 +622,57 @@ pub(crate) struct DelegationInfersMismatch {
     "attempted to lower target expression with definitions more than once while mapping argument"
 )]
 pub(crate) struct DelegationAttemptedBlockWithDefsRelowering {
+    #[primary_span]
+    pub span: Span,
+}
+
+/// Whether resolving `impl` or `mut` restriction paths
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum ResolvingRestrictionKind {
+    Impl,
+    Mut,
+}
+
+impl IntoDiagArg for ResolvingRestrictionKind {
+    fn full_string(self) -> DiagArgValue {
+        use std::borrow::Cow;
+        match self {
+            ResolvingRestrictionKind::Impl => DiagArgValue::Str(Cow::Borrowed("impl")),
+            ResolvingRestrictionKind::Mut => DiagArgValue::Str(Cow::Borrowed("mut")),
+        }
+    }
+}
+
+#[derive(Diagnostic)]
+#[diag(
+    "{$kind ->
+    [impl] trait implementation
+    *[mut] field mutation
+} can only be restricted to ancestor modules"
+)]
+pub(crate) struct RestrictionAncestorOnly {
+    #[primary_span]
+    pub(crate) span: Span,
+    pub(crate) kind: ResolvingRestrictionKind,
+}
+
+#[derive(Diagnostic)]
+#[diag("ambiguous delegation to inherent impl function")]
+pub(crate) struct AmbiguousDelegationToInherentImpl {
+    #[primary_span]
+    pub span: Span,
+}
+
+#[derive(Diagnostic)]
+#[diag("delegation to inherent impl must contain parent generics")]
+pub(crate) struct DelegationToInherentImplMustContainParentGenerics {
+    #[primary_span]
+    pub span: Span,
+}
+
+#[derive(Diagnostic)]
+#[diag("parent segment of delegation to inherent impl can not contain infers")]
+pub(crate) struct DelegationToInherentImplParentContainsInfer {
     #[primary_span]
     pub span: Span,
 }

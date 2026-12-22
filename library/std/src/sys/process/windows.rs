@@ -162,6 +162,7 @@ pub struct Command {
     startupinfo_untrusted_source: bool,
     startupinfo_force_feedback: Option<bool>,
     inherit_handles: bool,
+    desktop: Option<Vec<u16>>,
 }
 
 pub enum Stdio {
@@ -191,6 +192,7 @@ impl Command {
             startupinfo_untrusted_source: false,
             startupinfo_force_feedback: None,
             inherit_handles: true,
+            desktop: None,
         }
     }
 
@@ -215,6 +217,7 @@ impl Command {
     pub fn creation_flags(&mut self, flags: u32) {
         self.flags = flags;
     }
+
     pub fn show_window(&mut self, cmd_show: Option<u16>) {
         self.show_window = cmd_show;
     }
@@ -237,6 +240,10 @@ impl Command {
 
     pub fn startupinfo_force_feedback(&mut self, enabled: Option<bool>) {
         self.startupinfo_force_feedback = enabled;
+    }
+
+    pub fn desktop(&mut self, desktop: &OsStr) {
+        self.desktop = Some(desktop.encode_wide().chain([0]).collect());
     }
 
     pub fn get_program(&self) -> &OsStr {
@@ -391,6 +398,10 @@ impl Command {
             None => {}
         }
 
+        if let Some(desktop) = &mut self.desktop {
+            si.lpDesktop = desktop.as_mut_ptr();
+        }
+
         let si_ptr: *mut c::STARTUPINFOW;
 
         let mut si_ex;
@@ -404,7 +415,10 @@ impl Command {
                 // SAFETY: Casting this `*const` pointer to a `*mut` pointer is "safe"
                 // here because windows does not internally mutate the attribute list.
                 // Ideally this should be reflected in the interface of the `windows-sys` crate.
-                lpAttributeList: proc_thread_attribute_list.as_ptr().cast::<c_void>().cast_mut(),
+                lpAttributeList: proc_thread_attribute_list
+                    .as_ptr()
+                    .cast::<c::_PROC_THREAD_ATTRIBUTE_LIST>()
+                    .cast_mut(),
             };
             si_ptr = (&raw mut si_ex) as _;
         } else {
@@ -604,14 +618,14 @@ fn program_exists(path: &Path) -> Option<Vec<u16>> {
 impl Stdio {
     fn to_handle(&self, stdio_id: u32, pipe: &mut Option<ChildPipe>) -> io::Result<Handle> {
         let use_stdio_id = |stdio_id| match stdio::get_handle(stdio_id) {
-            Ok(io) => unsafe {
+            Some(io) => unsafe {
                 let io = Handle::from_raw_handle(io);
                 let ret = io.duplicate(0, true, c::DUPLICATE_SAME_ACCESS);
                 let _ = io.into_raw_handle(); // Don't close the handle
                 ret
             },
             // If no stdio handle is available, then propagate the null value.
-            Err(..) => unsafe { Ok(Handle::from_raw_handle(ptr::null_mut())) },
+            None => unsafe { Ok(Handle::from_raw_handle(ptr::null_mut())) },
         };
         match *self {
             Stdio::Inherit => use_stdio_id(stdio_id),
@@ -776,8 +790,13 @@ impl ExitStatus {
             /* was zero, couldn't convert */ Err(_) => Ok(()),
         }
     }
+
     pub fn code(&self) -> Option<i32> {
         Some(self.0 as i32)
+    }
+
+    pub fn exit_code(self) -> Option<ExitCode> {
+        Some(ExitCode(self.0))
     }
 }
 

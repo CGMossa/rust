@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 
 use rustc_ast::*;
+use rustc_attr_ir::lang_items::LangItem;
 use rustc_data_structures::fx::FxIndexMap;
 use rustc_hir as hir;
 use rustc_session::config::FmtDebug;
@@ -16,7 +17,9 @@ impl<'hir> LoweringContext<'_, 'hir> {
         let mut fmt = Cow::Borrowed(fmt);
 
         let sp = self.mark_span_with_reason(
-            DesugaringKind::FormatLiteral { source: fmt.is_source_literal },
+            DesugaringKind::FormatLiteral {
+                is_source_literal_for_diagnostics_only: fmt.is_source_literal,
+            },
             sp,
             sp.ctxt().outer_expn_data().allow_internal_unstable,
         );
@@ -36,15 +39,15 @@ impl<'hir> LoweringContext<'_, 'hir> {
                 match ty {
                     // unsuffixed integer literals are assumed to be i32's
                     LitIntType::Unsuffixed => {
-                        (n <= i32::MAX as u128).then_some(Symbol::intern(&n.to_string()))
+                        (n <= i32::MAX as u128).then_some(sym::integer(n.get()))
                     }
                     LitIntType::Signed(int_ty) => {
                         let max_literal = self.int_ty_max(int_ty);
-                        (n <= max_literal).then_some(Symbol::intern(&n.to_string()))
+                        (n <= max_literal).then_some(sym::integer(n.get()))
                     }
                     LitIntType::Unsigned(uint_ty) => {
                         let max_literal = self.uint_ty_max(uint_ty);
-                        (n <= max_literal).then_some(Symbol::intern(&n.to_string()))
+                        (n <= max_literal).then_some(sym::integer(n.get()))
                     }
                 }
             }
@@ -239,7 +242,7 @@ fn make_argument<'hir>(
     use FormatTrait::*;
     let new_fn = ctx.arena.alloc(ctx.expr_lang_item_type_relative(
         sp,
-        hir::LangItem::FormatArgument,
+        LangItem::FormatArgument,
         match ty {
             Format(Display) => sym::new_display,
             Format(Debug) => match ctx.tcx.sess.opts.unstable_opts.fmt_debug {
@@ -331,7 +334,7 @@ fn expand_format_args<'hir>(
                     //     <core::fmt::Arguments>::from_str("meow")
                     let from_str = ctx.arena.alloc(ctx.expr_lang_item_type_relative(
                         macsp,
-                        hir::LangItem::FormatArguments,
+                        LangItem::FormatArguments,
                         if allow_const { sym::from_str } else { sym::from_str_nonconst },
                     ));
                     let sym = if incomplete_lit.is_empty() { sym } else { Symbol::intern(s) };
@@ -501,7 +504,7 @@ fn expand_format_args<'hir>(
     let call = {
         let new = ctx.arena.alloc(ctx.expr_lang_item_type_relative(
             macsp,
-            hir::LangItem::FormatArguments,
+            LangItem::FormatArguments,
             sym::new,
         ));
         let args = ctx.expr_ref(macsp, args);

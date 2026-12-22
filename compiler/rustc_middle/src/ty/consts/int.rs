@@ -1,12 +1,14 @@
 use std::fmt;
 use std::num::NonZero;
 
-use rustc_abi::Size;
+use rustc_abi::{Signedness, Size};
 use rustc_apfloat::Float;
 use rustc_apfloat::ieee::{Double, Half, Quad, Single};
 use rustc_data_structures::stable_hash::{StableHash, StableHashCtxt};
 use rustc_serialize::{Decodable, Decoder, Encodable, Encoder};
+use rustc_span::bug;
 
+use crate::mir::interpret::Scalar;
 use crate::ty::TyCtxt;
 
 #[derive(Copy, Clone)]
@@ -15,14 +17,14 @@ pub struct ConstInt {
     /// The "untyped" variant of `ConstInt`.
     int: ScalarInt,
     /// Whether the value is of a signed integer type.
-    signed: bool,
+    signedness: Signedness,
     /// Whether the value is a `usize` or `isize` type.
     is_ptr_sized_integral: bool,
 }
 
 impl ConstInt {
-    pub fn new(int: ScalarInt, signed: bool, is_ptr_sized_integral: bool) -> Self {
-        Self { int, signed, is_ptr_sized_integral }
+    pub fn new(int: ScalarInt, signedness: Signedness, is_ptr_sized_integral: bool) -> Self {
+        Self { int, signedness, is_ptr_sized_integral }
     }
 }
 
@@ -50,10 +52,10 @@ pub enum SimdAlign {
 
 impl std::fmt::Debug for ConstInt {
     fn fmt(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let Self { int, signed, is_ptr_sized_integral } = *self;
+        let Self { int, signedness, is_ptr_sized_integral } = *self;
         let size = int.size().bytes();
         let raw = int.data;
-        if signed {
+        if signedness.is_signed() {
             let bit_size = size * 8;
             let min = 1u128 << (bit_size - 1);
             let max = min - 1;
@@ -65,7 +67,7 @@ impl std::fmt::Debug for ConstInt {
                     (4, _) => write!(fmt, "i32::MIN"),
                     (8, _) => write!(fmt, "i64::MIN"),
                     (16, _) => write!(fmt, "i128::MIN"),
-                    _ => bug!("ConstInt 0x{:x} with size = {} and signed = {}", raw, size, signed),
+                    _ => bug!("ConstInt 0x{raw:x} with size = {size} and signed = {signedness:?}"),
                 }
             } else if raw == max {
                 match (size, is_ptr_sized_integral) {
@@ -75,7 +77,7 @@ impl std::fmt::Debug for ConstInt {
                     (4, _) => write!(fmt, "i32::MAX"),
                     (8, _) => write!(fmt, "i64::MAX"),
                     (16, _) => write!(fmt, "i128::MAX"),
-                    _ => bug!("ConstInt 0x{:x} with size = {} and signed = {}", raw, size, signed),
+                    _ => bug!("ConstInt 0x{raw:x} with size = {size} and signed = {signedness:?}"),
                 }
             } else {
                 match size {
@@ -84,7 +86,7 @@ impl std::fmt::Debug for ConstInt {
                     4 => write!(fmt, "{}", raw as i32)?,
                     8 => write!(fmt, "{}", raw as i64)?,
                     16 => write!(fmt, "{}", raw as i128)?,
-                    _ => bug!("ConstInt 0x{:x} with size = {} and signed = {}", raw, size, signed),
+                    _ => bug!("ConstInt 0x{raw:x} with size = {size} and signed = {signedness:?}"),
                 }
                 if fmt.alternate() {
                     match (size, is_ptr_sized_integral) {
@@ -109,7 +111,7 @@ impl std::fmt::Debug for ConstInt {
                     (4, _) => write!(fmt, "u32::MAX"),
                     (8, _) => write!(fmt, "u64::MAX"),
                     (16, _) => write!(fmt, "u128::MAX"),
-                    _ => bug!("ConstInt 0x{:x} with size = {} and signed = {}", raw, size, signed),
+                    _ => bug!("ConstInt 0x{raw:x} with size = {size} and signed = {signedness:?}"),
                 }
             } else {
                 match size {
@@ -118,7 +120,7 @@ impl std::fmt::Debug for ConstInt {
                     4 => write!(fmt, "{}", raw as u32)?,
                     8 => write!(fmt, "{}", raw as u64)?,
                     16 => write!(fmt, "{}", raw as u128)?,
-                    _ => bug!("ConstInt 0x{:x} with size = {} and signed = {}", raw, size, signed),
+                    _ => bug!("ConstInt 0x{raw:x} with size = {size} and signed = {signedness:?}"),
                 }
                 if fmt.alternate() {
                     match (size, is_ptr_sized_integral) {
@@ -181,6 +183,16 @@ impl<D: Decoder> Decodable<D> for ScalarInt {
         let size = d.read_u8();
         data[..size as usize].copy_from_slice(d.read_raw_bytes(size as usize));
         ScalarInt { data: u128::from_le_bytes(data), size: NonZero::new(size).unwrap() }
+    }
+}
+
+impl<'tcx> rustc_type_ir::inherent::ScalarInt<TyCtxt<'tcx>> for ScalarInt {
+    fn try_from_uint(i: impl Into<u128>, size: Size) -> Option<Self> {
+        Self::try_from_uint(i, size)
+    }
+
+    fn to_scalar(self) -> Scalar {
+        Scalar::Int(self)
     }
 }
 
@@ -260,26 +272,21 @@ impl ScalarInt {
         Self::try_from_uint(i, tcx.data_layout.pointer_size())
     }
 
-    /// Try to convert this ScalarInt to the raw underlying bits.
-    /// Fails if the size is wrong. Generally a wrong size should lead to a panic,
-    /// but Miri sometimes wants to be resilient to size mismatches,
-    /// so the interpreter will generally use this `try` method.
+    /// Convert this ScalarInt to the underlying bits.
     #[inline]
-    pub fn try_to_bits(self, target_size: Size) -> Result<u128, Size> {
-        assert_ne!(target_size.bytes(), 0, "you should never look at the bits of a ZST");
-        if target_size.bytes() == u64::from(self.size.get()) {
-            self.check_data();
-            Ok(self.data)
-        } else {
-            Err(self.size())
-        }
-    }
+    pub fn to_bits(self, expected_size: Size) -> u128 {
+        let self_size = u64::from(self.size.get());
+        if expected_size.bytes() != self_size {
+            #[cold]
+            fn invalid(expected_size: u64, self_size: u64) -> ! {
+                panic!("ScalarInt has size {self_size} but expected {expected_size}")
+            }
 
-    #[inline]
-    pub fn to_bits(self, target_size: Size) -> u128 {
-        self.try_to_bits(target_size).unwrap_or_else(|size| {
-            bug!("expected int of size {}, but got size {}", target_size.bytes(), size.bytes())
-        })
+            invalid(expected_size.bytes(), self_size);
+        }
+
+        self.check_data();
+        self.data
     }
 
     /// Extracts the bits from the scalar without checking the size.

@@ -1,11 +1,11 @@
 use clippy_utils::diagnostics::span_lint_and_then;
 use clippy_utils::msrvs::{self, Msrv};
-use clippy_utils::res::MaybeDef;
-use clippy_utils::source::{SpanExt, indent_of, reindent_multiline};
+use clippy_utils::source::{SpanExt as _, indent_of, reindent_multiline};
 use clippy_utils::sym;
 use rustc_ast::ast::LitKind;
+use rustc_attr_ir::lang_items::LangItem;
 use rustc_errors::Applicability;
-use rustc_hir::{Expr, ExprKind, LangItem};
+use rustc_hir::{Expr, ExprKind};
 use rustc_lint::LateContext;
 use rustc_span::{Span, Spanned};
 
@@ -42,7 +42,7 @@ pub(super) fn check<'tcx>(
             || ext_str.chars().skip(1).all(|c| c.is_lowercase() || c.is_ascii_digit()))
         && !ext_str.chars().skip(1).all(|c| c.is_ascii_digit())
         && let recv_ty = cx.typeck_results().expr_ty(recv).peel_refs()
-        && (recv_ty.is_str() || recv_ty.is_lang_item(cx, LangItem::String))
+        && (recv_ty.is_str() || recv_ty.is_lang_item(cx.tcx, LangItem::String))
     {
         span_lint_and_then(
             cx,

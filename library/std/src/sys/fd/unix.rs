@@ -3,56 +3,22 @@
 #[cfg(test)]
 mod tests;
 
-#[cfg(not(any(
-    target_os = "linux",
-    target_os = "l4re",
-    target_os = "android",
-    target_os = "hurd",
-)))]
-use libc::off_t as off64_t;
-#[cfg(any(
-    target_os = "android",
-    target_os = "linux",
-    target_os = "l4re",
-    target_os = "hurd",
-))]
-use libc::off64_t;
-
 cfg_select! {
     target_os = "vxworks" => {
         // VxWorks does not have pread/pwrite.
         // See <https://github.com/rust-lang/libc/issues/5328>.
-        pub unsafe fn pread64(
-            _fd: libc::c_int,
-            _buf: *mut libc::c_void,
-            _count: libc::size_t,
-            _offset: off64_t,
-        ) -> libc::ssize_t {
-            -1
-        }
-
-        pub unsafe fn pwrite64(
-            _fd: libc::c_int,
-            _buf: *const libc::c_void,
-            _count: libc::size_t,
-            _offset: off64_t,
-        ) -> libc::ssize_t {
-            -1
-        }
     }
     any(
         all(target_os = "linux", not(target_env = "musl")),
         target_os = "android",
-        target_os = "hurd",
+        target_os = "hurd"
     ) => {
         // Prefer explicit pread64 for 64-bit offset independently of libc
         // #[cfg(gnu_file_offset_bits64)].
-        use libc::pread64;
-        use libc::pwrite64;
+        use libc::{off64_t, pread64, pwrite64};
     }
     _ => {
-        use libc::pread as pread64;
-        use libc::pwrite as pwrite64;
+        use libc::{off_t as off64_t, pread as pread64, pwrite as pwrite64};
     }
 }
 
@@ -77,12 +43,14 @@ pub struct FileDesc(OwnedFd);
 //
 // On Apple targets however, apparently the 64-bit libc is either buggy or
 // intentionally showing odd behavior by rejecting any read with a size
-// larger than INT_MAX. To handle both of these the read size is capped on
-// both platforms.
-const READ_LIMIT: usize = if cfg!(target_vendor = "apple") {
-    libc::c_int::MAX as usize
-} else {
-    libc::ssize_t::MAX as usize
+// larger than INT_MAX.
+//
+// Meanwhile on QNX, reads/writes/sends larger than INT_MAX return the wrong
+// number of bytes written (eg, writing 2^31 bytes returns (2^64 - 2^31) instead
+// of the correct byte count).
+const READ_LIMIT: usize = cfg_select! {
+    any(target_vendor = "apple", target_os = "nto", target_os = "qnx") => libc::c_int::MAX as usize,
+    _ => libc::ssize_t::MAX as usize,
 };
 
 #[cfg(any(
@@ -93,7 +61,7 @@ const READ_LIMIT: usize = if cfg!(target_vendor = "apple") {
     target_vendor = "apple",
     target_os = "cygwin",
 ))]
-const fn max_iov() -> usize {
+pub(crate) const fn max_iov() -> usize {
     libc::IOV_MAX as usize
 }
 
@@ -104,7 +72,7 @@ const fn max_iov() -> usize {
     target_os = "nto",
     target_os = "qnx",
 ))]
-const fn max_iov() -> usize {
+pub(crate) const fn max_iov() -> usize {
     libc::UIO_MAXIOV as usize
 }
 
@@ -125,7 +93,7 @@ const fn max_iov() -> usize {
     target_vendor = "apple",
     target_os = "cygwin",
 )))]
-const fn max_iov() -> usize {
+pub(crate) const fn max_iov() -> usize {
     16 // The minimum value required by POSIX.
 }
 
@@ -181,6 +149,7 @@ impl FileDesc {
             target_os = "vita",
             target_os = "nuttx",
             target_os = "wasi",
+            target_os = "web",
         )))
     }
 
@@ -189,6 +158,7 @@ impl FileDesc {
         (&mut me).read_to_end(buf)
     }
 
+    #[cfg(not(target_os = "vxworks"))]
     pub fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
         cvt(unsafe {
             pread64(
@@ -199,6 +169,11 @@ impl FileDesc {
             )
         })
         .map(|n| n as usize)
+    }
+
+    #[cfg(target_os = "vxworks")]
+    pub fn read_at(&self, _buf: &mut [u8], _offset: u64) -> io::Result<usize> {
+        Err(io::Error::UNSUPPORTED_PLATFORM)
     }
 
     pub fn read_buf(&self, mut cursor: BorrowedCursor<'_, u8>) -> io::Result<()> {
@@ -218,6 +193,7 @@ impl FileDesc {
         Ok(())
     }
 
+    #[cfg(not(target_os = "vxworks"))]
     pub fn read_buf_at(&self, mut cursor: BorrowedCursor<'_, u8>, offset: u64) -> io::Result<()> {
         // SAFETY: `cursor.as_mut()` starts with `cursor.capacity()` writable bytes
         let ret = cvt(unsafe {
@@ -236,6 +212,11 @@ impl FileDesc {
         Ok(())
     }
 
+    #[cfg(target_os = "vxworks")]
+    pub fn read_buf_at(&self, _cursor: BorrowedCursor<'_, u8>, _offset: u64) -> io::Result<()> {
+        Err(io::Error::UNSUPPORTED_PLATFORM)
+    }
+
     #[cfg(any(
         target_os = "aix",
         target_os = "dragonfly", // DragonFly 1.5
@@ -247,6 +228,7 @@ impl FileDesc {
         target_os = "linux",
         target_os = "netbsd",
         target_os = "openbsd", // OpenBSD 2.7
+        target_os = "l4re",
         all(target_os = "macos", target_arch = "aarch64"),
     ))]
     pub fn read_vectored_at(&self, bufs: &mut [IoSliceMut<'_>], offset: u64) -> io::Result<usize> {
@@ -274,6 +256,7 @@ impl FileDesc {
         target_os = "netbsd",
         target_os = "openbsd",
         target_vendor = "apple",
+        target_os = "l4re",
     )))]
     pub fn read_vectored_at(&self, bufs: &mut [IoSliceMut<'_>], offset: u64) -> io::Result<usize> {
         io::default_read_vectored(|b| self.read_at(b, offset), bufs)
@@ -417,9 +400,11 @@ impl FileDesc {
             target_os = "vita",
             target_os = "nuttx",
             target_os = "wasi",
+            target_os = "web",
         )))
     }
 
+    #[cfg(not(target_os = "vxworks"))]
     pub fn write_at(&self, buf: &[u8], offset: u64) -> io::Result<usize> {
         unsafe {
             cvt(pwrite64(
@@ -430,6 +415,11 @@ impl FileDesc {
             ))
             .map(|n| n as usize)
         }
+    }
+
+    #[cfg(target_os = "vxworks")]
+    pub fn write_at(&self, _buf: &[u8], _offset: u64) -> io::Result<usize> {
+        Err(io::Error::UNSUPPORTED_PLATFORM)
     }
 
     #[cfg(any(
@@ -582,6 +572,7 @@ impl FileDesc {
         target_os = "nto",
         target_os = "qnx",
         target_os = "wasi",
+        target_os = "web",
     )))]
     pub fn set_cloexec(&self) -> io::Result<()> {
         unsafe {
@@ -607,6 +598,7 @@ impl FileDesc {
         target_os = "nto",
         target_os = "qnx",
         target_os = "wasi",
+        target_os = "web",
     ))]
     pub fn set_cloexec(&self) -> io::Result<()> {
         unsafe {

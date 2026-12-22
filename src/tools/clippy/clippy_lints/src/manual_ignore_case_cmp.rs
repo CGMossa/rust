@@ -1,16 +1,16 @@
 use crate::manual_ignore_case_cmp::MatchType::{Literal, ToAscii};
 use clippy_utils::diagnostics::span_lint_and_then;
-use clippy_utils::res::MaybeDef;
+use clippy_utils::res::MaybeDef as _;
 use clippy_utils::source::snippet_with_context;
 use clippy_utils::sym;
 use rustc_ast::LitKind;
+use rustc_attr_ir::lang_items::LangItem;
 use rustc_errors::Applicability;
 use rustc_hir::ExprKind::{Binary, Lit, MethodCall};
-use rustc_hir::{BinOpKind, Expr, LangItem};
-use rustc_lint::{LateContext, LateLintPass};
+use rustc_hir::{BinOpKind, Expr};
+use rustc_lint::{LateContext, LateLintPass, declare_lint_pass};
 use rustc_middle::ty;
 use rustc_middle::ty::{Ty, UintTy};
-use rustc_session::declare_lint_pass;
 use rustc_span::Span;
 
 declare_clippy_lint! {
@@ -71,9 +71,9 @@ fn get_ascii_type<'a>(cx: &LateContext<'a>, kind: rustc_hir::ExprKind<'_>) -> Op
 /// Returns true if the type needs to be dereferenced to be compared
 fn needs_ref_to_cmp(cx: &LateContext<'_>, ty: Ty<'_>) -> bool {
     ty.is_char()
-        || *ty.kind() == ty::Uint(UintTy::U8)
+        || ty.kind() == ty::Uint(UintTy::U8)
         || ty.is_diag_item(cx, sym::Vec)
-        || ty.is_lang_item(cx, LangItem::String)
+        || ty.is_lang_item(cx.tcx, LangItem::String)
 }
 
 impl LateLintPass<'_> for ManualIgnoreCaseCmp {

@@ -3,41 +3,139 @@
 //
 //@ revisions: MIPS MIPS64 MIPS64EL
 //@ needs-llvm-components: mips
-//@ [MIPS] compile-flags: -Copt-level=3 --target mips-unknown-linux-gnu
-//@ [MIPS64] compile-flags: -Copt-level=3 --target mipsisa64r6-unknown-linux-gnuabi64
-//@ [MIPS64EL] compile-flags: -Copt-level=3 --target mips64el-unknown-linux-gnuabi64
-#![feature(no_core, lang_items, intrinsics, rustc_attrs, asm_experimental_arch)]
+//@ [MIPS] compile-flags: --target mips-unknown-linux-gnu
+//@ [MIPS64] compile-flags: --target mipsisa64r6-unknown-linux-gnuabi64
+//@ [MIPS64EL] compile-flags: --target mips64el-unknown-linux-gnuabi64
+//@ compile-flags: -Copt-level=3 -Crelocation-model=static -Cforce-unwind-tables=no
+#![feature(no_core, lang_items, intrinsics, rustc_attrs, asm_experimental_arch, f128)]
 #![no_core]
 #![crate_type = "lib"]
 
 // Check that the assembly that rustc generates matches what clang emits.
 
 extern crate minicore;
+use minicore::ffi::VaList;
+use minicore::num::Complex;
 use minicore::*;
 
-#[lang = "va_arg_safe"]
-pub unsafe trait VaArgSafe {}
-
-unsafe impl VaArgSafe for i32 {}
-unsafe impl VaArgSafe for i64 {}
-unsafe impl VaArgSafe for f64 {}
-unsafe impl<T> VaArgSafe for *const T {}
-
-#[repr(transparent)]
-struct VaListInner {
-    ptr: *const c_void,
+unsafe extern "C" {
+    safe fn sink(_: i32, _: ...);
 }
 
-#[repr(transparent)]
-#[lang = "va_list"]
-pub struct VaList<'a> {
-    inner: VaListInner,
-    _marker: PhantomData<&'a mut ()>,
+#[unsafe(no_mangle)]
+extern "C" fn pass_complex_f32(c: &Complex<f32>) {
+    // CHECK-LABEL: pass_complex_f32
+    //
+    // MIPS: addiu $sp, $sp, -24
+    // MIPS-NEXT: sw $ra, 20($sp)
+    // MIPS-NEXT: lw $7, 4($4)
+    // MIPS-NEXT: lw $6, 0($4)
+    // MIPS-NEXT: addiu $4, $zero, 0
+    // MIPS-NEXT: jal sink
+    // MIPS-NEXT: addiu $5, $zero, 42
+    // MIPS-NEXT: lw $ra, 20($sp)
+    // MIPS-NEXT: jr $ra
+    // MIPS-NEXT: addiu $sp, $sp, 24
+    //
+    // MIPS64: daddiu $sp, $sp, -16
+    // MIPS64-NEXT: sd $ra, 8($sp)
+    // MIPS64-NEXT: ld $6, 0($4)
+    // MIPS64-NEXT: daddiu $4, $zero, 0
+    // MIPS64-NEXT: jal sink
+    // MIPS64-NEXT: daddiu $5, $zero, 42
+    // MIPS64-NEXT: ld $ra, 8($sp)
+    // MIPS64-NEXT: jr $ra
+    // MIPS64-NEXT: daddiu $sp, $sp, 16
+    //
+    // MIPS64EL: daddiu $sp, $sp, -16
+    // MIPS64EL-NEXT: sd $ra, 8($sp)
+    // MIPS64EL-NEXT: ldl $6, 7($4)
+    // MIPS64EL-NEXT: daddiu $5, $zero, 42
+    // MIPS64EL-NEXT: ldr $6, 0($4)
+    // MIPS64EL-NEXT: jal sink
+    // MIPS64EL-NEXT: daddiu $4, $zero, 0
+    // MIPS64EL-NEXT: ld $ra, 8($sp)
+    // MIPS64EL-NEXT: jr $ra
+    // MIPS64EL-NEXT: daddiu $sp, $sp, 16
+    sink(0, 42i32, *c)
 }
 
-#[rustc_intrinsic]
-#[rustc_nounwind]
-pub const unsafe fn va_arg<T: VaArgSafe>(ap: &mut VaList<'_>) -> T;
+#[unsafe(no_mangle)]
+extern "C" fn pass_complex_f64(c: &Complex<f64>) {
+    // CHECK-LABEL: pass_complex_f64
+    //
+    // MIPS: addiu $sp, $sp, -32
+    // MIPS-NEXT: sw $ra, 28($sp)
+    // MIPS-NEXT: lw $7, 4($4)
+    // MIPS-NEXT: lw $6, 0($4)
+    // MIPS-NEXT: lw $1, 8($4)
+    // MIPS-NEXT: lw $2, 12($4)
+    // MIPS-NEXT: addiu $4, $zero, 0
+    // MIPS-NEXT: addiu $5, $zero, 42
+    // MIPS-NEXT: sw $2, 20($sp)
+    // MIPS-NEXT: jal sink
+    // MIPS-NEXT: sw $1, 16($sp)
+    // MIPS-NEXT: lw $ra, 28($sp)
+    // MIPS-NEXT: jr $ra
+    // MIPS-NEXT: addiu $sp, $sp, 32
+    //
+    // MIPS64: daddiu $sp, $sp, -16
+    // MIPS64-NEXT: sd $ra, 8($sp)
+    // MIPS64-NEXT: ld $7, 8($4)
+    // MIPS64-NEXT: ld $6, 0($4)
+    // MIPS64-NEXT: daddiu $4, $zero, 0
+    // MIPS64-NEXT: jal sink
+    // MIPS64-NEXT: daddiu $5, $zero, 42
+    // MIPS64-NEXT: ld $ra, 8($sp)
+    // MIPS64-NEXT: jr $ra
+    // MIPS64-NEXT: daddiu $sp, $sp, 16
+    //
+    // MIPS64EL: daddiu $sp, $sp, -16
+    // MIPS64EL-NEXT: sd $ra, 8($sp)
+    // MIPS64EL-NEXT: ld $7, 8($4)
+    // MIPS64EL-NEXT: ld $6, 0($4)
+    // MIPS64EL-NEXT: daddiu $4, $zero, 0
+    // MIPS64EL-NEXT: jal sink
+    // MIPS64EL-NEXT: daddiu $5, $zero, 42
+    // MIPS64EL-NEXT: ld $ra, 8($sp)
+    // MIPS64EL-NEXT: jr $ra
+    // MIPS64EL-NEXT: daddiu $sp, $sp, 16
+    sink(0, 42i32, *c)
+}
+
+#[unsafe(no_mangle)]
+#[cfg(any(target_arch = "mips64", target_arch = "mips64r6"))]
+extern "C" fn pass_complex_f128(c: &Complex<f128>) {
+    // MIPS64-LABEL: pass_complex_f128
+    // MIPS64EL-LABEL: pass_complex_f128
+    //
+    // MIPS64: daddiu $sp, $sp, -16
+    // MIPS64-NEXT: sd $ra, 8($sp)
+    // MIPS64-NEXT: ld $9, 24($4)
+    // MIPS64-NEXT: ld $8, 16($4)
+    // MIPS64-NEXT: ld $7, 8($4)
+    // MIPS64-NEXT: ld $6, 0($4)
+    // MIPS64-NEXT: daddiu $4, $zero, 0
+    // MIPS64-NEXT: jal sink
+    // MIPS64-NEXT: daddiu $5, $zero, 42
+    // MIPS64-NEXT: ld $ra, 8($sp)
+    // MIPS64-NEXT: jr $ra
+    // MIPS64-NEXT: daddiu $sp, $sp, 16
+    //
+    // MIPS64EL: daddiu $sp, $sp, -16
+    // MIPS64EL-NEXT: sd $ra, 8($sp)
+    // MIPS64EL-NEXT: ld $9, 24($4)
+    // MIPS64EL-NEXT: ld $8, 16($4)
+    // MIPS64EL-NEXT: ld $7, 8($4)
+    // MIPS64EL-NEXT: ld $6, 0($4)
+    // MIPS64EL-NEXT: daddiu $4, $zero, 0
+    // MIPS64EL-NEXT: jal sink
+    // MIPS64EL-NEXT: daddiu $5, $zero, 42
+    // MIPS64EL-NEXT: ld $ra, 8($sp)
+    // MIPS64EL-NEXT: jr $ra
+    // MIPS64EL-NEXT: daddiu $sp, $sp, 16
+    sink(0, 42i32, *c)
+}
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn read_f64(ap: &mut VaList<'_>) -> f64 {
@@ -65,7 +163,7 @@ unsafe extern "C" fn read_f64(ap: &mut VaList<'_>) -> f64 {
     // MIPS64EL-NEXT: ldc1    $f0, 0($1)
     // MIPS64EL-NEXT: jr  $ra
     // MIPS64EL-NEXT: nop
-    va_arg(ap)
+    ap.next_arg()
 }
 
 #[unsafe(no_mangle)]
@@ -91,7 +189,7 @@ unsafe extern "C" fn read_i32(ap: &mut VaList<'_>) -> i32 {
     // MIPS64EL-NEXT: lw  $2, 0($1)
     // MIPS64EL-NEXT: jr  $ra
     // MIPS64EL-NEXT: nop
-    va_arg(ap)
+    ap.next_arg()
 }
 
 #[unsafe(no_mangle)]
@@ -123,7 +221,7 @@ unsafe extern "C" fn read_i64(ap: &mut VaList<'_>) -> i64 {
     // MIPS64EL-NEXT: ld  $2, 0($1)
     // MIPS64EL-NEXT: jr  $ra
     // MIPS64EL-NEXT: nop
-    va_arg(ap)
+    ap.next_arg()
 }
 
 #[unsafe(no_mangle)]
@@ -131,5 +229,5 @@ unsafe extern "C" fn read_ptr(ap: &mut VaList<'_>) -> *const u8 {
     // MIPS: read_ptr = read_i32
     // MIPS64: read_ptr = read_i64
     // MIPS64EL: read_ptr = read_i64
-    va_arg(ap)
+    ap.next_arg()
 }

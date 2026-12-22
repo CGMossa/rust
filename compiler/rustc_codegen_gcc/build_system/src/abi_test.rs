@@ -1,30 +1,14 @@
 use std::ffi::OsStr;
 use std::path::Path;
 
+use crate::cli::ArgsHandler;
 use crate::utils::run_command_with_output;
 
-fn show_usage() {
-    println!(
-        r#"
-`abi-test` command help:
-    --help                 : Show this help"#
-    );
-}
-
-pub fn run() -> Result<(), String> {
-    let mut args = std::env::args().skip(2);
-    // FractalFir: In the future, I'd like to add some more subcommands / options.
-    // So, this loop ought to stay for that purpose. It should also stay as a while loop(to parse args)
-    #[allow(clippy::never_loop, clippy::while_let_on_iterator)]
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--help" => {
-                show_usage();
-                return Ok(());
-            }
-            _ => return Err(format!("Unknown option {arg:?}")),
-        }
+pub fn run<I: Iterator<Item = String>>(args: I) -> Result<(), String> {
+    if ArgsHandler::<()>::new("abi-test").parse_args(args)?.help_displayed() {
+        return Ok(());
     }
+
     // Ensure that we have a cloned version of abi-cafe on hand.
     crate::utils::git_clone(
         "https://github.com/Gankra/abi-cafe.git",
@@ -34,7 +18,7 @@ pub fn run() -> Result<(), String> {
     .map_err(|err| format!("Git clone failed with message: {err:?}!"))?;
     // Configure abi-cafe to use the exact same rustc version we use - this is crucial.
     // Otherwise, the concept of ABI compatibility becomes meanignless.
-    std::fs::copy("rust-toolchain", "clones/abi-cafe/rust-toolchain")
+    std::fs::copy("rust-toolchain.toml", "clones/abi-cafe/rust-toolchain.toml")
         .expect("Could not copy toolchain configs!");
     // Get the backend path.
     // We will use the *debug* build of the backend - it has more checks enabled.

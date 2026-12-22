@@ -5,7 +5,7 @@ use either::Either;
 use hir::{
     Adt, AsAssocItem, AsExternAssocItem, CaptureKind, DisplayTarget, DropGlue,
     DynCompatibilityViolation, HasCrate, HasSource, HirDisplay, Layout, LayoutError,
-    MethodViolationCode, Name, Semantics, Symbol, Trait, Type, TypeInfo, Variant,
+    MethodViolation, Name, Semantics, Symbol, Trait, Type, TypeInfo, Variant,
 };
 use ide_db::{
     RootDatabase,
@@ -749,7 +749,12 @@ pub(super) fn definition(
     let dyn_compatibility_info = || match def {
         Definition::Trait(it) => {
             let mut dyn_compatibility_info = String::new();
-            render_dyn_compatibility(db, &mut dyn_compatibility_info, it.dyn_compatibility(db));
+            // FIXME: Maybe show all dyn-compatibility violations?
+            render_dyn_compatibility(
+                db,
+                &mut dyn_compatibility_info,
+                it.dyn_compatibility_violations(db).into_iter().next(),
+            );
             Some(dyn_compatibility_info)
         }
         _ => None,
@@ -829,6 +834,23 @@ struct DropInfo {
     has_dtor: Option<bool>,
 }
 
+pub(super) fn cfg_predicate(
+    sema: &Semantics<'_, RootDatabase>,
+    predicate: ast::CfgPredicate,
+) -> Option<Markup> {
+    let krate = sema.scope(predicate.syntax())?.krate();
+    let cfg = cfg::CfgExpr::parse_from_ast(predicate.clone());
+    let evaluated = krate.cfg(sema.db).check(&cfg);
+
+    let output = match evaluated {
+        Some(true) => "true",
+        Some(false) => "false",
+        None => "unknown",
+    };
+    let s = format!("cfg predicate evaluated: `{output}` (`{predicate}`)");
+    Some(s.into())
+}
+
 pub(super) fn literal(
     sema: &Semantics<'_, RootDatabase>,
     token: SyntaxToken,
@@ -842,6 +864,29 @@ pub(super) fn literal(
     }
     .original;
 
+    let parse_float = |text: &str| {
+        if ty.as_builtin().map(|it| it.is_f16()).unwrap_or(false) {
+            match text.parse::<f16>() {
+                Ok(num) => Ok(format!("{num} (bits: 0x{:X})", num.to_bits())),
+                Err(e) => Err(e.0.to_owned()),
+            }
+        } else if ty.as_builtin().map(|it| it.is_f32()).unwrap_or(false) {
+            match text.parse::<f32>() {
+                Ok(num) => Ok(format!("{num} (bits: 0x{:X})", num.to_bits())),
+                Err(e) => Err(e.to_string()),
+            }
+        } else if ty.as_builtin().map(|it| it.is_f128()).unwrap_or(false) {
+            match text.parse::<f128>() {
+                Ok(num) => Ok(format!("{num} (bits: 0x{:X})", num.to_bits())),
+                Err(e) => Err(e.0.to_owned()),
+            }
+        } else {
+            match text.parse::<f64>() {
+                Ok(num) => Ok(format!("{num} (bits: 0x{:X})", num.to_bits())),
+                Err(e) => Err(e.to_string()),
+            }
+        }
+    };
     let value = match_ast! {
         match token {
             ast::String(string)     => string.value().as_ref().map_err(|e| format!("{e:?}")).map(ToString::to_string),
@@ -849,29 +894,9 @@ pub(super) fn literal(
             ast::CString(string)    => string.value().as_ref().map_err(|e| format!("{e:?}")).map(|it| std::str::from_utf8(it).map_or_else(|e| format!("{e:?}"), ToOwned::to_owned)),
             ast::Char(char)         => char  .value().as_ref().map_err(|e| format!("{e:?}")).map(ToString::to_string),
             ast::Byte(byte)         => byte  .value().as_ref().map_err(|e| format!("{e:?}")).map(|it| format!("0x{it:X}")),
-            ast::FloatNumber(num) => {
-                let text = num.value_string();
-                if ty.as_builtin().map(|it| it.is_f16()).unwrap_or(false) {
-                    match text.parse::<f16>() {
-                        Ok(num) => Ok(format!("{num} (bits: 0x{:X})", num.to_bits())),
-                        Err(e) => Err(e.0.to_owned()),
-                    }
-                } else if ty.as_builtin().map(|it| it.is_f32()).unwrap_or(false) {
-                    match text.parse::<f32>() {
-                        Ok(num) => Ok(format!("{num} (bits: 0x{:X})", num.to_bits())),
-                        Err(e) => Err(e.to_string()),
-                    }
-                } else if ty.as_builtin().map(|it| it.is_f128()).unwrap_or(false) {
-                    match text.parse::<f128>() {
-                        Ok(num) => Ok(format!("{num} (bits: 0x{:X})", num.to_bits())),
-                        Err(e) => Err(e.0.to_owned()),
-                    }
-                } else {
-                    match text.parse::<f64>() {
-                        Ok(num) => Ok(format!("{num} (bits: 0x{:X})", num.to_bits())),
-                        Err(e) => Err(e.to_string()),
-                    }
-                }
+            ast::FloatNumber(num) => parse_float(&num.value_string()),
+            ast::IntNumber(num) if matches!(num.suffix(), Some("f16" | "f32" | "f64" | "f128")) => {
+                parse_float(&num.value_string())
             },
             ast::IntNumber(num) => match num.value() {
                 Ok(num) => Ok(format!("{num} (0x{num:X}|0b{num:b})")),
@@ -1323,44 +1348,52 @@ fn render_dyn_compatibility(
         DynCompatibilityViolation::SizedSelf => {
             buf.push_str("having a `Self: Sized` bound");
         }
-        DynCompatibilityViolation::SelfReferential => {
+        DynCompatibilityViolation::SupertraitSelf => {
             buf.push_str("having a bound that references `Self`");
         }
+        DynCompatibilityViolation::ExplicitlyDynIncompatible => {
+            buf.push_str("having opted out of dyn-compatibility")
+        }
+        DynCompatibilityViolation::SupertraitNonLifetimeBinder => {
+            buf.push_str("non-lifetime `for<...>` variables")
+        }
+        DynCompatibilityViolation::SupertraitConst => buf.push_str("having a `const` supertrait"),
         DynCompatibilityViolation::Method(func, mvc) => {
-            let name = hir::Function::from(func).name(db);
+            let name = func.name(db);
             format_to!(buf, "having a method `{}` that is not dispatchable due to ", name.as_str());
             let desc = match mvc {
-                MethodViolationCode::StaticMethod => "missing a receiver",
-                MethodViolationCode::ReferencesSelfInput => "having a parameter referencing `Self`",
-                MethodViolationCode::ReferencesSelfOutput => "the return type referencing `Self`",
-                MethodViolationCode::ReferencesImplTraitInTrait => {
+                MethodViolation::StaticMethod => "missing a receiver",
+                MethodViolation::ReferencesSelfInput => "having a parameter referencing `Self`",
+                MethodViolation::ReferencesSelfOutput => "the return type referencing `Self`",
+                MethodViolation::ReferencesImplTraitInTrait => {
                     "the return type containing `impl Trait`"
                 }
-                MethodViolationCode::AsyncFn => "being async",
-                MethodViolationCode::WhereClauseReferencesSelf => {
-                    "a where clause referencing `Self`"
-                }
-                MethodViolationCode::Generic => "having a const or type generic parameter",
-                MethodViolationCode::UndispatchableReceiver => {
+                MethodViolation::AsyncFn => "being async",
+                MethodViolation::WhereClauseReferencesSelf => "a where clause referencing `Self`",
+                MethodViolation::Generic => "having a const or type generic parameter",
+                MethodViolation::UndispatchableReceiver => {
                     "having a non-dispatchable receiver type"
                 }
+                MethodViolation::CVariadic => "being C-variadic",
             };
             buf.push_str(desc);
         }
-        DynCompatibilityViolation::AssocConst(const_) => {
-            let name = hir::Const::from(const_).name(db);
+        DynCompatibilityViolation::AssocConst(const_, _) => {
+            // FIXME: Handle the specific violation (matters only on nightly).
+            let name = const_.name(db);
             if let Some(name) = name {
                 format_to!(buf, "having an associated constant `{}`", name.as_str());
             } else {
                 buf.push_str("having an associated constant");
             }
         }
-        DynCompatibilityViolation::GAT(alias) => {
-            let name = hir::TypeAlias::from(alias).name(db);
+        DynCompatibilityViolation::GenericAssocTy(alias) => {
+            let name = alias.name(db);
             format_to!(buf, "having a generic associated type `{}`", name.as_str());
         }
-        DynCompatibilityViolation::HasNonCompatibleSuperTrait(super_trait) => {
-            let name = hir::Trait::from(super_trait).name(db);
+        DynCompatibilityViolation::HasNonCompatibleSuperTrait(super_trait, _) => {
+            // FIXME: Show the supertrait violations.
+            let name = super_trait.name(db);
             format_to!(buf, "having a dyn-incompatible supertrait `{}`", name.as_str());
         }
     }

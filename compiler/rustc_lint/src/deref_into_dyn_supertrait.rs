@@ -1,10 +1,11 @@
-use rustc_hir::{self as hir, LangItem};
+use rustc_attr_ir::lang_items::LangItem;
+use rustc_hir as hir;
+use rustc_lint_defs::{declare_lint, declare_lint_pass};
 use rustc_middle::ty;
-use rustc_session::{declare_lint, declare_lint_pass};
 use rustc_span::{Ident, sym};
 use rustc_trait_selection::traits::supertraits;
 
-use crate::lints::{SupertraitAsDerefTarget, SupertraitAsDerefTargetLabel};
+use crate::diagnostics::{SupertraitAsDerefTarget, SupertraitAsDerefTargetLabel};
 use crate::{LateContext, LateLintPass, LintContext};
 
 declare_lint! {
@@ -75,6 +76,7 @@ impl<'tcx> LateLintPass<'tcx> for DerefIntoDynSupertrait {
             // `target_principal` is a supertrait of `t_principal`
             && let Some(supertrait_principal) = supertraits(tcx, self_principal.with_self_ty(tcx, self_ty))
                 .find(|supertrait| supertrait.def_id() == target_principal.def_id())
+                .map(ty::Unnormalized::skip_norm_wip)
         {
             // erase regions in self type for better diagnostic presentation
             let (self_ty, target_principal, supertrait_principal) =

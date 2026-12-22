@@ -1,5 +1,5 @@
+use rustc_attr_ir::diagnostic::Directive;
 use rustc_feature::AttributeStability;
-use rustc_hir::attrs::diagnostic::Directive;
 
 use crate::attributes::diagnostic::*;
 use crate::attributes::prelude::*;
@@ -14,13 +14,9 @@ impl AttributeParser for OnUnmatchedArgsParser {
     const ATTRIBUTES: AcceptMapping<Self> = &[(
         &[sym::diagnostic, sym::on_unmatched_args],
         template!(List: &[r#"/*opt*/ message = "...", /*opt*/ label = "...", /*opt*/ note = "...""#]),
-        AttributeStability::Stable, // Unstable, stability checked manually in the parser
+        AttributeStability::Stable, // Unstable, stability checked manually below
         |this, cx, args| {
-            if !cx.features().diagnostic_on_unmatched_args() {
-                // `UnknownDiagnosticAttribute` is emitted in rustc_resolve/macros.rs
-                args.ignore_args();
-                return;
-            }
+            gate_diagnostic_attr!(diagnostic_on_unmatched_args);
 
             let span = cx.attr_span;
             this.span = Some(span);
@@ -36,9 +32,9 @@ impl AttributeParser for OnUnmatchedArgsParser {
     )];
 
     const ALLOWED_TARGETS: AllowedTargets<'_> =
-        AllowedTargets::AllowListWarnRest(&[Allow(Target::MacroDef)]);
+        AllowedTargets::AllowList(&[Allow(Target::MacroDef)]);
 
-    fn finalize(self, _cx: &FinalizeContext<'_, '_>) -> Option<AttributeKind> {
+    fn finalize(self, _cx: &mut FinalizeContext<'_, '_>) -> Option<AttributeKind> {
         if let Some(_span) = self.span {
             Some(AttributeKind::OnUnmatchedArgs {
                 directive: self.directive.map(|d| Box::new(d.1)),

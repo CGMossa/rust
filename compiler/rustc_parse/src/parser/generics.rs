@@ -1,6 +1,6 @@
 use rustc_ast::{
     self as ast, AttrVec, DUMMY_NODE_ID, GenericBounds, GenericParam, GenericParamKind, TyKind,
-    WhereClause, token,
+    WhereClause, WherePredicate, token,
 };
 use rustc_errors::{Applicability, Diag, PResult};
 use rustc_span::{Ident, Span, kw, sym};
@@ -25,7 +25,7 @@ impl<'a> Parser<'a> {
     /// ```text
     /// BOUND = LT_BOUND (e.g., `'a`)
     /// ```
-    fn parse_lt_param_bounds(&mut self) -> GenericBounds {
+    pub(crate) fn parse_lt_param_bounds(&mut self) -> GenericBounds {
         let mut lifetimes = ThinVec::new();
         while self.check_lifetime() {
             lifetimes.push(ast::GenericBound::Outlives(self.expect_lifetime()));
@@ -119,7 +119,7 @@ impl<'a> Parser<'a> {
                     ": /* Type */".to_string(),
                     Applicability::HasPlaceholders,
                 );
-                let kind = TyKind::Err(err.emit());
+                let kind = TyKind::Err(err.emit_err());
                 let ty = self.mk_ty(span, kind);
                 Ok(GenericParam {
                     ident,
@@ -332,15 +332,7 @@ impl<'a> Parser<'a> {
         } else {
             (ThinVec::new(), self.prev_token.span.shrink_to_hi())
         };
-        Ok(ast::Generics {
-            params,
-            where_clause: WhereClause {
-                has_where_token: false,
-                predicates: ThinVec::new(),
-                span: self.prev_token.span.shrink_to_hi(),
-            },
-            span,
-        })
+        Ok(ast::Generics { params, where_clause: self.mk_empty_where_clause(), span })
     }
 
     /// Parses an experimental fn contract
@@ -399,6 +391,10 @@ impl<'a> Parser<'a> {
         self.parse_where_clause_common(None).map(|(clause, _)| clause)
     }
 
+    pub(super) fn mk_empty_where_clause(&self) -> WhereClause {
+        WhereClause { span: self.prev_token.span.shrink_to_hi(), ..Default::default() }
+    }
+
     pub(super) fn parse_struct_where_clause(
         &mut self,
         struct_name: Ident,
@@ -411,22 +407,15 @@ impl<'a> Parser<'a> {
         &mut self,
         struct_: Option<(Ident, Span)>,
     ) -> PResult<'a, (WhereClause, Option<ThinVec<ast::FieldDef>>)> {
-        let mut where_clause = WhereClause {
-            has_where_token: false,
-            predicates: ThinVec::new(),
-            span: self.prev_token.span.shrink_to_hi(),
-        };
-        let mut tuple_struct_body = None;
-
         if !self.eat_keyword(exp!(Where)) {
-            return Ok((where_clause, None));
+            return Ok((self.mk_empty_where_clause(), None));
         }
 
         if self.eat_noexpect(&token::Colon) {
             let colon_span = self.prev_token.span;
             self.dcx()
                 .struct_span_err(colon_span, "unexpected colon after `where`")
-                .with_span_suggestion_short(
+                .with_span_suggestion_label(
                     colon_span,
                     "remove the colon",
                     "",
@@ -435,7 +424,6 @@ impl<'a> Parser<'a> {
                 .emit();
         }
 
-        where_clause.has_where_token = true;
         let where_lo = self.prev_token.span;
 
         // We are considering adding generics to the `where` keyword as an alternative higher-rank
@@ -445,6 +433,24 @@ impl<'a> Parser<'a> {
             let generics = self.parse_generics()?;
             self.dcx().emit_err(diagnostics::WhereOnGenerics { span: generics.span });
         }
+
+        let (predicates, tuple_struct_body) =
+            self.parse_where_clause_predicates(struct_, where_lo)?;
+        let where_clause = WhereClause {
+            has_where_token: true,
+            predicates,
+            span: where_lo.to(self.prev_token.span),
+        };
+        Ok((where_clause, tuple_struct_body))
+    }
+
+    pub(super) fn parse_where_clause_predicates(
+        &mut self,
+        struct_: Option<(Ident, Span)>,
+        where_lo: Span,
+    ) -> PResult<'a, (ThinVec<WherePredicate>, Option<ThinVec<ast::FieldDef>>)> {
+        let mut predicates = ThinVec::new();
+        let mut tuple_struct_body = None;
 
         loop {
             let where_sp = where_lo.to(self.prev_token.span);
@@ -497,27 +503,28 @@ impl<'a> Parser<'a> {
                 });
                 Ok((predicate, Trailing::No, UsePreAttrPos::No))
             })?;
-            match predicate {
-                Some(predicate) => where_clause.predicates.push(predicate),
-                None => break,
+
+            let has_parsed_pred = predicate.is_some();
+            if let Some(pred) = predicate {
+                predicates.push(pred);
             }
 
-            let prev_token = self.prev_token.span;
-            let ate_comma = self.eat(exp!(Comma));
+            let pred_hi = self.prev_token.span;
+            let ate_comma = has_parsed_pred && self.eat(exp!(Comma));
 
             if self.eat_keyword_noexpect(kw::Where) {
                 self.dcx().emit_err(MultipleWhereClauses {
-                    span: self.token.span,
-                    previous: pred_lo,
-                    between: prev_token.shrink_to_hi().to(self.prev_token.span),
+                    span: self.prev_token.span,
+                    previous: where_sp,
+                    between: has_parsed_pred
+                        .then(|| pred_hi.shrink_to_hi().to(self.prev_token.span)),
                 });
             } else if !ate_comma {
                 break;
             }
         }
 
-        where_clause.span = where_lo.to(self.prev_token.span);
-        Ok((where_clause, tuple_struct_body))
+        Ok((predicates, tuple_struct_body))
     }
 
     fn parse_ty_where_predicate_kind_or_recover_tuple_struct_body(
@@ -536,7 +543,9 @@ impl<'a> Parser<'a> {
         };
 
         match self.parse_ty_where_predicate_kind() {
-            Ok(pred) => Ok(PredicateKindOrStructBody::PredicateKind(pred)),
+            Ok(pred) => Ok(PredicateKindOrStructBody::PredicateKind(
+                ast::WherePredicateKind::BoundPredicate(pred),
+            )),
             Err(type_err) => {
                 let Some(((struct_name, body_insertion_point), mut snapshot)) = snapshot else {
                     return Err(type_err);
@@ -584,7 +593,9 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_ty_where_predicate_kind(&mut self) -> PResult<'a, ast::WherePredicateKind> {
+    pub(crate) fn parse_ty_where_predicate_kind(
+        &mut self,
+    ) -> PResult<'a, ast::WhereBoundPredicate> {
         // Parse optional `for<'a, 'b>`.
         // This `for` is parsed greedily and applies to the whole predicate,
         // the bounded type can have its own `for` applying only to it.
@@ -600,11 +611,11 @@ impl<'a> Parser<'a> {
             // The bounds may be empty; we intentionally accept predicates like  `Ty:`.
             let bounds = self.parse_generic_bounds()?;
 
-            return Ok(ast::WherePredicateKind::BoundPredicate(ast::WhereBoundPredicate {
+            return Ok(ast::WhereBoundPredicate {
                 bound_generic_params: bound_vars,
                 bounded_ty: ty,
                 bounds,
-            }));
+            });
         }
 
         // NOTE: If we ever end up impl'ing and stabilizing equality predicates (#20041),

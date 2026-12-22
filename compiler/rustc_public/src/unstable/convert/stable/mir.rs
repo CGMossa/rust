@@ -1,9 +1,10 @@
 //! Conversion of internal Rust compiler `mir` items to stable ones.
 
+use rustc_middle::mir;
 use rustc_middle::mono::MonoItem;
-use rustc_middle::{bug, mir};
 use rustc_public_bridge::context::CompilerCtxt;
 use rustc_public_bridge::{Tables, bridge};
+use rustc_span::bug;
 
 use crate::compiler_interface::BridgeTys;
 use crate::mir::alloc::GlobalAlloc;
@@ -27,7 +28,7 @@ impl<'tcx> Stable<'tcx> for mir::Body<'tcx> {
                 .basic_blocks
                 .iter()
                 .map(|block| crate::mir::BasicBlock {
-                    terminator: block.terminator().stable(tables, cx),
+                    terminator: block.terminator.stable(tables, cx),
                     statements: block
                         .statements
                         .iter()
@@ -172,6 +173,9 @@ impl<'tcx> Stable<'tcx> for mir::StatementKind<'tcx> {
                 crate::mir::StatementKind::StorageLive(place.stable(tables, cx))
             }
 
+            mir::StatementKind::StorageAlloc(local) => {
+                crate::mir::StatementKind::StorageAlloc(local.stable(tables, cx))
+            }
             mir::StatementKind::StorageDead(place) => {
                 crate::mir::StatementKind::StorageDead(place.stable(tables, cx))
             }
@@ -444,6 +448,7 @@ impl<'tcx> Stable<'tcx> for mir::PlaceElem<'tcx> {
         use rustc_middle::mir::ProjectionElem::*;
         match self {
             Deref => crate::mir::ProjectionElem::Deref,
+            PhantomDeref => bug!("Hopefully we don't come here"),
             Field(idx, ty) => {
                 crate::mir::ProjectionElem::Field(idx.stable(tables, cx), ty.stable(tables, cx))
             }
@@ -466,11 +471,15 @@ impl<'tcx> Stable<'tcx> for mir::PlaceElem<'tcx> {
             Downcast(_, idx) => crate::mir::ProjectionElem::Downcast(idx.stable(tables, cx)),
             OpaqueCast(ty) => crate::mir::ProjectionElem::OpaqueCast(ty.stable(tables, cx)),
             UnwrapUnsafeBinder(..) => unimplemented!("FIXME(unsafe_binders):"),
+            Wrap(_) => unimplemented!(),
+
+            // FIXME(scrabsha):
+            View(..) => unimplemented!(),
         }
     }
 }
 
-impl<'tcx> Stable<'tcx> for mir::UserTypeProjection {
+impl<'tcx> Stable<'tcx> for mir::UserTypeProjection<'tcx> {
     type T = crate::mir::UserTypeProjection;
 
     fn stable(&self, _: &mut Tables<'_, BridgeTys>, _: &CompilerCtxt<'_, BridgeTys>) -> Self::T {
@@ -731,7 +740,7 @@ impl<'tcx> Stable<'tcx> for mir::TerminatorKind<'tcx> {
     ) -> Self::T {
         use crate::mir::TerminatorKind;
         match self {
-            mir::TerminatorKind::Goto { target } => {
+            mir::TerminatorKind::Goto { target, .. } => {
                 TerminatorKind::Goto { target: target.as_usize() }
             }
             mir::TerminatorKind::SwitchInt { discr, targets } => TerminatorKind::SwitchInt {

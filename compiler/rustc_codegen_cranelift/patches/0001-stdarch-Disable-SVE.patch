@@ -1,0 +1,86 @@
+From e90274ba5bc4bee03a24e8c134ea223497c3a46b Mon Sep 17 00:00:00 2001
+From: Cathal Mullan <contact@cathal.dev>
+Date: Sat, 13 Jun 2026 20:32:02 +0100
+Subject: [PATCH] Disable SVE
+
+Cranelift doesn't support scalable vectors.
+---
+ crates/core_arch/src/aarch64/mod.rs  | 8 ++++----
+ crates/intrinsic-test/src/arm/mod.rs | 1 +
+ 2 files changed, 5 insertions(+), 4 deletions(-)
+
+diff --git a/crates/core_arch/src/aarch64/mod.rs b/crates/core_arch/src/aarch64/mod.rs
+index 34fa5c8..a870e31 100644
+--- a/crates/core_arch/src/aarch64/mod.rs
++++ b/crates/core_arch/src/aarch64/mod.rs
+@@ -19,16 +19,16 @@ mod neon;
+ pub use self::neon::*;
+ 
+ // The rest of `core_arch::aarch64` is available on `arm64ec` but SVE is not supported on `arm64ec`.
+-#[cfg(any(all(target_arch = "aarch64", target_endian = "little"), doc))]
++#[cfg(all(not(test), any(all(target_arch = "aarch64", target_endian = "little"), doc)))]
+ mod sve;
+-#[cfg(any(all(target_arch = "aarch64", target_endian = "little"), doc))]
++#[cfg(all(not(test), any(all(target_arch = "aarch64", target_endian = "little"), doc)))]
+ #[unstable(feature = "stdarch_aarch64_sve", issue = "145052")]
+ pub use self::sve::*;
+ 
+ // The rest of `core_arch::aarch64` is available on `arm64ec` but SVE is not supported on `arm64ec`.
+-#[cfg(any(all(target_arch = "aarch64", target_endian = "little"), doc))]
++#[cfg(all(not(test), any(all(target_arch = "aarch64", target_endian = "little"), doc)))]
+ mod sve2;
+-#[cfg(any(all(target_arch = "aarch64", target_endian = "little"), doc))]
++#[cfg(all(not(test), any(all(target_arch = "aarch64", target_endian = "little"), doc)))]
+ #[unstable(feature = "stdarch_aarch64_sve", issue = "145052")]
+ pub use self::sve2::*;
+ 
+diff --git a/crates/intrinsic-test/src/arm/mod.rs b/crates/intrinsic-test/src/arm/mod.rs
+index 9c2d0f3..3825f41 100644
+--- a/crates/intrinsic-test/src/arm/mod.rs
++++ b/crates/intrinsic-test/src/arm/mod.rs
+@@ -66,6 +66,13 @@ impl SupportedArchitecture for Arm {
+ 
+         let intrinsics = intrinsics
+             .into_iter()
++            .filter(|i| !(i.extensions[0] == "SVE" || i.extensions[0] == "SVE2"))
++            .filter(|i| {
++                !(i.arguments
++                    .iter()
++                    .any(|a| (a.ty.kind() == TypeKind::BFloat) && a.ty.bit_len == Some(16))
++                    || i.results.kind() == TypeKind::BFloat)
++            })
+             // Skip intrinsics that don't return a value.
+             .filter(|i| i.results.kind() != TypeKind::Void)
+             // Skip SVE intrinsics that have `f16` - not yet implemented!
+@@ -183,14 +183,9 @@ const RUST_PRELUDE: &str = r#"
+ #![cfg_attr(any(target_arch = "aarch64", target_arch = "arm64ec"), feature(stdarch_neon_ftts))]
+ #![cfg_attr(any(target_arch = "aarch64", target_arch = "arm64ec"), feature(stdarch_neon_feat_lut))]
+ #![cfg_attr(any(target_arch = "aarch64", target_arch = "arm64ec"), feature(stdarch_neon_fp8))]
+-#![cfg_attr(any(target_arch = "aarch64", target_arch = "arm64ec"), feature(stdarch_neon_bf16))]
+ #![cfg_attr(all(any(target_arch = "aarch64", target_arch = "arm64ec"), target_endian = "little"), feature(stdarch_aarch64_sve))]
+-#![cfg_attr(all(any(target_arch = "aarch64", target_arch = "arm64ec"), target_endian = "little"), feature(stdarch_sve_bf16))]
+ #![cfg_attr(any(target_arch = "aarch64", target_arch = "arm64ec"), feature(faminmax))]
+ #![feature(stdarch_neon_f16)]
+-#![feature(f16b)]
+-
+-use core::num::f16b;
+ 
+ #[cfg(any(target_arch = "aarch64", target_arch = "arm64ec"))]
+ use core_arch::arch::aarch64::*;
+@@ -299,13 +299,6 @@ fn svuint64_to_slice(a: &svuint64_t) -> &[u64] {
+     }
+ }
+ 
+-#[cfg(all(any(target_arch = "aarch64", target_arch = "arm64ec"), target_endian = "little"))]
+-fn svbfloat16_to_slice(a: &svbfloat16_t) -> &[NanEqF16b] {
+-    unsafe {
+-        core::slice::from_raw_parts(core::ptr::from_ref(a).cast(), svcnth() as usize)
+-    }
+-}
+-
+ #[cfg(all(any(target_arch = "aarch64", target_arch = "arm64ec"), target_endian = "little"))]
+ fn svfloat32_to_slice(a: &svfloat32_t) -> &[NanEqF32] {
+     unsafe {
+-- 
+2.54.0
+

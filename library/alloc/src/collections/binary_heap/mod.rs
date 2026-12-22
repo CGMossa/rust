@@ -140,7 +140,6 @@
 //! }
 //! ```
 
-#![allow(missing_docs)]
 #![stable(feature = "rust1", since = "1.0.0")]
 
 use core::alloc::Allocator;
@@ -150,7 +149,7 @@ use core::num::NonZero;
 use core::ops::{Deref, DerefMut};
 use core::{fmt, ptr};
 
-use crate::alloc::Global;
+use crate::alloc::{AllocatorNightly, Global};
 use crate::collections::TryReserveError;
 use crate::slice;
 #[cfg(not(test))]
@@ -273,7 +272,7 @@ use crate::vec::{self, Vec};
 #[cfg_attr(not(test), rustc_diagnostic_item = "BinaryHeap")]
 pub struct BinaryHeap<
     T,
-    #[unstable(feature = "allocator_api", issue = "32838")] A: Allocator = Global,
+    #[unstable(feature = "allocator_ext", issue = "163177", implied_by = "allocator_api")] A: Allocator = Global,
 > {
     data: Vec<T, A>,
 }
@@ -289,7 +288,7 @@ pub struct BinaryHeap<
 pub struct PeekMut<
     'a,
     T: 'a + Ord,
-    #[unstable(feature = "allocator_api", issue = "32838")] A: Allocator = Global,
+    #[unstable(feature = "allocator_ext", issue = "163177", implied_by = "allocator_api")] A: Allocator = Global,
 > {
     heap: &'a mut BinaryHeap<T, A>,
     // If a set_len + sift_down are required, this is Some. If a &mut T has not
@@ -326,7 +325,7 @@ impl<T: Ord, A: Allocator> Deref for PeekMut<'_, T, A> {
     type Target = T;
     fn deref(&self) -> &T {
         debug_assert!(!self.heap.is_empty());
-        // SAFE: PeekMut is only instantiated for non-empty heaps
+        // SAFETY: PeekMut is only instantiated for non-empty heaps
         unsafe { self.heap.data.get_unchecked(0) }
     }
 }
@@ -346,16 +345,14 @@ impl<T: Ord, A: Allocator> DerefMut for PeekMut<'_, T, A> {
             //
             // This is technique is described throughout several other places in
             // the standard library as "leak amplification".
-            unsafe {
-                // SAFETY: len > 1 so len != 0.
-                self.original_len = Some(NonZero::new_unchecked(len));
-                // SAFETY: len > 1 so all this does for now is leak elements,
-                // which is safe.
-                self.heap.data.set_len(1);
-            }
+            // SAFETY: len > 1 so len != 0.
+            self.original_len = Some(unsafe { NonZero::new_unchecked(len) });
+            // SAFETY: len > 1 so all this does for now is leak elements,
+            // which is safe.
+            unsafe { self.heap.data.set_len(1) };
         }
 
-        // SAFE: PeekMut is only instantiated for non-empty heaps
+        // SAFETY: PeekMut is only instantiated for non-empty heaps
         unsafe { self.heap.data.get_unchecked_mut(0) }
     }
 }
@@ -456,12 +453,17 @@ impl<T: Clone, A: Allocator + Clone> Clone for BinaryHeap<T, A> {
 
     /// Overwrites the contents of `self` with a clone of the contents of `source`.
     ///
-    /// This method is preferred over simply assigning `source.clone()` to `self`,
-    /// as it avoids reallocation if possible.
-    ///
-    /// See [`Vec::clone_from()`] for more details.
+    /// This is equivalent to `*self = source.clone()`: `self` uses a
+    /// clone of `source`'s allocator. For zero-sized allocators such as [`Global`],
+    /// `self`'s existing allocation is reused where possible.
     fn clone_from(&mut self, source: &Self) {
-        self.data.clone_from(&source.data);
+        if size_of::<A>() == 0 {
+            // All instances of a ZST allocator are equivalent, so reusing
+            // `self`'s allocation gives the same result as assigning a clone.
+            self.data.clone_from(&source.data);
+        } else {
+            *self = source.clone();
+        }
     }
 }
 
@@ -484,7 +486,7 @@ impl<T: fmt::Debug, A: Allocator> fmt::Debug for BinaryHeap<T, A> {
 struct RebuildOnDrop<
     'a,
     T: Ord,
-    #[unstable(feature = "allocator_api", issue = "32838")] A: Allocator = Global,
+    #[unstable(feature = "allocator_ext", issue = "163177", implied_by = "allocator_api")] A: Allocator = Global,
 > {
     heap: &'a mut BinaryHeap<T, A>,
     rebuild_from: usize,
@@ -545,14 +547,15 @@ impl<T, A: Allocator> BinaryHeap<T, A> {
     /// Basic usage:
     ///
     /// ```
-    /// #![feature(allocator_api)]
+    /// #![feature(allocator_ext)]
     ///
     /// use std::alloc::System;
     /// use std::collections::BinaryHeap;
     ///
     /// let heap : BinaryHeap<i32, System> = BinaryHeap::new_in(System);
     /// ```
-    #[unstable(feature = "allocator_api", issue = "32838")]
+    #[unstable(feature = "allocator_ext", issue = "163177", implied_by = "allocator_api")]
+    #[rustc_const_unstable(feature = "allocator_ext", issue = "163177")]
     #[must_use]
     pub const fn new_in(alloc: A) -> BinaryHeap<T, A> {
         BinaryHeap { data: Vec::new_in(alloc) }
@@ -569,14 +572,14 @@ impl<T, A: Allocator> BinaryHeap<T, A> {
     /// Basic usage:
     ///
     /// ```
-    /// #![feature(allocator_api)]
+    /// #![feature(allocator_ext)]
     ///
     /// use std::alloc::System;
     /// use std::collections::BinaryHeap;
     ///
     /// let heap: BinaryHeap<i32, System> = BinaryHeap::with_capacity_in(10, System);
     /// ```
-    #[unstable(feature = "allocator_api", issue = "32838")]
+    #[unstable(feature = "allocator_ext", issue = "163177", implied_by = "allocator_api")]
     #[must_use]
     pub fn with_capacity_in(capacity: usize, alloc: A) -> BinaryHeap<T, A> {
         BinaryHeap { data: Vec::with_capacity_in(capacity, alloc) }
@@ -980,6 +983,9 @@ impl<T: Ord, A: Allocator> BinaryHeap<T, A> {
 
     /// Moves all the elements of `other` into `self`, leaving `other` empty.
     ///
+    /// For performance, `self` and `other` may be swapped before appending,
+    /// only if `A` is a zero-sized type.
+    ///
     /// # Examples
     ///
     /// Basic usage:
@@ -997,7 +1003,8 @@ impl<T: Ord, A: Allocator> BinaryHeap<T, A> {
     /// ```
     #[stable(feature = "binary_heap_append", since = "1.11.0")]
     pub fn append(&mut self, other: &mut Self) {
-        if self.len() < other.len() {
+        if size_of::<A>() == 0 && self.len() < other.len() {
+            // ZST allocators are always equivalent, so swapping them is unobservable.
             swap(self, other);
         }
 
@@ -1419,7 +1426,7 @@ impl<T, A: Allocator> BinaryHeap<T, A> {
     }
 
     /// Returns a reference to the underlying allocator.
-    #[unstable(feature = "allocator_api", issue = "32838")]
+    #[unstable(feature = "allocator_ext", issue = "163177", implied_by = "allocator_api")]
     #[inline]
     pub fn allocator(&self) -> &A {
         self.data.allocator()
@@ -1440,7 +1447,8 @@ impl<T, A: Allocator> BinaryHeap<T, A> {
     #[must_use]
     #[stable(feature = "rust1", since = "1.0.0")]
     #[rustc_confusables("length", "size")]
-    pub fn len(&self) -> usize {
+    #[rustc_const_stable(feature = "const_binary_heap_len", since = "1.101.0")]
+    pub const fn len(&self) -> usize {
         self.data.len()
     }
 
@@ -1464,7 +1472,8 @@ impl<T, A: Allocator> BinaryHeap<T, A> {
     /// ```
     #[must_use]
     #[stable(feature = "rust1", since = "1.0.0")]
-    pub fn is_empty(&self) -> bool {
+    #[rustc_const_stable(feature = "const_binary_heap_len", since = "1.101.0")]
+    pub const fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
@@ -1493,7 +1502,10 @@ impl<T, A: Allocator> BinaryHeap<T, A> {
     /// ```
     #[inline]
     #[stable(feature = "drain", since = "1.6.0")]
-    pub fn drain(&mut self) -> Drain<'_, T, A> {
+    pub fn drain(&mut self) -> Drain<'_, T, A>
+    where
+        A: AllocatorNightly, // needed for the `Vec::drain` call
+    {
         Drain { iter: self.data.drain(..) }
     }
 
@@ -1515,7 +1527,7 @@ impl<T, A: Allocator> BinaryHeap<T, A> {
     /// ```
     #[stable(feature = "rust1", since = "1.0.0")]
     pub fn clear(&mut self) {
-        self.drain();
+        self.data.clear();
     }
 }
 
@@ -1532,11 +1544,13 @@ struct Hole<'a, T: 'a> {
 impl<'a, T> Hole<'a, T> {
     /// Creates a new `Hole` at index `pos`.
     ///
-    /// Unsafe because pos must be within the data slice.
+    /// # Safety
+    ///
+    /// `pos` must be within the data slice.
     #[inline]
     unsafe fn new(data: &'a mut [T], pos: usize) -> Self {
         debug_assert!(pos < data.len());
-        // SAFE: pos should be inside the slice
+        // SAFETY: Caller ensures pos is inside the slice.
         let elt = unsafe { ptr::read(data.get_unchecked(pos)) };
         Hole { data, elt: ManuallyDrop::new(elt), pos }
     }
@@ -1554,23 +1568,29 @@ impl<'a, T> Hole<'a, T> {
 
     /// Returns a reference to the element at `index`.
     ///
-    /// Unsafe because index must be within the data slice and not equal to pos.
+    /// # Safety
+    ///
+    /// `index` must be within the data slice and not equal to the current position.
     #[inline]
     unsafe fn get(&self, index: usize) -> &T {
         debug_assert!(index != self.pos);
         debug_assert!(index < self.data.len());
+        // SAFETY: Upheld by caller.
         unsafe { self.data.get_unchecked(index) }
     }
 
     /// Move hole to new location
     ///
-    /// Unsafe because index must be within the data slice and not equal to pos.
+    /// # Safety
+    ///
+    /// `index` must be within the data slice and not equal to the current position.
     #[inline]
     unsafe fn move_to(&mut self, index: usize) {
         debug_assert!(index != self.pos);
         debug_assert!(index < self.data.len());
+        let ptr = self.data.as_mut_ptr();
+        // ignore-tidy-undocumented-unsafe
         unsafe {
-            let ptr = self.data.as_mut_ptr();
             let index_ptr: *const _ = ptr.add(index);
             let hole_ptr = ptr.add(self.pos);
             ptr::copy_nonoverlapping(index_ptr, hole_ptr, 1);
@@ -1583,8 +1603,9 @@ impl<T> Drop for Hole<'_, T> {
     #[inline]
     fn drop(&mut self) {
         // fill the hole again
+        let pos = self.pos;
+        // ignore-tidy-undocumented-unsafe
         unsafe {
-            let pos = self.pos;
             ptr::copy_nonoverlapping(&*self.elt, self.data.get_unchecked_mut(pos), 1);
         }
     }
@@ -1679,14 +1700,14 @@ impl<T> FusedIterator for Iter<'_, T> {}
 #[derive(Clone)]
 pub struct IntoIter<
     T,
-    #[unstable(feature = "allocator_api", issue = "32838")] A: Allocator = Global,
+    #[unstable(feature = "allocator_ext", issue = "163177", implied_by = "allocator_api")] A: Allocator = Global,
 > {
     iter: vec::IntoIter<T, A>,
 }
 
 impl<T, A: Allocator> IntoIter<T, A> {
     /// Returns a reference to the underlying allocator.
-    #[unstable(feature = "allocator_api", issue = "32838")]
+    #[unstable(feature = "allocator_ext", issue = "163177", implied_by = "allocator_api")]
     pub fn allocator(&self) -> &A {
         self.iter.allocator()
     }
@@ -1779,19 +1800,20 @@ unsafe impl<I> AsVecIntoIter for IntoIter<I> {
     }
 }
 
+/// Iterator which retrieves elements in heap order.
 #[must_use = "iterators are lazy and do nothing unless consumed"]
 #[unstable(feature = "binary_heap_into_iter_sorted", issue = "59278")]
 #[derive(Clone, Debug)]
 pub struct IntoIterSorted<
     T,
-    #[unstable(feature = "allocator_api", issue = "32838")] A: Allocator = Global,
+    #[unstable(feature = "allocator_ext", issue = "163177", implied_by = "allocator_api")] A: Allocator = Global,
 > {
     inner: BinaryHeap<T, A>,
 }
 
 impl<T, A: Allocator> IntoIterSorted<T, A> {
     /// Returns a reference to the underlying allocator.
-    #[unstable(feature = "allocator_api", issue = "32838")]
+    #[unstable(feature = "allocator_ext", issue = "163177", implied_by = "allocator_api")]
     pub fn allocator(&self) -> &A {
         self.inner.allocator()
     }
@@ -1833,14 +1855,14 @@ unsafe impl<T: Ord, A: Allocator> TrustedLen for IntoIterSorted<T, A> {}
 pub struct Drain<
     'a,
     T: 'a,
-    #[unstable(feature = "allocator_api", issue = "32838")] A: Allocator = Global,
+    #[unstable(feature = "allocator_ext", issue = "163177", implied_by = "allocator_api")] A: Allocator = Global,
 > {
     iter: vec::Drain<'a, T, A>,
 }
 
 impl<T, A: Allocator> Drain<'_, T, A> {
     /// Returns a reference to the underlying allocator.
-    #[unstable(feature = "allocator_api", issue = "32838")]
+    #[unstable(feature = "allocator_ext", issue = "163177", implied_by = "allocator_api")]
     pub fn allocator(&self) -> &A {
         self.iter.allocator()
     }
@@ -1890,14 +1912,14 @@ impl<T, A: Allocator> FusedIterator for Drain<'_, T, A> {}
 pub struct DrainSorted<
     'a,
     T: Ord,
-    #[unstable(feature = "allocator_api", issue = "32838")] A: Allocator = Global,
+    #[unstable(feature = "allocator_ext", issue = "163177", implied_by = "allocator_api")] A: Allocator = Global,
 > {
     inner: &'a mut BinaryHeap<T, A>,
 }
 
 impl<'a, T: Ord, A: Allocator> DrainSorted<'a, T, A> {
     /// Returns a reference to the underlying allocator.
-    #[unstable(feature = "allocator_api", issue = "32838")]
+    #[unstable(feature = "allocator_ext", issue = "163177", implied_by = "allocator_api")]
     pub fn allocator(&self) -> &A {
         self.inner.allocator()
     }
@@ -1949,7 +1971,7 @@ impl<T: Ord, A: Allocator> FusedIterator for DrainSorted<'_, T, A> {}
 unsafe impl<T: Ord, A: Allocator> TrustedLen for DrainSorted<'_, T, A> {}
 
 #[stable(feature = "binary_heap_extras_15", since = "1.5.0")]
-impl<T: Ord, A: Allocator> From<Vec<T, A>> for BinaryHeap<T, A> {
+impl<T: Ord, A: AllocatorNightly> From<Vec<T, A>> for BinaryHeap<T, A> {
     /// Converts a `Vec<T>` into a `BinaryHeap<T>`.
     ///
     /// This conversion happens in-place, and has *O*(*n*) time complexity.

@@ -429,7 +429,7 @@ pub trait Machine<'tcx>: Sized {
     fn ptr_get_alloc(
         ecx: &InterpCx<'tcx, Self>,
         ptr: Pointer<Self::Provenance>,
-        size: i64,
+        begin_at_ptr: bool,
     ) -> Option<(AllocId, Size, Self::ProvenanceExtra)>;
 
     /// Return a "root" pointer for the given allocation: the one that is used for direct
@@ -581,12 +581,6 @@ pub trait Machine<'tcx>: Sized {
         ecx.write_uninit(mplace)
     }
 
-    /// Called immediately before a new stack frame gets pushed.
-    fn init_frame(
-        ecx: &mut InterpCx<'tcx, Self>,
-        frame: Frame<'tcx, Self::Provenance>,
-    ) -> InterpResult<'tcx, Frame<'tcx, Self::Provenance, Self::FrameExtra>>;
-
     /// Borrow the current thread's stack.
     fn stack<'a>(
         ecx: &'a InterpCx<'tcx, Self>,
@@ -597,7 +591,13 @@ pub trait Machine<'tcx>: Sized {
         ecx: &'a mut InterpCx<'tcx, Self>,
     ) -> &'a mut Vec<Frame<'tcx, Self::Provenance, Self::FrameExtra>>;
 
-    /// Called immediately after a stack frame got pushed and its locals got initialized.
+    /// Called immediately before a new stack frame gets pushed.
+    fn before_stack_push(
+        ecx: &mut InterpCx<'tcx, Self>,
+        frame: Frame<'tcx, Self::Provenance>,
+    ) -> InterpResult<'tcx, Frame<'tcx, Self::Provenance, Self::FrameExtra>>;
+
+    /// Called immediately after a stack frame got pushed, but before its arguments got initialized.
     fn after_stack_push(_ecx: &mut InterpCx<'tcx, Self>) -> InterpResult<'tcx> {
         interp_ok(())
     }
@@ -621,14 +621,10 @@ pub trait Machine<'tcx>: Sized {
         interp_ok(ReturnAction::Normal)
     }
 
-    /// Called immediately after an "immediate" local variable is read in a given frame
+    /// Called immediately after an "immediate" local variable is read
     /// (i.e., this is called for reads that do not end up accessing addressable memory).
     #[inline(always)]
-    fn after_local_read(
-        _ecx: &InterpCx<'tcx, Self>,
-        _frame: &Frame<'tcx, Self::Provenance, Self::FrameExtra>,
-        _local: mir::Local,
-    ) -> InterpResult<'tcx> {
+    fn after_local_read(_ecx: &InterpCx<'tcx, Self>, _local: mir::Local) -> InterpResult<'tcx> {
         interp_ok(())
     }
 
@@ -862,7 +858,7 @@ pub macro compile_time_machine(<$tcx: lifetime>) {
     fn ptr_get_alloc(
         _ecx: &InterpCx<$tcx, Self>,
         ptr: Pointer<CtfeProvenance>,
-        _size: i64,
+        _begin_at_ptr: bool,
     ) -> Option<(AllocId, Size, Self::ProvenanceExtra)> {
         let (prov, offset) = ptr.prov_and_relative_offset();
         Some((prov.alloc_id(), offset, prov.immutable()))

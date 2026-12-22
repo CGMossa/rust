@@ -708,7 +708,7 @@ struct SuggestionStyleDefault {
 }
 
 #[derive(Subdiagnostic)]
-#[suggestion("example message", code = "", style = "short")]
+#[suggestion("example message", code = "", style = "label")]
 struct SuggestionStyleShort {
     #[primary_span]
     sub: Span,
@@ -736,7 +736,7 @@ struct SuggestionStyleToolOnly {
 }
 
 #[derive(Subdiagnostic)]
-#[suggestion("example message", code = "", style = "hidden", style = "normal")]
+#[suggestion("example message", code = "", style = "hidden", style = "short")]
 //~^ ERROR specified multiple times
 //~| NOTE previously specified here
 struct SuggestionStyleTwice {
@@ -746,15 +746,17 @@ struct SuggestionStyleTwice {
 
 #[derive(Subdiagnostic)]
 #[suggestion_hidden("example message", code = "")]
-//~^ ERROR #[suggestion_hidden(...)]` is not a valid attribute
+//~^ ERROR cannot find attribute `suggestion_hidden` in this scope
+//~| ERROR derive(Diagnostic): `#[suggestion_hidden(...)]` is not a valid attribute
 struct SuggestionStyleOldSyntax {
     #[primary_span]
     sub: Span,
 }
 
 #[derive(Subdiagnostic)]
-#[suggestion_hidden("example message", code = "", style = "normal")]
-//~^ ERROR #[suggestion_hidden(...)]` is not a valid attribute
+#[suggestion_hidden("example message", code = "", style = "short")]
+//~^ ERROR cannot find attribute `suggestion_hidden` in this scope
+//~| ERROR derive(Diagnostic): `#[suggestion_hidden(...)]` is not a valid attribute
 struct SuggestionStyleOldAndNewSyntax {
     #[primary_span]
     sub: Span,

@@ -1,13 +1,15 @@
 use rustc_ast::visit::{visit_opt, walk_list};
+use rustc_attr_ir::find_attr;
+use rustc_attr_ir::lang_items::LangItem;
 use rustc_hir::def::Res;
 use rustc_hir::def_id::LocalDefId;
 use rustc_hir::intravisit::{FnKind, Visitor, walk_expr};
-use rustc_hir::{Block, Body, Expr, ExprKind, FnDecl, FnRetTy, LangItem, TyKind, find_attr};
+use rustc_hir::{Block, Body, Expr, ExprKind, FnDecl, FnRetTy, TyKind};
+use rustc_lint_defs::{declare_lint, impl_lint_pass};
 use rustc_middle::ty::{self, Ty, TyCtxt};
-use rustc_session::{declare_lint, impl_lint_pass};
 use rustc_span::{Span, sym};
 
-use crate::lints::{DanglingPointersFromLocals, DanglingPointersFromTemporaries};
+use crate::diagnostics::{DanglingPointersFromLocals, DanglingPointersFromTemporaries};
 use crate::{LateContext, LateLintPass};
 
 declare_lint! {
@@ -39,7 +41,7 @@ declare_lint! {
     /// as they are statically verified by the borrow-checker to never dangle.
     pub DANGLING_POINTERS_FROM_TEMPORARIES,
     Warn,
-    "detects getting a pointer from a temporary"
+    "detects getting a pointer from a temporary",
 }
 
 declare_lint! {
@@ -69,7 +71,7 @@ declare_lint! {
     /// as they are statically verified by the borrow-checker to never dangle.
     pub DANGLING_POINTERS_FROM_LOCALS,
     Warn,
-    "detects returning a pointer from a local variable"
+    "detects returning a pointer from a local variable",
 }
 
 /// FIXME: false negatives (i.e. the lint is not emitted when it should be)
@@ -99,7 +101,7 @@ impl<'tcx> LateLintPass<'tcx> for DanglingPointers {
         DanglingPointerSearcher { cx, inside_call_args: false }.visit_body(body);
 
         if let FnRetTy::Return(ret_ty) = &fn_decl.output
-            && let TyKind::Ptr(_) = ret_ty.kind
+            && let TyKind::Ptr(..) = ret_ty.kind
         {
             // get the return type of the function or closure
             let ty = match cx.tcx.type_of(def_id).instantiate_identity().skip_norm_wip().kind() {
@@ -114,7 +116,7 @@ impl<'tcx> LateLintPass<'tcx> for DanglingPointers {
 
             // verify that we have a pointer type
             let inner_ty = match ty.kind() {
-                ty::RawPtr(inner_ty, _) => *inner_ty,
+                ty::RawPtr(inner_ty, _) => inner_ty,
                 _ => return,
             };
 
@@ -267,7 +269,7 @@ fn lint_expr(cx: &LateContext<'_>, expr: &Expr<'_>) {
         && let ty = cx.typeck_results().expr_ty(receiver)
         && owns_allocation(cx.tcx, ty)
         && let Some(fn_id) = cx.typeck_results().type_dependent_def_id(expr.hir_id)
-        && find_attr!(cx.tcx, fn_id, RustcAsPtr)
+        && find_attr!(cx.tcx, fn_id, LintAsPtr)
     {
         cx.tcx.emit_node_span_lint(
             DANGLING_POINTERS_FROM_TEMPORARIES,
@@ -318,7 +320,10 @@ fn is_temporary_rvalue(expr: &Expr<'_>) -> bool {
         ExprKind::Assign(..) | ExprKind::AssignOp(..) | ExprKind::Yield(..) => false,
 
         // Compiler-magic macros
-        ExprKind::AddrOf(..) | ExprKind::OffsetOf(..) | ExprKind::InlineAsm(..) => false,
+        ExprKind::AddrOf(..)
+        | ExprKind::OffsetOf(..)
+        | ExprKind::RawHandle(..)
+        | ExprKind::InlineAsm(..) => false,
 
         // We are not interested in these
         ExprKind::Cast(..)
@@ -331,6 +336,9 @@ fn is_temporary_rvalue(expr: &Expr<'_>) -> bool {
 
         // Not applicable
         ExprKind::Type(..) | ExprKind::Err(..) => false,
+
+        // FIXME(scrabsha):
+        ExprKind::ViewProjection(..) => unimplemented!(),
     }
 }
 

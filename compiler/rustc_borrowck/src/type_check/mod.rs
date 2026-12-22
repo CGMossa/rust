@@ -3,14 +3,14 @@
 use std::rc::Rc;
 use std::{fmt, iter, mem};
 
-use rustc_abi::FieldIdx;
+use rustc_abi::{FIRST_VARIANT, FieldIdx};
+use rustc_attr_ir::lang_items::LangItem;
 use rustc_data_structures::frozen::Frozen;
 use rustc_data_structures::fx::{FxIndexMap, FxIndexSet};
 use rustc_errors::ErrorGuaranteed;
 use rustc_hir as hir;
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::LocalDefId;
-use rustc_hir::lang_items::LangItem;
 use rustc_index::{IndexSlice, IndexVec};
 use rustc_infer::infer::canonical::QueryRegionConstraints;
 use rustc_infer::infer::outlives::env::RegionBoundPairs;
@@ -18,24 +18,23 @@ use rustc_infer::infer::region_constraints::RegionConstraintData;
 use rustc_infer::infer::{
     BoundRegionConversionTime, InferCtxt, NllRegionVariableOrigin, RegionVariableOrigin,
 };
-use rustc_infer::traits::PredicateObligations;
-use rustc_middle::bug;
+use rustc_infer::traits::{Obligation, ObligationCause, PredicateObligations, ScrubbedTraitError};
 use rustc_middle::mir::visit::{NonMutatingUseContext, PlaceContext, Visitor};
 use rustc_middle::mir::*;
 use rustc_middle::traits::query::NoSolution;
 use rustc_middle::ty::adjustment::PointerCoercion;
 use rustc_middle::ty::cast::CastTy;
 use rustc_middle::ty::{
-    self, CanonicalUserTypeAnnotation, CanonicalUserTypeAnnotations, GenericArgsRef, Ty, TyCtxt,
-    TypeVisitableExt, UserArgs, UserTypeAnnotationIndex, fold_regions,
+    self, CanonicalUserTypeAnnotation, CanonicalUserTypeAnnotations, GenericArgs, Intrinsic, Ty,
+    TyCtxt, TypeVisitableExt, UserArgs, UserTypeAnnotationIndex, fold_regions,
 };
 use rustc_mir_dataflow::move_paths::MoveData;
 use rustc_mir_dataflow::points::DenseLocationMap;
 use rustc_span::def_id::CRATE_DEF_ID;
-use rustc_span::{Span, Spanned, sym};
+use rustc_span::{Span, Spanned, bug, sym};
 use rustc_trait_selection::infer::InferCtxtExt;
 use rustc_trait_selection::traits::query::type_op::custom::scrape_region_constraints;
-use rustc_trait_selection::traits::query::type_op::{TypeOp, TypeOpOutput};
+use rustc_trait_selection::traits::query::type_op::{self, TypeOp, TypeOpOutput};
 use tracing::{debug, instrument, trace};
 
 use crate::borrow_set::BorrowSet;
@@ -48,7 +47,7 @@ use crate::region_infer::values::{LivenessValues, PlaceholderIndex, PlaceholderI
 use crate::session_diagnostics::{MoveUnsized, SimdIntrinsicArgConst};
 use crate::type_check::free_region_relations::{CreateResult, UniversalRegionRelations};
 use crate::universal_regions::{DefiningTy, UniversalRegions};
-use crate::{BorrowCheckRootCtxt, BorrowckInferCtxt, DeferredClosureRequirements, path_utils};
+use crate::{BorrowckInferCtxt, DeferredClosureRequirements, path_utils};
 
 macro_rules! span_mirbug {
     ($context:expr, $elem:expr, $($message:tt)*) => ({
@@ -95,7 +94,6 @@ mod relate_tys;
 /// - `move_data` -- move-data constructed when performing the maybe-init dataflow analysis
 /// - `location_map` -- map between MIR `Location` and `PointIndex`
 pub(crate) fn type_check<'tcx>(
-    root_cx: &BorrowCheckRootCtxt<'_, 'tcx>,
     infcx: &BorrowckInferCtxt<'tcx>,
     body: &Body<'tcx>,
     promoted: &IndexSlice<Promoted, Body<'tcx>>,
@@ -124,16 +122,18 @@ pub(crate) fn type_check<'tcx>(
 
     {
         // Scope these variables so it's clear they're not used later
-        let pre_obligations = infcx.take_registered_region_obligations();
+        let pre_type_outlives = infcx.take_registered_type_outlives_constraints();
         assert!(
-            pre_obligations.is_empty(),
-            "there should be no incoming region obligations = {pre_obligations:#?}",
+            pre_type_outlives.is_empty(),
+            "there should be no incoming type outlives constraints = {pre_type_outlives:#?}",
         );
         let pre_assumptions = infcx.take_registered_region_assumptions();
         assert!(
             pre_assumptions.is_empty(),
             "there should be no incoming region assumptions = {pre_assumptions:#?}",
         );
+        let constraint = infcx.take_solver_region_constraints();
+        assert!(constraint.is_none(), "incoming solver constraints: {constraint:?}");
     }
 
     debug!(?normalized_inputs_and_output);
@@ -146,7 +146,6 @@ pub(crate) fn type_check<'tcx>(
 
     let mut deferred_closure_requirements = Default::default();
     let mut typeck = TypeChecker {
-        root_cx,
         infcx,
         last_span: body.span,
         body,
@@ -173,24 +172,10 @@ pub(crate) fn type_check<'tcx>(
 
     let polonius_context = typeck.polonius_context;
 
-    if infcx.tcx.assumptions_on_binders() {
-        let mut converter = constraint_conversion::ConstraintConversion::new(
-            typeck.infcx,
-            typeck.universal_regions,
-            typeck.region_bound_pairs,
-            typeck.known_type_outlives_obligations,
-            Locations::All(rustc_span::DUMMY_SP),
-            rustc_span::DUMMY_SP,
-            ConstraintCategory::Boring,
-            typeck.constraints,
-        );
-        typeck.infcx.destructure_solver_region_constraints_for_borrowck(
-            &mut converter,
-            typeck.known_type_outlives_obligations,
-            universal_region_relations.outlives.clone(),
-            infcx.tcx.def_span(infcx.root_def_id),
-        );
-    }
+    assert!(
+        infcx.take_solver_region_constraints().is_none(),
+        "solver constraints remain after MIR type checking",
+    );
 
     // In case type check encountered an error region, we suppress unhelpful extra
     // errors in by clearing out all outlives bounds that we may end up checking.
@@ -228,7 +213,6 @@ enum FieldAccessError {
 /// way, it accrues region constraints -- these can later be used by
 /// NLL region checking.
 struct TypeChecker<'a, 'tcx> {
-    root_cx: &'a BorrowCheckRootCtxt<'a, 'tcx>,
     infcx: &'a BorrowckInferCtxt<'tcx>,
     last_span: Span,
     body: &'a Body<'tcx>,
@@ -248,7 +232,7 @@ struct TypeChecker<'a, 'tcx> {
     constraints: &'a mut MirTypeckRegionConstraints<'tcx>,
     deferred_closure_requirements: &'a mut DeferredClosureRequirements<'tcx>,
     /// When using `-Zpolonius=next`, the liveness helper data used to create polonius constraints.
-    polonius_context: Option<PoloniusContext>,
+    polonius_context: Option<PoloniusContext<'tcx>>,
 }
 
 /// Holder struct for passing results from MIR typeck to the rest of the non-lexical regions
@@ -259,7 +243,7 @@ pub(crate) struct MirTypeckResults<'tcx> {
     pub(crate) region_bound_pairs: Frozen<RegionBoundPairs<'tcx>>,
     pub(crate) known_type_outlives_obligations: Frozen<Vec<ty::PolyTypeOutlivesClause<'tcx>>>,
     pub(crate) deferred_closure_requirements: DeferredClosureRequirements<'tcx>,
-    pub(crate) polonius_context: Option<PoloniusContext>,
+    pub(crate) polonius_context: Option<PoloniusContext<'tcx>>,
 }
 
 /// A collection of region constraints that must be satisfied for the
@@ -321,7 +305,7 @@ impl<'tcx> MirTypeckRegionConstraints<'tcx> {
 /// required to hold. Normally, this is at a particular point which
 /// created the obligation, but for constraints that the user gave, we
 /// want the constraint to hold at all points.
-#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
 pub enum Locations {
     /// Indicates that a type constraint should always be true. This
     /// is particularly important in the new borrowck analysis for
@@ -454,7 +438,7 @@ impl<'a, 'tcx> TypeChecker<'a, 'tcx> {
         &mut self,
         a: Ty<'tcx>,
         v: ty::Variance,
-        user_ty: &UserTypeProjection,
+        user_ty: &UserTypeProjection<'tcx>,
         locations: Locations,
         category: ConstraintCategory<'tcx>,
     ) -> Result<(), NoSolution> {
@@ -479,8 +463,12 @@ impl<'a, 'tcx> TypeChecker<'a, 'tcx> {
             let projected_ty = curr_projected_ty.projection_ty_core(
                 tcx,
                 proj,
-                |ty| self.normalize(ty, locations),
-                |()| None,
+                |ty, variant_index, field_index, ()| {
+                    self.normalize(
+                        PlaceTy::field_ty(tcx, ty, variant_index, field_index),
+                        locations,
+                    )
+                },
                 |_| unreachable!(),
             );
             curr_projected_ty = projected_ty;
@@ -591,13 +579,13 @@ impl<'a, 'tcx> Visitor<'tcx> for TypeChecker<'a, 'tcx> {
         }
 
         for (block, block_data) in body.basic_blocks.iter_enumerated() {
-            let mut location = Location { block, statement_index: 0 };
+            let mut location = block.start_location();
             for stmt in &block_data.statements {
                 self.visit_statement(stmt, location);
                 location.statement_index += 1;
             }
 
-            self.visit_terminator(block_data.terminator(), location);
+            self.visit_terminator(&block_data.terminator, location);
             self.check_iscleanup(block_data);
         }
     }
@@ -729,6 +717,7 @@ impl<'a, 'tcx> Visitor<'tcx> for TypeChecker<'a, 'tcx> {
             | StatementKind::BackwardIncompatibleDropHint { .. }
             | StatementKind::Nop => {}
             StatementKind::Intrinsic(NonDivergingIntrinsic::CopyNonOverlapping(..))
+            | StatementKind::StorageAlloc(..)
             | StatementKind::SetDiscriminant { .. } => {
                 bug!("Statement not allowed in this MIR phase")
             }
@@ -937,7 +926,7 @@ impl<'a, 'tcx> Visitor<'tcx> for TypeChecker<'a, 'tcx> {
 
             let ty = if local_decl.is_nonref_binding() {
                 local_decl.ty
-            } else if let &ty::Ref(_, rty, _) = local_decl.ty.kind() {
+            } else if let ty::Ref(_, rty, _) = local_decl.ty.kind() {
                 // If we have a binding of the form `let ref x: T = ..`
                 // then remove the outermost reference so we can check the
                 // type annotation for the remaining type.
@@ -977,7 +966,6 @@ impl<'a, 'tcx> Visitor<'tcx> for TypeChecker<'a, 'tcx> {
                     //
                     // Unbound parts of arguments were never required to be Sized
                     // - maybe we should make that a warning.
-                    return;
                 }
                 LocalKind::Temp => {
                     let span = local_decl.source_info.span;
@@ -1042,8 +1030,8 @@ impl<'a, 'tcx> Visitor<'tcx> for TypeChecker<'a, 'tcx> {
                         let is_implicit_coercion = coercion_source == CoercionSource::Implicit;
                         let src_ty = op.ty(self.body, tcx);
                         let mut src_sig = src_ty.fn_sig(tcx);
-                        if let ty::FnDef(def_id, _) = *src_ty.kind()
-                            && let ty::FnPtr(_, target_hdr) = *ty.kind()
+                        if let ty::FnDef(def_id, _) = src_ty.kind()
+                            && let ty::FnPtr(_, target_hdr) = ty.kind()
                             && tcx.codegen_fn_attrs(def_id).safe_target_features
                             && target_hdr.safety().is_safe()
                             && let Some(safe_sig) = tcx.adjust_target_feature_sig(
@@ -1074,7 +1062,7 @@ impl<'a, 'tcx> Visitor<'tcx> for TypeChecker<'a, 'tcx> {
                         // We check that this signature is WF before subtyping the signature with
                         // the target fn sig.
                         if src_sig.has_bound_regions()
-                            && let ty::FnPtr(target_fn_tys, target_hdr) = *ty.kind()
+                            && let ty::FnPtr(target_fn_tys, target_hdr) = ty.kind()
                             && let target_sig = target_fn_tys.with(target_hdr)
                             && let Some(target_sig) = target_sig.no_bound_vars()
                         {
@@ -1268,8 +1256,8 @@ impl<'a, 'tcx> Visitor<'tcx> for TypeChecker<'a, 'tcx> {
                         };
                         let is_implicit_coercion = coercion_source == CoercionSource::Implicit;
                         if let Err(terr) = self.sub_types(
-                            *ty_from,
-                            *ty_to,
+                            ty_from,
+                            ty_to,
                             location.to_locations(),
                             ConstraintCategory::Cast {
                                 is_raw_ptr_dyn_type_cast: false,
@@ -1293,7 +1281,7 @@ impl<'a, 'tcx> Visitor<'tcx> for TypeChecker<'a, 'tcx> {
 
                         let opt_ty_elem_mut = match ty_from.kind() {
                             ty::RawPtr(array_ty, array_mut) => match array_ty.kind() {
-                                ty::Array(ty_elem, _) => Some((ty_elem, *array_mut)),
+                                ty::Array(ty_elem, _) => Some((ty_elem, array_mut)),
                                 _ => None,
                             },
                             _ => None,
@@ -1310,7 +1298,7 @@ impl<'a, 'tcx> Visitor<'tcx> for TypeChecker<'a, 'tcx> {
                         };
 
                         let (ty_to, ty_to_mut) = match ty.kind() {
-                            ty::RawPtr(ty_to, ty_to_mut) => (ty_to, *ty_to_mut),
+                            ty::RawPtr(ty_to, ty_to_mut) => (ty_to, ty_to_mut),
                             _ => {
                                 span_mirbug!(
                                     self,
@@ -1335,8 +1323,8 @@ impl<'a, 'tcx> Visitor<'tcx> for TypeChecker<'a, 'tcx> {
 
                         let is_implicit_coercion = coercion_source == CoercionSource::Implicit;
                         if let Err(terr) = self.sub_types(
-                            *ty_elem,
-                            *ty_to,
+                            ty_elem,
+                            ty_to,
                             location.to_locations(),
                             ConstraintCategory::Cast {
                                 is_raw_ptr_dyn_type_cast: false,
@@ -1360,7 +1348,7 @@ impl<'a, 'tcx> Visitor<'tcx> for TypeChecker<'a, 'tcx> {
                         let cast_ty_from = CastTy::from_ty(ty_from);
                         let cast_ty_to = CastTy::from_ty(*ty);
                         match (cast_ty_from, cast_ty_to) {
-                            (Some(CastTy::Ptr(_) | CastTy::FnPtr), Some(CastTy::Int(_))) => (),
+                            (Some(CastTy::Ptr(_) | CastTy::FnPtr), Some(CastTy::Int)) => (),
                             _ => {
                                 span_mirbug!(
                                     self,
@@ -1378,7 +1366,7 @@ impl<'a, 'tcx> Visitor<'tcx> for TypeChecker<'a, 'tcx> {
                         let cast_ty_from = CastTy::from_ty(ty_from);
                         let cast_ty_to = CastTy::from_ty(*ty);
                         match (cast_ty_from, cast_ty_to) {
-                            (Some(CastTy::Int(_)), Some(CastTy::Ptr(_))) => (),
+                            (Some(CastTy::Int), Some(CastTy::Ptr(_))) => (),
                             _ => {
                                 span_mirbug!(
                                     self,
@@ -1395,7 +1383,7 @@ impl<'a, 'tcx> Visitor<'tcx> for TypeChecker<'a, 'tcx> {
                         let cast_ty_from = CastTy::from_ty(ty_from);
                         let cast_ty_to = CastTy::from_ty(*ty);
                         match (cast_ty_from, cast_ty_to) {
-                            (Some(CastTy::Int(_)), Some(CastTy::Int(_))) => (),
+                            (Some(from), Some(to)) if from.is_int_like() && to.is_int_like() => (),
                             _ => {
                                 span_mirbug!(
                                     self,
@@ -1412,7 +1400,7 @@ impl<'a, 'tcx> Visitor<'tcx> for TypeChecker<'a, 'tcx> {
                         let cast_ty_from = CastTy::from_ty(ty_from);
                         let cast_ty_to = CastTy::from_ty(*ty);
                         match (cast_ty_from, cast_ty_to) {
-                            (Some(CastTy::Int(_)), Some(CastTy::Float)) => (),
+                            (Some(CastTy::Int), Some(CastTy::Float)) => (),
                             _ => {
                                 span_mirbug!(
                                     self,
@@ -1429,7 +1417,7 @@ impl<'a, 'tcx> Visitor<'tcx> for TypeChecker<'a, 'tcx> {
                         let cast_ty_from = CastTy::from_ty(ty_from);
                         let cast_ty_to = CastTy::from_ty(*ty);
                         match (cast_ty_from, cast_ty_to) {
-                            (Some(CastTy::Float), Some(CastTy::Int(_))) => (),
+                            (Some(CastTy::Float), Some(CastTy::Int)) => (),
                             _ => {
                                 span_mirbug!(
                                     self,
@@ -1505,9 +1493,9 @@ impl<'a, 'tcx> Visitor<'tcx> for TypeChecker<'a, 'tcx> {
                                 },
                             );
                         } else if let ty::Dynamic(src_tty, src_lt) =
-                            *self.struct_tail(src.ty, location).kind()
+                            self.struct_tail(src.ty, location).kind()
                             && let ty::Dynamic(dst_tty, dst_lt) =
-                                *self.struct_tail(dst.ty, location).kind()
+                                self.struct_tail(dst.ty, location).kind()
                         {
                             match (src_tty.principal(), dst_tty.principal()) {
                                 (Some(_), Some(_)) => {
@@ -1594,7 +1582,7 @@ impl<'a, 'tcx> Visitor<'tcx> for TypeChecker<'a, 'tcx> {
                     CastKind::Transmute => {
                         let ty_from = op.ty(self.body, tcx);
                         match ty_from.kind() {
-                            ty::Pat(base, _) if base == ty => {}
+                            ty::Pat(base, _) if base == *ty => {}
                             _ => span_mirbug!(
                                 self,
                                 rvalue,
@@ -1675,7 +1663,7 @@ impl<'a, 'tcx> Visitor<'tcx> for TypeChecker<'a, 'tcx> {
 
             Rvalue::WrapUnsafeBinder(op, ty) => {
                 let operand_ty = op.ty(self.body, self.tcx());
-                let ty::UnsafeBinder(binder_ty) = *ty.kind() else {
+                let ty::UnsafeBinder(binder_ty) = ty.kind() else {
                     unreachable!();
                 };
                 let expected_ty = self.infcx.instantiate_binder_with_fresh_vars(
@@ -1766,7 +1754,8 @@ impl<'a, 'tcx> Visitor<'tcx> for TypeChecker<'a, 'tcx> {
                 Const::Ty(_, ct) => match ct.kind() {
                     ty::ConstKind::Alias(_, alias_const) => match alias_const.kind {
                         ty::AliasConstKind::Projection { def_id }
-                        | ty::AliasConstKind::Inherent { def_id }
+                        | ty::AliasConstKind::InherentSelf { def_id }
+                        | ty::AliasConstKind::InherentImpl { def_id }
                         | ty::AliasConstKind::Free { def_id }
                         | ty::AliasConstKind::Anon { def_id } => Some(UnevaluatedConst {
                             def: def_id,
@@ -1835,7 +1824,7 @@ impl<'a, 'tcx> Visitor<'tcx> for TypeChecker<'a, 'tcx> {
                 );
             }
 
-            if let ty::FnDef(def_id, args) = *constant.const_.ty().kind() {
+            if let ty::FnDef(def_id, args) = constant.const_.ty().kind() {
                 let args = args.no_bound_vars().unwrap();
                 let instantiated_clauses = tcx.clauses_of(def_id).instantiate(tcx, args);
                 self.normalize_and_prove_instantiated_clauses(
@@ -1846,7 +1835,7 @@ impl<'a, 'tcx> Visitor<'tcx> for TypeChecker<'a, 'tcx> {
 
                 assert_eq!(tcx.trait_impl_of_assoc(def_id), None);
                 self.prove_clauses(
-                    args.types().map(|ty| ty::ClauseKind::WellFormed(ty.into())),
+                    args.terms().map(ty::ClauseKind::WellFormed),
                     locations,
                     ConstraintCategory::Boring,
                 );
@@ -1893,10 +1882,12 @@ impl<'a, 'tcx> Visitor<'tcx> for TypeChecker<'a, 'tcx> {
             // All these projections don't add any constraints, so there's nothing to
             // do here. We check their invariants in the MIR validator after all.
             ProjectionElem::Deref
+            | ProjectionElem::PhantomDeref
             | ProjectionElem::Index(_)
             | ProjectionElem::ConstantIndex { .. }
             | ProjectionElem::Subslice { .. }
             | ProjectionElem::Downcast(..) => {}
+            ProjectionElem::Wrap(_) => bug!("`Wrap` projection should not appear in analysis MIR"),
             ProjectionElem::Field(field, fty) => {
                 let fty = self.normalize(ty::Unnormalized::new_wip(fty), location);
                 let ty = PlaceTy::field_ty(tcx, base_ty.ty, base_ty.variant_index, field);
@@ -1925,7 +1916,7 @@ impl<'a, 'tcx> Visitor<'tcx> for TypeChecker<'a, 'tcx> {
                 .unwrap();
             }
             ProjectionElem::UnwrapUnsafeBinder(ty) => {
-                let ty::UnsafeBinder(binder_ty) = *base_ty.ty.kind() else {
+                let ty::UnsafeBinder(binder_ty) = base_ty.ty.kind() else {
                     unreachable!();
                 };
                 let found_ty = self.infcx.instantiate_binder_with_fresh_vars(
@@ -1941,6 +1932,9 @@ impl<'a, 'tcx> Visitor<'tcx> for TypeChecker<'a, 'tcx> {
                     ConstraintCategory::Boring,
                 )
                 .unwrap();
+            }
+            ProjectionElem::View(_) => {
+                // FIXME(scrabsha): should we `self.visit_fields()` here or sth?
             }
         }
     }
@@ -2027,12 +2021,13 @@ impl<'a, 'tcx> TypeChecker<'a, 'tcx> {
         }
 
         let func_ty = func.ty(self.body, self.infcx.tcx);
-        if let ty::FnDef(def_id, _) = *func_ty.kind() {
+        if let ty::FnDef(def_id, _) = func_ty.kind() {
             // Some of the SIMD intrinsics are special: they need a particular argument to be a
             // constant. (Eventually this should use const-generics, but those are not up for the
             // task yet: https://github.com/rust-lang/rust/issues/85229.)
-            if let Some(name @ (sym::simd_shuffle | sym::simd_insert | sym::simd_extract)) =
-                self.tcx().intrinsic(def_id).map(|i| i.name)
+            if let Some(Intrinsic::Rustc(
+                name @ (sym::simd_shuffle | sym::simd_insert | sym::simd_extract),
+            )) = self.tcx().intrinsic(def_id).map(|i| i.name)
             {
                 let idx = match name {
                     sym::simd_shuffle => 2,
@@ -2078,8 +2073,8 @@ impl<'a, 'tcx> TypeChecker<'a, 'tcx> {
 
     fn check_iscleanup(&mut self, block_data: &BasicBlockData<'tcx>) {
         let is_cleanup = block_data.is_cleanup;
-        match block_data.terminator().kind {
-            TerminatorKind::Goto { target } => {
+        match block_data.terminator.kind {
+            TerminatorKind::Goto { target, .. } => {
                 self.assert_iscleanup(block_data, target, is_cleanup)
             }
             TerminatorKind::SwitchInt { ref targets, .. } => {
@@ -2463,13 +2458,18 @@ impl<'a, 'tcx> TypeChecker<'a, 'tcx> {
                         _ => bug!("unexpected deref ty {:?} in {:?}", base_ty, borrowed_place),
                     }
                 }
+                ProjectionElem::PhantomDeref => {
+                    bug!("unexpected PhantomDeref in add_reborrow_constraint")
+                }
                 ProjectionElem::Field(..)
                 | ProjectionElem::Downcast(..)
                 | ProjectionElem::OpaqueCast(..)
                 | ProjectionElem::Index(..)
                 | ProjectionElem::ConstantIndex { .. }
                 | ProjectionElem::Subslice { .. }
-                | ProjectionElem::UnwrapUnsafeBinder(_) => {
+                | ProjectionElem::UnwrapUnsafeBinder(_)
+                | ProjectionElem::Wrap(_)
+                | ProjectionElem::View(_) => {
                     // other field access
                 }
             }
@@ -2480,41 +2480,40 @@ impl<'a, 'tcx> TypeChecker<'a, 'tcx> {
         &mut self,
         mutability: Mutability,
         location: Location,
-        borrowed_place: &Place<'tcx>,
-        dest_ty: Ty<'tcx>,
+        src_place: &Place<'tcx>,
+        dst_ty: Ty<'tcx>,
     ) {
         let Self { borrow_set, location_table, polonius_facts, constraints, infcx, body, .. } =
             self;
 
         debug!(
             "add_generic_reborrow_constraint({:?}, {:?}, {:?}, {:?})",
-            mutability, location, borrowed_place, dest_ty
+            mutability, location, src_place, dst_ty
         );
 
         let tcx = infcx.tcx;
         let def = body.source.def_id().expect_local();
         let upvars = tcx.closure_captures(def);
-        let field =
-            path_utils::is_upvar_field_projection(tcx, upvars, borrowed_place.as_ref(), body);
+        let field = path_utils::is_upvar_field_projection(tcx, upvars, src_place.as_ref(), body);
         let category = if let Some(field) = field {
             ConstraintCategory::ClosureUpvar(field)
         } else {
             ConstraintCategory::Boring
         };
 
-        let borrowed_ty = borrowed_place.ty(self.body, tcx).ty;
+        let src_ty = src_place.ty(self.body, tcx).ty;
 
-        let ty::Adt(dest_adt, dest_args) = dest_ty.kind() else { bug!() };
-        let [dest_arg, ..] = ***dest_args else { bug!() };
-        let ty::GenericArgKind::Lifetime(dest_region) = dest_arg.kind() else { bug!() };
-        constraints.liveness_constraints.add_location(dest_region.as_var(), location);
+        let ty::Adt(dst_adt, dst_args) = dst_ty.kind() else { bug!() };
+        let [dst_arg, ..] = *dst_args.as_slice() else { bug!() };
+        let ty::GenericArgKind::Lifetime(dst_region) = dst_arg.kind() else { bug!() };
+        constraints.liveness_constraints.add_location(dst_region.as_var(), location);
 
         // In Polonius mode, we also push a `loan_issued_at` fact
         // linking the loan to the region.
         if let Some(polonius_facts) = polonius_facts {
             let _prof_timer = infcx.tcx.prof.generic_activity("polonius_fact_generation");
             if let Some(borrows) = borrow_set.borrows_at_location(&location) {
-                let region_vid = dest_region.as_var();
+                let region_vid = dst_region.as_var();
                 for borrow_index in borrows {
                     polonius_facts.loan_issued_at.push((
                         region_vid.into(),
@@ -2526,61 +2525,144 @@ impl<'a, 'tcx> TypeChecker<'a, 'tcx> {
         }
 
         if mutability.is_not() {
+            // When performing a CoerceShared reborrow, we have to take into account lifetimes on
+            // the trait definition. The trait impl should therefore be:
+            //
+            // ```rust
+            // impl<'a: 'b, 'b> CoerceShared<Target<'b>> for Source<'a> {}
+            // ```
+            //
+            // If the lifetimes are misconfigured, then the below we'll likely end up generating an
+            // invariance relation between the source and target. This is in conflict with the
+            // original design intent of the trait, where the same lifetime was meant to be used on
+            // both the Source and Target types, but works better with the type system and was
+            // therefore changed.
+            //
+            // The reason why we want to take the lifetimes into account is to catch impls like
+            // `CoerceShared<Target<'static>> for Source<'a>` and, in those cases, correctly
+            // generate a `'a: 'static` bound.
+            let Some(coerce_shared_trait_did) = self.tcx().lang_items().coerce_shared() else {
+                bug!("HIR type check passed CoerceShared but MIR found no such lang item");
+            };
+            let tcx = self.tcx();
+            self.fully_perform_op(
+                location.to_locations(),
+                ConstraintCategory::Assignment,
+                type_op::custom::CustomTypeOp::new(
+                    |ocx| {
+                        let coerce_shared_trait_ref =
+                            ty::TraitRef::new(tcx, coerce_shared_trait_did, [src_ty, dst_ty]);
+                        let obligation = Obligation::new(
+                            tcx,
+                            ObligationCause::dummy(),
+                            self.infcx.param_env,
+                            ty::Binder::dummy(coerce_shared_trait_ref),
+                        );
+                        ocx.register_obligation(obligation);
+                        Ok(())
+                    },
+                    "user_type_evaluate_coerce_shared",
+                ),
+            )
+            .unwrap_or_else(|_| {
+                bug!("HIR type check passed CoerceShared but MIR found an issue");
+            });
+
             // FIXME(reborrow): for CoerceShared we need to relate the types manually, field by
             // field. We cannot just attempt to relate `T` and `<T as CoerceShared>::Target` by
             // calling relate_types as they are (generally) two unrelated user-defined ADTs, such as
             // `CustomMut<'a>` and `CustomRef<'a>`, or `CustomMut<'a, T>` and `CustomRef<'a, T>`.
-            // Field-by-field relate_types is expected to work based on the wf-checks that the
-            // CoerceShared trait performs.
-            let ty::Adt(borrowed_adt, borrowed_args) = borrowed_ty.kind() else { unreachable!() };
-            let borrowed_fields = borrowed_adt.all_fields().collect::<Vec<_>>();
-            for dest_field in dest_adt.all_fields() {
-                let Some(borrowed_field) =
-                    borrowed_fields.iter().find(|f| f.name == dest_field.name)
-                else {
-                    continue;
-                };
-                let dest_ty = dest_field.ty(tcx, dest_args).skip_norm_wip();
-                let borrowed_ty = borrowed_field.ty(tcx, borrowed_args).skip_norm_wip();
-                if let (
-                    ty::Ref(borrow_region, _, Mutability::Mut),
-                    ty::Ref(ref_region, _, Mutability::Not),
-                ) = (borrowed_ty.kind(), dest_ty.kind())
-                {
-                    self.relate_types(
-                        borrowed_ty.peel_refs(),
-                        ty::Variance::Covariant,
-                        dest_ty.peel_refs(),
-                        location.to_locations(),
-                        category,
-                    )
-                    .unwrap();
-                    self.constraints.outlives_constraints.push(OutlivesConstraint {
-                        sup: ref_region.as_var(),
-                        sub: borrow_region.as_var(),
-                        locations: location.to_locations(),
-                        span: location.to_locations().span(self.body),
-                        category,
-                        variance_info: ty::VarianceDiagInfo::default(),
-                        from_closure: false,
-                    });
+            // Field-by-field relate_types is expected to work because the trait has wf-checks
+            // built-in.
+            //
+            // Eventually we'd prefer to do this based on some query result which tells us what
+            // field pairs of src and dst to touch, and what to do to them (&mut coercion, just
+            // copy, or CoerceShared). This might also need to be a recursive operation when fields
+            // themselves implement CoerceShared.
+            //
+            // Or it might be that we don't need this loop at all and can just trust the trait
+            // lifetime definitions to carry the day...? At least all reborrow tests pass without
+            // this loop at the time of writing this comment.
+            let ty::Adt(src_adt, src_args) = src_ty.kind() else { unreachable!() };
+
+            for dst_variant in dst_adt.variants() {
+                let src_variant = if !dst_adt.is_enum() {
+                    src_adt.variant(FIRST_VARIANT)
                 } else {
-                    self.relate_types(
-                        borrowed_ty,
-                        ty::Variance::Covariant,
-                        dest_ty,
-                        location.to_locations(),
-                        category,
-                    )
-                    .unwrap();
+                    let dst_variant_ident = dst_variant.ident(tcx);
+                    src_adt
+                        .find_variant_by(|src_variant| {
+                            tcx.hygienic_eq(
+                                dst_variant_ident,
+                                src_variant.ident(tcx),
+                                src_adt.did(),
+                            )
+                        })
+                        .unwrap()
+                        .1
+                };
+
+                for dst_field in &dst_variant.fields {
+                    let dst_field_ident = dst_field.ident(tcx);
+                    let Some((_, src_field)) = src_variant.find_field_by(|src_field| {
+                        tcx.hygienic_eq(dst_field_ident, src_field.ident(tcx), src_variant.def_id)
+                    }) else {
+                        continue;
+                    };
+
+                    // These field types can still contain projections from the source or target type
+                    // and normalize them before handing them to `NllTypeRelating`
+                    let dst_ty =
+                        self.normalize(dst_field.ty(tcx, dst_args), location.to_locations());
+                    let src_ty =
+                        self.normalize(src_field.ty(tcx, src_args), location.to_locations());
+
+                    if let (
+                        ty::Ref(src_region, _, Mutability::Mut),
+                        ty::Ref(dst_region, _, Mutability::Not),
+                    ) = (src_ty.kind(), dst_ty.kind())
+                    {
+                        // FIXME(reborrow): the covariance relations here seem confused even after we
+                        // flipped them around. relate_types does dst <: src while outlives does
+                        // src <: dst. That seems incomprehensible.
+                        self.relate_types(
+                            // dst <: src
+                            src_ty.peel_refs(),
+                            ty::Variance::Covariant,
+                            dst_ty.peel_refs(),
+                            location.to_locations(),
+                            category,
+                        )
+                        .unwrap();
+                        self.constraints.outlives_constraints.push(OutlivesConstraint {
+                            // 'src: 'dst
+                            sup: src_region.as_var(),
+                            sub: dst_region.as_var(),
+                            locations: location.to_locations(),
+                            span: location.to_locations().span(self.body),
+                            category,
+                            variance_info: ty::VarianceDiagInfo::default(),
+                            from_closure: false,
+                        });
+                    } else {
+                        self.relate_types(
+                            // dst <: src
+                            src_ty,
+                            ty::Variance::Covariant,
+                            dst_ty,
+                            location.to_locations(),
+                            category,
+                        )
+                        .unwrap();
+                    }
                 }
             }
         } else {
             // Exclusive reborrow
             self.relate_types(
-                borrowed_ty,
+                src_ty,
                 ty::Variance::Covariant,
-                dest_ty,
+                dst_ty,
                 location.to_locations(),
                 category,
             )
@@ -2646,10 +2728,10 @@ impl<'a, 'tcx> TypeChecker<'a, 'tcx> {
         &mut self,
         tcx: TyCtxt<'tcx>,
         def_id: LocalDefId,
-        args: GenericArgsRef<'tcx>,
+        args: GenericArgs<'tcx>,
         location: Location,
     ) -> ty::InstantiatedClauses<'tcx> {
-        let root_def_id = self.root_cx.root_def_id();
+        let root_def_id = self.infcx.root_def_id;
         // We will have to handle propagated closure requirements for this closure,
         // but need to defer this until the nested body has been fully borrow checked.
         self.deferred_closure_requirements.push((def_id, args, location.to_locations()));
@@ -2665,16 +2747,15 @@ impl<'a, 'tcx> TypeChecker<'a, 'tcx> {
                 // FIXME(async_closures): It may be useful to add a debug assert here
                 // to actually call `type_of` and check the `parent_args` are the same
                 // length as the `typeck_root_args`.
-                &args[..typeck_root_args.len()]
+                tcx.mk_args(&args.as_slice()[..typeck_root_args.len()])
             }
             DefKind::AnonConst
                 if tcx.anon_const_kind(def_id) == ty::AnonConstKind::NonTypeSystemInline =>
             {
-                args.as_inline_const().parent_args()
+                tcx.mk_args(args.as_inline_const().parent_args())
             }
             other => bug!("unexpected item {:?}", other),
         };
-        let parent_args = tcx.mk_args(parent_args);
 
         assert_eq!(typeck_root_args.len(), parent_args.len());
         if let Err(_) = self.eq_args(
@@ -2738,10 +2819,16 @@ impl<'tcx> TypeOp<'tcx> for InstantiateOpaqueType<'tcx> {
         span: Span,
     ) -> Result<TypeOpOutput<'tcx, Self>, ErrorGuaranteed> {
         let (mut output, region_constraints) =
-            scrape_region_constraints(infcx, root_def_id, "InstantiateOpaqueType", span, |ocx| {
-                ocx.register_obligations(self.obligations.clone());
-                Ok(())
-            })?;
+            scrape_region_constraints::<_, _, ScrubbedTraitError<'tcx>>(
+                infcx,
+                root_def_id,
+                "InstantiateOpaqueType",
+                span,
+                |ocx| {
+                    ocx.register_obligations(self.obligations.clone());
+                    Ok(())
+                },
+            )?;
         self.region_constraints = Some(region_constraints);
         output.error_info = Some(self);
         Ok(output)

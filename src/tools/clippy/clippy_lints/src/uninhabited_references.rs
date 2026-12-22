@@ -1,9 +1,8 @@
 use clippy_utils::diagnostics::span_lint;
 use rustc_hir::intravisit::FnKind;
 use rustc_hir::{Body, Expr, ExprKind, FnDecl, FnRetTy, TyKind, UnOp};
-use rustc_lint::{LateContext, LateLintPass};
+use rustc_lint::{LateContext, LateLintPass, declare_lint_pass};
 use rustc_middle::ty;
-use rustc_session::declare_lint_pass;
 use rustc_span::Span;
 use rustc_span::def_id::LocalDefId;
 
@@ -70,7 +69,7 @@ impl LateLintPass<'_> for UninhabitedReferences {
             && let sig = cx.tcx.fn_sig(def_id).instantiate_identity()
             && let ty = sig.map(|x| cx.tcx.instantiate_bound_regions_with_erased(x.output()))
             && let Ok(ty) = cx.tcx.try_normalize_erasing_regions(cx.typing_env(), ty)
-            && let ty::Ref(_, ty, _) = *ty.kind()
+            && let ty::Ref(_, ty, _) = ty.kind()
             && ty.is_privately_uninhabited(cx.tcx, cx.typing_env())
             && !span.in_external_macro(cx.tcx.sess.source_map())
         {

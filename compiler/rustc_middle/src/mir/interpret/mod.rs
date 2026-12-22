@@ -21,6 +21,7 @@ use rustc_hir::def::DefKind;
 use rustc_hir::def_id::{DefId, LocalDefId};
 use rustc_macros::{StableHash, TyDecodable, TyEncodable, TypeFoldable, TypeVisitable};
 use rustc_serialize::{Decodable, Encodable};
+use rustc_span::bug;
 use tracing::{debug, trace};
 // Also make the error macros available from this module.
 pub use {
@@ -37,8 +38,8 @@ pub use self::error::{
     BadBytesAccess, CheckAlignMsg, CheckInAllocMsg, ErrorHandled, EvalStaticInitializerRawResult,
     EvalToAllocationRawResult, EvalToConstValueResult, EvalToValTreeResult, InterpErrorInfo,
     InterpErrorKind, InterpResult, InvalidMetaKind, InvalidProgramInfo, MachineStopType,
-    Misalignment, ReportedErrorInfo, ResourceExhaustionInfo, ScalarSizeMismatch,
-    UndefinedBehaviorInfo, UnsupportedOpInfo, ValTreeCreationError, interp_ok,
+    Misalignment, ReportedErrorInfo, ResourceExhaustionInfo, UndefinedBehaviorInfo,
+    UnsupportedOpInfo, ValTreeCreationError, interp_ok,
 };
 pub use self::pointer::{CtfeProvenance, Pointer, PointerArithmetic, Provenance};
 pub use self::value::Scalar;
@@ -100,7 +101,7 @@ enum AllocDiscriminant {
     Type,
 }
 
-pub fn specialized_encode_alloc_id<'tcx, E: TyEncoder<'tcx>>(
+pub fn specialized_encode_alloc_id<'tcx, E: TyEncoder<Interner = TyCtxt<'tcx>>>(
     encoder: &mut E,
     tcx: TyCtxt<'tcx>,
     alloc_id: AllocId,
@@ -175,7 +176,7 @@ impl<'s> AllocDecodingSession<'s> {
     /// Decodes an `AllocId` in a thread-safe way.
     pub fn decode_alloc_id<'tcx, D>(&self, decoder: &mut D) -> AllocId
     where
-        D: TyDecoder<'tcx>,
+        D: TyDecoder<Interner = TyCtxt<'tcx>>,
     {
         // Read the index of the allocation.
         let idx = usize::try_from(decoder.read_u32()).unwrap();
@@ -255,9 +256,20 @@ pub enum GlobalAlloc<'tcx> {
     /// The alloc ID is used as a function pointer.
     Function { instance: Instance<'tcx> },
     /// This alloc ID points to a symbolic (not-reified) vtable.
-    /// We remember the full dyn type, not just the principal trait, so that
-    /// const-eval and Miri can detect UB due to invalid transmutes of
-    /// `dyn Trait` types.
+    ///
+    /// At this stage we keep vtables abstract. These allocations are turned into actual bytes in
+    /// the backends.
+    ///
+    /// There are two kinds of vtables: those that come from the program directly, and those that
+    /// are nested inside of another vtable when there are multiple supertraits with methods.
+    ///
+    /// When the vtable comes from the program, we remember the full dyn type, not just the
+    /// principal trait, so that const-eval and Miri can detect UB due to invalid transmutes
+    /// of `dyn Trait` types.
+    ///
+    /// For nested (also known as non-prefix) vtables, we only store the principal trait. This is
+    /// fine for const-eval and Miri because they don't observe such vtables, and fine for codegen
+    /// because projections and auto traits don't influence the bytes of the vtable.
     VTable(Ty<'tcx>, &'tcx ty::List<ty::PolyExistentialPredicate<'tcx>>),
     /// The alloc ID points to a "lazy" static variable that did not get computed (yet).
     /// This is also used to break the cycle in recursive statics.
@@ -383,10 +395,8 @@ impl<'tcx> GlobalAlloc<'tcx> {
 
                     // Take over-alignment from attributes into account.
                     let align = match tcx.codegen_fn_attrs(def_id).alignment {
-                        Some(align_from_attribute) => {
-                            Ord::max(align_from_attribute, layout.align.abi)
-                        }
-                        None => layout.align.abi,
+                        Some(align_from_attribute) => Ord::max(align_from_attribute, layout.align),
+                        None => layout.align,
                     };
 
                     (layout.size, align)
@@ -399,7 +409,7 @@ impl<'tcx> GlobalAlloc<'tcx> {
             GlobalAlloc::Function { .. } => (Size::ZERO, Align::ONE),
             GlobalAlloc::VTable(..) => {
                 // No data to be accessed here. But vtables are pointer-aligned.
-                (Size::ZERO, tcx.data_layout.pointer_align().abi)
+                (Size::ZERO, tcx.data_layout.pointer_align())
             }
             // Fake allocation, there's nothing to access here.
             GlobalAlloc::TypeId { .. } => (Size::ZERO, Align::ONE),

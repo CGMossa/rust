@@ -1,13 +1,6 @@
 //@require-annotations-for-level: WARN
 #![warn(clippy::single_match)]
-#![allow(
-    unused,
-    clippy::uninlined_format_args,
-    clippy::needless_ifs,
-    clippy::redundant_guards,
-    clippy::redundant_pattern_matching,
-    clippy::manual_unwrap_or_default
-)]
+#![allow(clippy::redundant_pattern_matching)]
 fn dummy() {}
 
 fn single_match() {
@@ -503,4 +496,69 @@ fn issue14493() {
         mac!(some) => println!("eq"),
         _ => println!("neq"),
     }
+}
+
+mod issue16579 {
+    // Previous tests already covered those cases, this module only tests desugers.
+    use super::dummy;
+
+    fn for_loop(opt: Option<u8>) {
+        match opt {
+            Some(n) => {
+                for n in 0..n {
+                    dummy()
+                }
+            },
+            None => {},
+        }
+        //~^^^^^^^^ single_match
+    }
+
+    fn with_result() -> Result<(), ()> {
+        Ok(())
+    }
+    fn try_op(opt: Option<u8>) -> Result<(), ()> {
+        match opt {
+            Some(_) => with_result()?,
+            None => {},
+        }
+        //~^^^^ single_match
+        Ok(())
+    }
+
+    async fn as_fn() {}
+    async fn await_op(opt: Option<u8>) {
+        match opt {
+            Some(n) => as_fn().await,
+            None => {},
+        }
+        //~^^^^ single_match
+    }
+}
+
+fn issue16826() {
+    let i = 2;
+    match i == 1 {
+        true => {
+            println!("{i}")
+        },
+        false => (),
+    }
+    //~^^^^^^ single_match
+
+    match i == 1 {
+        false => {
+            println!("{i}")
+        },
+        true => (),
+    }
+    //~^^^^^^ single_match
+
+    match i {
+        1 => {
+            println!("{i}")
+        },
+        _ => (),
+    }
+    //~^^^^^^ single_match
 }

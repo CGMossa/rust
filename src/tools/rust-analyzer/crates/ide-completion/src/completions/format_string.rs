@@ -17,6 +17,7 @@ pub(crate) fn format_string(
     if !is_format_string(expanded) {
         return;
     }
+    let db = ctx.db;
     let cursor = ctx.position.offset;
     let lit_start = ctx.original_token.text_range().start();
     let cursor_in_lit = cursor - lit_start;
@@ -30,26 +31,31 @@ pub(crate) fn format_string(
         CompletionItem::new(
             CompletionItemKind::Binding,
             source_range,
-            name.display_no_db(ctx.edition).to_smolstr(),
+            name.display(db, ctx.edition).to_smolstr(),
             ctx.edition,
         )
-        .add_to(acc, ctx.db);
+        .add_to(acc, db);
     });
     ctx.scope.process_all_names(&mut |name, scope| {
         if let ScopeDef::ModuleDef(module_def) = scope {
+            let mut const_value = None;
             let symbol_kind = match module_def {
-                ModuleDef::Const(..) => SymbolKind::Const,
+                ModuleDef::Const(c) => {
+                    const_value = Some(c);
+                    SymbolKind::Const
+                }
                 ModuleDef::Static(..) => SymbolKind::Static,
                 _ => return,
             };
 
-            CompletionItem::new(
+            let mut builder = CompletionItem::new(
                 CompletionItemKind::SymbolKind(symbol_kind),
                 source_range,
-                name.display_no_db(ctx.edition).to_smolstr(),
+                name.display(db, ctx.edition).to_smolstr(),
                 ctx.edition,
-            )
-            .add_to(acc, ctx.db);
+            );
+            builder.const_value(const_value, db, ctx.display_target);
+            builder.add_to(acc, db);
         }
     });
 }

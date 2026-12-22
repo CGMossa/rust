@@ -11,15 +11,14 @@
 // does not remove it?
 //
 // FIXME(antoyo): for performance, check which optimizations the C++ frontend enables.
-// cSpell:disable
 // Fix these warnings:
 // /usr/bin/ld: warning: type of symbol `_RNvNvNvNtCs5JWOrf9uCus_5rayon11thread_pool19WORKER_THREAD_STATE7___getit5___KEY' changed from 1 to 6 in /tmp/ccKeUSiR.ltrans0.ltrans.o
 // /usr/bin/ld: warning: type of symbol `_RNvNvNvNvNtNtNtCsAj5i4SGTR7_3std4sync4mpmc5waker17current_thread_id5DUMMY7___getit5___KEY' changed from 1 to 6 in /tmp/ccKeUSiR.ltrans0.ltrans.o
 // /usr/bin/ld: warning: incremental linking of LTO and non-LTO objects; using -flinker-output=nolto-rel which will bypass whole program optimization
-// cSpell:enable
 use std::ffi::CString;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use gccjit::OutputKind;
 use object::read::archive::ArchiveFile;
@@ -29,14 +28,16 @@ use rustc_codegen_ssa::back::write::{CodegenContext, FatLtoInput, SharedEmitter}
 use rustc_codegen_ssa::traits::*;
 use rustc_codegen_ssa::{CompiledModule, ModuleCodegen, ModuleKind};
 use rustc_data_structures::memmap::Mmap;
-use rustc_data_structures::profiling::SelfProfilerRef;
 use rustc_errors::{DiagCtxt, DiagCtxtHandle};
 use rustc_log::tracing::info;
+use rustc_session::Session;
+use rustc_session::config::LtoCli;
 use tempfile::{TempDir, tempdir};
 
-use crate::back::write::{codegen, save_temp_bitcode};
-use crate::diagnostics::LtoBitcodeFromRlib;
-use crate::{GccCodegenBackend, GccContext, LtoMode, to_gcc_opt_level};
+use crate::back::write::{codegen, compile_to_file, save_temp_bitcode};
+use crate::diagnostics::{LtoBitcodeFromRlib, LtoNotAvailable, ThinLtoWithoutLto};
+use crate::gcc_util::{new_context, target_cpu_option};
+use crate::{GccCodegenBackend, GccContext, LtoMode, SyncContext, to_gcc_opt_level};
 
 struct LtoData {
     // FIXME(antoyo): use symbols_below_threshold.
@@ -45,7 +46,11 @@ struct LtoData {
     tmp_path: TempDir,
 }
 
-fn prepare_lto(each_linked_rlib_for_lto: &[PathBuf], dcx: DiagCtxtHandle<'_>) -> LtoData {
+fn prepare_lto(
+    each_linked_rlib_for_lto: &[PathBuf],
+    dcx: DiagCtxtHandle<'_>,
+    is_like_aix: bool,
+) -> LtoData {
     let tmp_path = match tempdir() {
         Ok(tmp_path) => tmp_path,
         Err(error) => {
@@ -64,7 +69,7 @@ fn prepare_lto(each_linked_rlib_for_lto: &[PathBuf], dcx: DiagCtxtHandle<'_>) ->
         let archive_data = unsafe {
             Mmap::map(File::open(path).expect("couldn't open rlib")).expect("couldn't map rlib")
         };
-        let metadata_link = rmeta_link::read_from_data(&archive_data, path).unwrap();
+        let metadata_link = rmeta_link::read_from_data(&archive_data, path, is_like_aix).unwrap();
         let archive = ArchiveFile::parse(&*archive_data).expect("wanted an rlib");
         let obj_files = archive
             .members()
@@ -102,20 +107,20 @@ fn save_as_file(obj: &[u8], path: &Path) -> Result<(), LtoBitcodeFromRlib> {
 /// Performs fat LTO by merging all modules into a single one and returning it
 /// for further optimization.
 pub(crate) fn run_fat(
+    sess: &Session,
     cgcx: &CodegenContext,
-    prof: &SelfProfilerRef,
     shared_emitter: &SharedEmitter,
     each_linked_rlib_for_lto: &[PathBuf],
     modules: Vec<FatLtoInput<GccCodegenBackend>>,
 ) -> CompiledModule {
     let dcx = DiagCtxt::new(Box::new(shared_emitter.clone()));
     let dcx = dcx.handle();
-    let lto_data = prepare_lto(each_linked_rlib_for_lto, dcx);
+    let lto_data = prepare_lto(each_linked_rlib_for_lto, dcx, cgcx.target_is_like_aix);
     /*let symbols_below_threshold =
     lto_data.symbols_below_threshold.iter().map(|c| c.as_ptr()).collect::<Vec<_>>();*/
     fat_lto(
+        sess,
         cgcx,
-        prof,
         dcx,
         modules,
         lto_data.upstream_modules,
@@ -125,15 +130,15 @@ pub(crate) fn run_fat(
 }
 
 fn fat_lto(
+    sess: &Session,
     cgcx: &CodegenContext,
-    prof: &SelfProfilerRef,
     dcx: DiagCtxtHandle<'_>,
     modules: Vec<FatLtoInput<GccCodegenBackend>>,
     mut serialized_modules: Vec<(SerializedModule<ModuleBuffer>, CString)>,
     tmp_path: TempDir,
     //symbols_below_threshold: &[String],
 ) -> CompiledModule {
-    let _timer = prof.generic_activity("GCC_fat_lto_build_monolithic_module");
+    let _timer = sess.prof.generic_activity("GCC_fat_lto_build_monolithic_module");
     info!("going for a fat lto");
 
     // Sort out all our lists of incoming modules into two lists.
@@ -176,6 +181,16 @@ fn fat_lto(
         })
         .max();
 
+    // ThinLTO is best effort, so a missing `lto1` only skips it; explicit fat LTO cannot be skipped.
+    let lto_supported = in_memory.iter().all(|module| module.module_llvm.lto_supported);
+    if !lto_supported {
+        if sess.early_lto() == LtoCli::Thin && !sess.target.requires_lto {
+            dcx.emit_warn(ThinLtoWithoutLto);
+        } else {
+            dcx.emit_fatal(LtoNotAvailable);
+        }
+    }
+
     // If we found a costliest module, we're good to go. Otherwise all our
     // inputs were serialized which could happen in the case, for example, that
     // all our inputs were incrementally reread from the cache and we're just
@@ -183,17 +198,16 @@ fn fat_lto(
     // module and create a linker with it.
     let mut module: ModuleCodegen<GccContext> = match costliest_module {
         Some((_cost, i)) => in_memory.remove(i),
-        None => {
-            unimplemented!("Incremental");
-            /*assert!(!serialized_modules.is_empty(), "must have at least one serialized module");
-            let (buffer, name) = serialized_modules.remove(0);
-            info!("no in-memory regular modules to choose from, parsing {:?}", name);
-            ModuleCodegen {
-                module_llvm: GccContext::parse(cgcx, &name, buffer.data(), dcx)?,
-                name: name.into_string().unwrap(),
-                kind: ModuleKind::Regular,
-            }*/
-        }
+        None => ModuleCodegen::new_regular(
+            "lto_module".to_string(),
+            GccContext {
+                context: Arc::new(SyncContext::new(new_context(sess))),
+                relocation_model: sess.relocation_model(),
+                lto_supported,
+                lto_mode: LtoMode::None,
+                temp_dir: None,
+            },
+        ),
     };
     {
         info!("using {:?} as a base module", module.name);
@@ -207,9 +221,8 @@ fn fat_lto(
             let config = &cgcx.module_config;
             // NOTE: we need to set the optimization level here in order for LTO to do its job.
             context.set_optimization_level(to_gcc_opt_level(config.opt_level));
-            context.add_command_line_option("-flto=auto");
-            context.add_command_line_option("-flto-partition=one");
-            context.compile_to_file(OutputKind::ObjectFile, path);
+            module.module_llvm.add_lto_options();
+            compile_to_file(context, OutputKind::ObjectFile, path, dcx);
             let buffer = ModuleBuffer::new(PathBuf::from(path));
             let llmod_id = CString::new(&module.name[..]).unwrap();
             serialized_modules.push((SerializedModule::Local(buffer), llmod_id));
@@ -220,14 +233,16 @@ fn fat_lto(
         // We add the object files and save in should_combine_object_files that we should combine
         // them into a single object file when compiling later.
         for (bc_decoded, name) in serialized_modules {
-            let _timer = prof
+            let _timer = sess
+                .prof
                 .generic_activity_with_arg_recorder("GCC_fat_lto_link_module", |recorder| {
                     recorder.record_arg(format!("{:?}", name))
                 });
             info!("linking {:?}", name);
             match bc_decoded {
                 SerializedModule::Local(ref module_buffer) => {
-                    module.module_llvm.lto_mode = LtoMode::Fat;
+                    module.module_llvm.lto_mode =
+                        if lto_supported { LtoMode::Fat } else { LtoMode::CombineOnly };
                     module
                         .module_llvm
                         .context
@@ -258,7 +273,8 @@ fn fat_lto(
     // of now.
     module.module_llvm.temp_dir = Some(tmp_path);
 
-    codegen(cgcx, prof, dcx, module, &cgcx.module_config)
+    let cpu_option = target_cpu_option(sess);
+    codegen(cgcx, &sess.prof, dcx, module, &cgcx.module_config, cpu_option.as_deref())
 }
 
 pub struct ModuleBuffer(PathBuf);

@@ -14,18 +14,16 @@ SOURCE_FILE
         WHITESPACE "\n    "
         EXPR_STMT
           FORMAT_ARGS_EXPR
-            BUILTIN_KW "builtin"
-            POUND "#"
-            FORMAT_ARGS_KW "format_args"
+            FORMAT_ARGS_KW "k#format_args"
             L_PAREN "("
             LITERAL
               STRING "\"{type}\""
             COMMA ","
             WHITESPACE " "
             FORMAT_ARGS_ARG
-              FORMAT_ARGS_ARG_NAME
-                TYPE_KW "type"
-                EQ "="
+              NAME
+                IDENT "type"
+              EQ "="
               LITERAL
                 INT_NUMBER "1"
             R_PAREN ")"

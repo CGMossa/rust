@@ -88,7 +88,9 @@ impl Socket {
                 // DragonFlyBSD, FreeBSD and NetBSD use `SO_NOSIGPIPE` as a `setsockopt`
                 // flag to disable `SIGPIPE` emission on socket.
                 #[cfg(any(target_os = "freebsd", target_os = "netbsd", target_os = "dragonfly"))]
-                unsafe { setsockopt(&socket, libc::SOL_SOCKET, libc::SO_NOSIGPIPE, 1)? };
+                unsafe {
+                    setsockopt(&socket, libc::SOL_SOCKET, libc::SO_NOSIGPIPE, 1)?
+                };
 
                 Ok(socket)
             }
@@ -101,14 +103,16 @@ impl Socket {
                 // macOS and iOS use `SO_NOSIGPIPE` as a `setsockopt`
                 // flag to disable `SIGPIPE` emission on socket.
                 #[cfg(target_vendor = "apple")]
-                unsafe { setsockopt(&socket, libc::SOL_SOCKET, libc::SO_NOSIGPIPE, 1)? };
+                unsafe {
+                    setsockopt(&socket, libc::SOL_SOCKET, libc::SO_NOSIGPIPE, 1)?
+                };
 
                 Ok(socket)
             }
         }
     }
 
-    #[cfg(not(any(target_os = "vxworks", target_os = "wasi")))]
+    #[cfg(not(any(target_os = "vxworks", target_os = "wasi", target_os = "web")))]
     pub fn new_pair(fam: c_int, ty: c_int) -> io::Result<(Socket, Socket)> {
         unsafe {
             let mut fds = [0, 0];
@@ -129,7 +133,10 @@ impl Socket {
                 ) => {
                     // Like above, set cloexec atomically
                     cvt(libc::socketpair(fam, ty | libc::SOCK_CLOEXEC, 0, fds.as_mut_ptr()))?;
-                    Ok((Socket(FileDesc::from_raw_fd(fds[0])), Socket(FileDesc::from_raw_fd(fds[1]))))
+                    Ok((
+                        Socket(FileDesc::from_raw_fd(fds[0])),
+                        Socket(FileDesc::from_raw_fd(fds[1])),
+                    ))
                 }
                 _ => {
                     cvt(libc::socketpair(fam, ty, 0, fds.as_mut_ptr()))?;
@@ -164,22 +171,10 @@ impl Socket {
         }
     }
 
-    pub fn connect_timeout(&self, addr: &SocketAddr, timeout: Duration) -> io::Result<()> {
-        self.set_nonblocking(true)?;
-        let r = unsafe {
-            let (addr, len) = socket_addr_to_c(addr);
-            cvt(libc::connect(self.as_raw_fd(), addr.as_ptr(), len))
-        };
-        self.set_nonblocking(false)?;
-
-        match r {
-            Ok(_) => return Ok(()),
-            // there's no ErrorKind for EINPROGRESS :(
-            Err(ref e) if e.raw_os_error() == Some(libc::EINPROGRESS) => {}
-            Err(e) => return Err(e),
-        }
-
-        let mut pollfd = libc::pollfd { fd: self.as_raw_fd(), events: libc::POLLOUT, revents: 0 };
+    pub fn poll_connected(&self, timeout: Duration) -> io::Result<()> {
+        let mut pollfd: libc::pollfd = unsafe { mem::zeroed() };
+        pollfd.fd = self.as_raw_fd();
+        pollfd.events = libc::POLLOUT;
 
         if timeout.as_secs() == 0 && timeout.subsec_nanos() == 0 {
             return Err(io::Error::ZERO_TIMEOUT);
@@ -213,27 +208,28 @@ impl Socket {
                 }
                 0 => {}
                 _ => {
-                    if cfg!(target_os = "vxworks") {
-                        // VxWorks poll does not return  POLLHUP or POLLERR in revents. Check if the
-                        // connection actually succeeded and return ok only when the socket is
-                        // ready and no errors were found.
-                        if let Some(e) = self.take_error()? {
-                            return Err(e);
-                        }
-                    } else {
-                        // linux returns POLLOUT|POLLERR|POLLHUP for refused connections (!), so look
-                        // for POLLHUP or POLLERR rather than read readiness
-                        if pollfd.revents & (libc::POLLHUP | libc::POLLERR) != 0 {
-                            let e = self.take_error()?.unwrap_or_else(|| {
-                                io::const_error!(
-                                    io::ErrorKind::Uncategorized,
-                                    "no error set after POLLHUP",
-                                )
-                            });
-                            return Err(e);
-                        }
+                    // A completed connect makes the socket writable, but that doesn't guarantee it
+                    // succeeded: whether a failed connect also sets `POLLERR`/`POLLHUP` is
+                    // platform-specific. On Linux a clean `revents` means success. Elsewhere
+                    // (`illumos`, `VxWorks`) only `SO_ERROR` holds the actual status.
+                    let failure_shows_in_revents =
+                        cfg!(any(target_os = "linux", target_os = "android"));
+                    let hup_or_err = pollfd.revents & (libc::POLLHUP | libc::POLLERR) != 0;
+
+                    if failure_shows_in_revents && !hup_or_err {
+                        return Ok(());
                     }
 
+                    if let Some(e) = self.take_error()? {
+                        return Err(e);
+                    }
+
+                    if hup_or_err {
+                        return Err(io::const_error!(
+                            io::ErrorKind::Uncategorized,
+                            "no error set after POLLHUP"
+                        ));
+                    }
                     return Ok(());
                 }
             }
@@ -256,20 +252,17 @@ impl Socket {
                 target_os = "netbsd",
                 target_os = "openbsd",
                 target_os = "cygwin",
-            ) => {
-                unsafe {
-                    let fd = cvt_r(|| libc::accept4(self.as_raw_fd(), storage, len, libc::SOCK_CLOEXEC))?;
-                    Ok(Socket(FileDesc::from_raw_fd(fd)))
-                }
-            }
-            _ => {
-                unsafe {
-                    let fd = cvt_r(|| libc::accept(self.as_raw_fd(), storage, len))?;
-                    let fd = FileDesc::from_raw_fd(fd);
-                    fd.set_cloexec()?;
-                    Ok(Socket(fd))
-                }
-            }
+            ) => unsafe {
+                let fd =
+                    cvt_r(|| libc::accept4(self.as_raw_fd(), storage, len, libc::SOCK_CLOEXEC))?;
+                Ok(Socket(FileDesc::from_raw_fd(fd)))
+            },
+            _ => unsafe {
+                let fd = cvt_r(|| libc::accept(self.as_raw_fd(), storage, len))?;
+                let fd = FileDesc::from_raw_fd(fd);
+                fd.set_cloexec()?;
+                Ok(Socket(fd))
+            },
         }
     }
 
@@ -277,9 +270,9 @@ impl Socket {
         self.0.duplicate().map(Socket)
     }
 
-    #[cfg(not(target_os = "wasi"))]
+    #[cfg(not(any(target_os = "wasi", target_os = "web")))]
     pub fn send_with_flags(&self, buf: &[u8], flags: c_int) -> io::Result<usize> {
-        let len = cmp::min(buf.len(), <wrlen_t>::MAX as usize) as wrlen_t;
+        let len = cmp::min(buf.len(), super::MAX_SEND_LEN) as wrlen_t;
         let ret = cvt(unsafe {
             libc::send(self.as_raw_fd(), buf.as_ptr() as *const c_void, len, flags)
         })?;
@@ -364,13 +357,41 @@ impl Socket {
         self.recv_from_with_flags(buf, MSG_PEEK)
     }
 
-    #[cfg(not(target_os = "wasi"))]
+    #[cfg(not(any(target_os = "wasi", target_os = "web")))]
     pub fn write(&self, buf: &[u8]) -> io::Result<usize> {
         self.0.write(buf)
     }
 
     pub fn write_vectored(&self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
-        self.0.write_vectored(bufs)
+        cfg_select! {
+            all(
+                any(
+                    target_os = "linux",
+                    target_os = "android",
+                    target_os = "hurd",
+                    target_os = "dragonfly",
+                    target_os = "freebsd",
+                    target_os = "openbsd",
+                    target_os = "netbsd",
+                    target_os = "solaris",
+                    target_os = "illumos",
+                    target_os = "haiku",
+                    target_os = "nto",
+                    target_os = "qnx",
+                    target_os = "cygwin",
+                ),
+                // FIXME(https://github.com/rust-lang/miri/issues/5762): sendmsg does not work in Miri
+                not(miri),
+            ) => {
+                let mut msg: libc::msghdr = unsafe { mem::zeroed() };
+                msg.msg_iov = bufs.as_ptr() as *mut libc::iovec;
+                msg.msg_iovlen = cmp::min(bufs.len(), crate::sys::fd::max_iov()) as _;
+                let ret =
+                    cvt(unsafe { libc::sendmsg(self.as_raw_fd(), &msg, libc::MSG_NOSIGNAL) })?;
+                Ok(ret as usize)
+            }
+            _ => self.0.write_vectored(bufs),
+        }
     }
 
     #[inline]
@@ -380,7 +401,7 @@ impl Socket {
 
     #[cfg(any(target_os = "android", target_os = "linux", target_os = "cygwin"))]
     pub fn send_msg(&self, msg: &mut libc::msghdr) -> io::Result<usize> {
-        let n = cvt(unsafe { libc::sendmsg(self.as_raw_fd(), msg, 0) })?;
+        let n = cvt(unsafe { libc::sendmsg(self.as_raw_fd(), msg, libc::MSG_NOSIGNAL) })?;
         Ok(n as usize)
     }
 
@@ -396,10 +417,7 @@ impl Socket {
                 } else {
                     dur.as_secs() as libc::time_t
                 };
-                let mut timeout = libc::timeval {
-                    tv_sec: secs,
-                    tv_usec: dur.subsec_micros() as libc::suseconds_t,
-                };
+                let mut timeout = libc::timeval { tv_sec: secs, tv_usec: dur.subsec_micros() as _ };
                 if timeout.tv_sec == 0 && timeout.tv_usec == 0 {
                     timeout.tv_usec = 1;
                 }
@@ -489,48 +507,15 @@ impl Socket {
 
     // bionic libc makes no use of this flag
     #[cfg(target_os = "linux")]
-    pub fn set_deferaccept(&self, accept: Duration) -> io::Result<()> {
-        let val = cmp::min(accept.as_secs(), c_int::MAX as u64) as c_int;
+    pub fn set_defer_accept(&self, timeout: Duration) -> io::Result<()> {
+        let val = cmp::min(timeout.as_secs(), c_int::MAX as u64) as c_int;
         unsafe { setsockopt(self, libc::IPPROTO_TCP, libc::TCP_DEFER_ACCEPT, val) }
     }
 
     #[cfg(target_os = "linux")]
-    pub fn deferaccept(&self) -> io::Result<Duration> {
+    pub fn defer_accept(&self) -> io::Result<Option<Duration>> {
         let raw: c_int = unsafe { getsockopt(self, libc::IPPROTO_TCP, libc::TCP_DEFER_ACCEPT)? };
-        Ok(Duration::from_secs(raw as _))
-    }
-
-    #[cfg(any(target_os = "freebsd", target_os = "netbsd"))]
-    pub fn set_acceptfilter(&self, name: &CStr) -> io::Result<()> {
-        if !name.to_bytes().is_empty() {
-            const AF_NAME_MAX: usize = 16;
-            let mut buf = [0; AF_NAME_MAX];
-            for (src, dst) in name.to_bytes().iter().zip(&mut buf[..AF_NAME_MAX - 1]) {
-                *dst = *src as libc::c_char;
-            }
-            let mut arg: libc::accept_filter_arg = unsafe { mem::zeroed() };
-            arg.af_name = buf;
-            unsafe { setsockopt(self, libc::SOL_SOCKET, libc::SO_ACCEPTFILTER, &mut arg) }
-        } else {
-            unsafe {
-                setsockopt(
-                    self,
-                    libc::SOL_SOCKET,
-                    libc::SO_ACCEPTFILTER,
-                    core::ptr::null_mut() as *mut c_void,
-                )
-            }
-        }
-    }
-
-    #[cfg(any(target_os = "freebsd", target_os = "netbsd"))]
-    pub fn acceptfilter(&self) -> io::Result<&CStr> {
-        let arg: libc::accept_filter_arg =
-            unsafe { getsockopt(self, libc::SOL_SOCKET, libc::SO_ACCEPTFILTER)? };
-        let s: &[u8] =
-            unsafe { core::slice::from_raw_parts(arg.af_name.as_ptr() as *const u8, 16) };
-        let name = CStr::from_bytes_with_nul(s).unwrap();
-        Ok(name)
+        Ok((raw != 0).then(|| Duration::from_secs(raw as u64)))
     }
 
     #[cfg(any(target_os = "solaris", target_os = "illumos"))]

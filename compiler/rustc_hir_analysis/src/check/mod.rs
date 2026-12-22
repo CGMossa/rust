@@ -74,27 +74,27 @@ pub mod wfcheck;
 use std::borrow::Cow;
 use std::num::NonZero;
 
-pub use check::{check_abi, check_custom_abi};
-use rustc_abi::VariantIdx;
+pub use check::check_abi;
+use rustc_abi::{FieldIdx, VariantIdx};
+use rustc_attr_ir::lang_items::LangItem;
 use rustc_data_structures::fx::{FxHashSet, FxIndexMap};
 use rustc_errors::{ErrorGuaranteed, pluralize, struct_span_code_err};
-use rustc_hir::LangItem;
+use rustc_hir::HirId;
 use rustc_hir::def_id::{DefId, LocalDefId};
 use rustc_hir::intravisit::Visitor;
 use rustc_index::bit_set::DenseBitSet;
 use rustc_infer::infer::{self, TyCtxtInferExt as _};
-use rustc_infer::traits::ObligationCause;
+use rustc_infer::traits::{ObligationCause, TraitErrors};
 use rustc_middle::middle::stability::EvalResult;
 use rustc_middle::query::Providers;
 use rustc_middle::ty::error::{ExpectedFound, TypeError};
 use rustc_middle::ty::print::with_types_for_signature;
 use rustc_middle::ty::{
-    self, GenericArgs, GenericArgsRef, OutlivesClause, Region, RegionExt, Ty, TyCtxt, TypingMode,
+    self, AdtDef, GenericArgs, List, OutlivesClause, Region, Ty, TyCtxt, TypingMode,
 };
-use rustc_middle::{bug, span_bug};
 use rustc_session::diagnostics::feature_err;
 use rustc_span::def_id::CRATE_DEF_ID;
-use rustc_span::{BytePos, DUMMY_SP, Ident, Span, Symbol, kw};
+use rustc_span::{BytePos, DUMMY_SP, Ident, Span, Symbol, bug, kw, span_bug};
 use rustc_trait_selection::error_reporting::InferCtxtErrorExt;
 use rustc_trait_selection::error_reporting::infer::ObligationCauseExt as _;
 use rustc_trait_selection::error_reporting::traits::suggestions::ReturnsVisitor;
@@ -405,7 +405,9 @@ fn bounds_from_generic_clauses<'tcx>(
             ty::ClauseKind::Trait(trait_predicate) => {
                 let entry = types.entry(trait_predicate.self_ty()).or_default();
                 let def_id = trait_predicate.def_id();
-                if !tcx.is_default_trait(def_id) && !tcx.is_lang_item(def_id, LangItem::Sized) {
+                if !tcx.is_implicit_trait(def_id, ty::IncludeSizedImplicitBounds::No)
+                    && !tcx.is_lang_item(def_id, LangItem::Sized)
+                {
                     // Do not add that restriction to the list if it is a positive requirement.
                     entry.push(trait_predicate.def_id());
                 }
@@ -586,7 +588,7 @@ fn suggestion_signature<'tcx>(
     assoc: ty::AssocItem,
     impl_trait_ref: ty::TraitRef<'tcx>,
 ) -> String {
-    let args = ty::GenericArgs::identity_for_item(tcx, assoc.def_id).rebase_onto(
+    let args = GenericArgs::identity_for_item(tcx, assoc.def_id).rebase_onto(
         tcx,
         assoc.container_id(tcx),
         impl_trait_ref.with_replaced_self_ty(tcx, tcx.types.self_param).args,
@@ -615,7 +617,10 @@ fn suggestion_signature<'tcx>(
             );
             format!("type {}{generics} = /* Type */{where_clauses};", assoc.name())
         }
-        ty::AssocKind::Const { name, .. } => {
+        ty::AssocKind::Const { data: ty::AssocConstData::Anonymous } => {
+            panic!("anonymous associated consts shouldn't end up here")
+        }
+        ty::AssocKind::Const { data: ty::AssocConstData::Named(name) } => {
             let ty = tcx.type_of(assoc.def_id).instantiate_identity().skip_norm_wip();
             let val = tcx
                 .infer_ctxt()
@@ -694,7 +699,7 @@ pub fn check_function_signature<'tcx>(
     match ocx.eq(&cause, param_env, expected_sig, actual_sig) {
         Ok(()) => {
             let errors = ocx.evaluate_obligations_error_on_ambiguity();
-            if !errors.is_empty() {
+            if let TraitErrors::HasErrors(errors) = errors {
                 return Err(infcx.err_ctxt().report_fulfillment_errors(errors));
             }
         }
@@ -717,7 +722,7 @@ pub fn check_function_signature<'tcx>(
                 false,
                 None,
             );
-            return Err(diag.emit());
+            return Err(diag.emit_err());
         }
     }
 
@@ -726,4 +731,110 @@ pub fn check_function_signature<'tcx>(
     }
 
     Ok(())
+}
+
+pub fn check_viewed_fields<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    hir_id: HirId,
+    base: Ty<'tcx>,
+    fields: &[Ident],
+    span: Span,
+) -> Result<(AdtDef<'tcx>, GenericArgs<'tcx>, &'tcx List<FieldIdx>), InvalidViewError> {
+    let mut viewed_fields = Vec::<Ident>::with_capacity(fields.len());
+
+    for f in fields {
+        let f = f.normalize_to_macros_2_0();
+
+        // PERF: this is quadratic, but ~fine since the amount of fields is very low.
+        if let Some(previous_field_span) =
+            viewed_fields.iter().find_map(|f_| (*f_ == f).then_some(f_.span))
+        {
+            return Err(InvalidViewError::DuplicateField { field: f, previous_field_span });
+        }
+        viewed_fields.push(f);
+    }
+
+    let (def, args, already_viewed_fields) = match base.kind() {
+        ty::Adt(def, args) if def.is_struct() => (def, args, None),
+        ty::Adt(_, _) => {
+            return Err(InvalidViewError::BaseIsNotStruct { is_adt: true });
+        }
+
+        ty::View(def, args, fields) => {
+            if fields.is_ty_or_numeric_infer() {
+                return Err(InvalidViewError::InferredFieldSet);
+            }
+
+            let fields =
+                tcx.mk_fields_from_iter(fields.encoded_field_set(tcx).map(|field| field.field_idx));
+
+            (def, args, Some(fields))
+        }
+
+        _ => {
+            return Err(InvalidViewError::BaseIsNotStruct { is_adt: false });
+        }
+    };
+
+    let variant = def.non_enum_variant();
+
+    // we don't care to report errors for a struct if the struct itself is tainted
+    if let Err(guar) = variant.has_errors() {
+        return Err(InvalidViewError::DefHasErrors(guar));
+    }
+
+    let mut field_idxs = Vec::with_capacity(fields.len());
+
+    // PERF: this is quadratic, but ~fine since the amount of fields is very low.
+    for field in fields {
+        let field = field.normalize_to_macros_2_0();
+        if let Some((field_idx, _)) = variant
+            .fields
+            .iter_enumerated()
+            .find(|(_, field_def)| field_def.ident(tcx).normalize_to_macros_2_0() == field)
+        {
+            field_idxs.push(field_idx);
+        } else {
+            return Err(InvalidViewError::NoFieldOnType(field));
+        }
+    }
+
+    for field in &field_idxs {
+        tcx.check_stability(variant.fields[*field].did, Some(hir_id), span, None);
+    }
+
+    field_idxs.sort();
+
+    if let Some(inner_fields) = already_viewed_fields {
+        // We are checking `MyStruct.{ <inner_fields> }.{ <outer_fields> }` and
+        // need to check that `<outer_fields>` is a subset of `<inner_fields>`.
+        for outer_field in &field_idxs {
+            // PERF: this is quadratic, but ~fine since the amount of fields is
+            // very low. It's probably possible to make this linear since both fields
+            // lists are sorted though.
+            if !inner_fields.contains(outer_field) {
+                return Err(InvalidViewError::InnerViewDoesNotContainField(
+                    variant.fields[*outer_field].name,
+                ));
+            }
+        }
+    }
+
+    Ok((def, args, tcx.mk_fields(&field_idxs)))
+}
+
+/// An error emitted by [`check_viewed_fields`].
+pub enum InvalidViewError {
+    /// `MyStruct.{ field1, field1 }`.
+    DuplicateField { field: Ident, previous_field_span: Span },
+    /// `NotAStruct.{ foo }`.
+    BaseIsNotStruct { is_adt: bool },
+    /// `MyStruct.{ <inference variable> }.{ field1 }`.
+    InferredFieldSet,
+    /// `StructThatHasErrors.{ field1 }`.
+    DefHasErrors(ErrorGuaranteed),
+    /// `MyStruct.{ field_that_doesnt_exist }`.
+    NoFieldOnType(Ident),
+    /// `MyStruct.{ field1 }.{ field2 }`.
+    InnerViewDoesNotContainField(Symbol),
 }

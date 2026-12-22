@@ -1,6 +1,5 @@
 //@ run-pass
 //@ needs-unwind
-//@ ignore-backends: gcc
 // See https://github.com/rust-lang/rust/issues/135802
 
 enum Void {}
@@ -32,3 +31,5 @@ fn main() {
     assert!(result.is_err(), "function should have panicked");
     assert!(correct, "function should have stored `true` into `correct`");
 }
+
+//@ reference: layout.repr.transparent.layout-abi

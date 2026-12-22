@@ -2,20 +2,19 @@ use std::borrow::Cow;
 use std::fmt;
 use std::hash::Hash;
 
+use rustc_attr_ir::{InlineAttr, Linkage};
 use rustc_data_structures::base_n::{BaseNString, CASE_INSENSITIVE, ToBaseN};
 use rustc_data_structures::fingerprint::Fingerprint;
 use rustc_data_structures::fx::FxIndexMap;
 use rustc_data_structures::stable_hash::{
     StableHash, StableHashCtxt, StableHasher, ToStableHashKey,
 };
-use rustc_data_structures::unord::UnordMap;
 use rustc_hashes::Hash128;
 use rustc_hir::ItemId;
-use rustc_hir::attrs::{InlineAttr, Linkage};
 use rustc_hir::def_id::{CrateNum, DefId, DefIdSet, LOCAL_CRATE};
 use rustc_macros::{StableHash, TyDecodable, TyEncodable};
 use rustc_session::config::OptLevel;
-use rustc_span::{Span, Symbol};
+use rustc_span::{OrdSpan, Span, Symbol};
 use rustc_target::spec::SymbolVisibility;
 use tracing::debug;
 
@@ -278,7 +277,7 @@ impl<'tcx> MonoItem<'tcx> {
             MonoItem::GlobalAsm(..) => return true,
         };
 
-        !tcx.instantiate_and_check_impossible_clauses((def_id, &args))
+        !tcx.instantiate_and_check_impossible_clauses((def_id, args))
     }
 
     pub fn local_span(&self, tcx: TyCtxt<'tcx>) -> Option<Span> {
@@ -528,7 +527,7 @@ impl<'tcx> CodegenUnit<'tcx> {
         // The codegen tests rely on items being process in the same order as
         // they appear in the file, so for local items, we sort by span first
         #[derive(PartialEq, Eq, PartialOrd, Ord)]
-        struct ItemSortKey<'tcx>(Option<Span>, SymbolName<'tcx>);
+        struct ItemSortKey<'tcx>(Option<OrdSpan>, SymbolName<'tcx>);
 
         // We only want to take HirIds of user-defines instances into account.
         // The others don't matter for the codegen tests and can even make item
@@ -548,7 +547,10 @@ impl<'tcx> CodegenUnit<'tcx> {
                     | InstanceKind::Shim(ShimKind::DropGlue(..))
                     | InstanceKind::Shim(ShimKind::Clone(..))
                     | InstanceKind::Shim(ShimKind::ThreadLocal(..))
-                    | InstanceKind::Shim(ShimKind::FnPtrAddr(..))
+                    | InstanceKind::Shim(ShimKind::FnAddrAsPtr(..))
+                    | InstanceKind::Shim(ShimKind::FnPtrFromPtr(..))
+                    | InstanceKind::Shim(ShimKind::FnStaticInstance(..))
+                    | InstanceKind::Shim(ShimKind::FnStaticAsPtr(..))
                     | InstanceKind::Shim(ShimKind::AsyncDropGlue(..))
                     | InstanceKind::Shim(ShimKind::FutureDropPoll(..))
                     | InstanceKind::Shim(ShimKind::AsyncDropGlueCtor(..)) => None,
@@ -559,9 +561,9 @@ impl<'tcx> CodegenUnit<'tcx> {
         }
         fn item_sort_key<'tcx>(tcx: TyCtxt<'tcx>, item: MonoItem<'tcx>) -> ItemSortKey<'tcx> {
             ItemSortKey(
-                local_item_id(item)
-                    .map(|def_id| tcx.def_span(def_id).find_ancestor_not_from_macro())
-                    .flatten(),
+                local_item_id(item).and_then(|def_id| {
+                    tcx.def_span(def_id).find_ancestor_not_from_macro().map(OrdSpan)
+                }),
                 item.symbol_name(tcx),
             )
         }
@@ -607,16 +609,7 @@ impl ToStableHashKey for CodegenUnit<'_> {
     }
 }
 
-pub struct CodegenUnitNameBuilder<'tcx> {
-    tcx: TyCtxt<'tcx>,
-    cache: UnordMap<CrateNum, String>,
-}
-
-impl<'tcx> CodegenUnitNameBuilder<'tcx> {
-    pub fn new(tcx: TyCtxt<'tcx>) -> Self {
-        CodegenUnitNameBuilder { tcx, cache: Default::default() }
-    }
-
+impl<'tcx> TyCtxt<'tcx> {
     /// CGU names should fulfill the following requirements:
     /// - They should be able to act as a file name on any kind of file system
     /// - They should not collide with other CGU names, even for different versions
@@ -636,7 +629,7 @@ impl<'tcx> CodegenUnitNameBuilder<'tcx> {
     /// suffix can never collide with a name built out of regular Rust
     /// identifiers (e.g., module paths).
     pub fn build_cgu_name<I, C, S>(
-        &mut self,
+        self,
         cnum: CrateNum,
         components: I,
         special_suffix: Option<S>,
@@ -648,7 +641,7 @@ impl<'tcx> CodegenUnitNameBuilder<'tcx> {
     {
         let cgu_name = self.build_cgu_name_no_mangle(cnum, components, special_suffix);
 
-        if self.tcx.sess.opts.unstable_opts.human_readable_cgu_names {
+        if self.sess.opts.unstable_opts.human_readable_cgu_names {
             Symbol::intern(&CodegenUnit::shorten_name(cgu_name.as_str()))
         } else {
             Symbol::intern(&CodegenUnit::mangle_name(cgu_name.as_str()))
@@ -658,7 +651,7 @@ impl<'tcx> CodegenUnitNameBuilder<'tcx> {
     /// Same as `CodegenUnit::build_cgu_name()` but will never mangle the
     /// resulting name.
     pub fn build_cgu_name_no_mangle<I, C, S>(
-        &mut self,
+        self,
         cnum: CrateNum,
         components: I,
         special_suffix: Option<S>,
@@ -670,24 +663,22 @@ impl<'tcx> CodegenUnitNameBuilder<'tcx> {
     {
         use std::fmt::Write;
 
-        let mut cgu_name = String::with_capacity(64);
+        let mut cgu_name = String::with_capacity(128);
 
         // Start out with the crate name and disambiguator
-        let tcx = self.tcx;
-        let crate_prefix = self.cache.entry(cnum).or_insert_with(|| {
-            // Whenever the cnum is not LOCAL_CRATE we also mix in the
-            // local crate's ID. Otherwise there can be collisions between CGUs
-            // instantiating stuff for upstream crates.
-            let local_crate_id = if cnum != LOCAL_CRATE {
-                let local_stable_crate_id = tcx.stable_crate_id(LOCAL_CRATE);
-                format!("-in-{}.{:08x}", tcx.crate_name(LOCAL_CRATE), local_stable_crate_id)
-            } else {
-                String::new()
-            };
 
-            let stable_crate_id = tcx.stable_crate_id(LOCAL_CRATE);
-            format!("{}.{:08x}{}", tcx.crate_name(cnum), stable_crate_id, local_crate_id)
-        });
+        // Whenever the cnum is not LOCAL_CRATE we also mix in the
+        // local crate's ID. Otherwise there can be collisions between CGUs
+        // instantiating stuff for upstream crates.
+        let stable_crate_id = self.stable_crate_id(LOCAL_CRATE);
+        let local_crate_id = if cnum != LOCAL_CRATE {
+            format_args!("-in-{}.{stable_crate_id:08x}", self.crate_name(LOCAL_CRATE))
+        } else {
+            format_args!("")
+        };
+
+        let crate_prefix =
+            format_args!("{}.{stable_crate_id:08x}{local_crate_id}", self.crate_name(cnum));
 
         write!(cgu_name, "{crate_prefix}").unwrap();
 

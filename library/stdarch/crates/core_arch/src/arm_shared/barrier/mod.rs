@@ -122,8 +122,7 @@ where
     arg.__dsb()
 }
 
-/// Generates an ISB (instruction synchronization barrier) instruction or equivalent CP15
-/// instruction.
+/// Generates an ISB (instruction synchronization barrier) instruction or equivalent CP15 instruction.
 ///
 /// This instruction flushes the processor pipeline fetch buffers, so that following instructions
 /// are fetched from cache or memory.
@@ -144,7 +143,7 @@ where
     arg.__isb()
 }
 
-unsafe extern "unadjusted" {
+unsafe extern "llvm-intrinsic" {
     #[cfg_attr(
         any(target_arch = "aarch64", target_arch = "arm64ec"),
         link_name = "llvm.aarch64.dmb"

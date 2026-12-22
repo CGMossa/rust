@@ -8,6 +8,11 @@
 // provided by `compiler-builtins` on unsupported platforms.
 #[allow(dead_code)] // This list reflects what is available rather than what is consumed.
 unsafe extern "C" {
+    pub(crate) safe fn __powidf2(a: f64, b: i32) -> f64;
+    pub(crate) safe fn __powisf2(a: f32, b: i32) -> f32;
+    // PowerPC uses `kf` rather than `tf` for `f128`.
+    #[cfg_attr(any(target_arch = "powerpc", target_arch = "powerpc64"), link_name = "__powikf2")]
+    pub(crate) safe fn __powitf2(a: f128, b: i32) -> f128;
     pub(crate) safe fn cbrt(x: f64) -> f64;
     pub(crate) safe fn cbrtf(n: f32) -> f32;
     pub(crate) safe fn ceil(x: f64) -> f64;
@@ -33,6 +38,7 @@ unsafe extern "C" {
     pub(crate) safe fn fma(x: f64, y: f64, z: f64) -> f64;
     pub(crate) safe fn fmaf(x: f32, y: f32, z: f32) -> f32;
     pub(crate) safe fn fmaf128(x: f128, y: f128, z: f128) -> f128;
+    pub(crate) safe fn fmaf16(x: f16, y: f16, z: f16) -> f16;
     pub(crate) safe fn fmax(x: f64, y: f64) -> f64;
     pub(crate) safe fn fmaxf(x: f32, y: f32) -> f32;
     pub(crate) safe fn fmaxf128(x: f128, y: f128) -> f128;
@@ -53,6 +59,10 @@ unsafe extern "C" {
     pub(crate) safe fn fmodf(x: f32, y: f32) -> f32;
     pub(crate) safe fn fmodf128(x: f128, y: f128) -> f128;
     pub(crate) safe fn fmodf16(x: f16, y: f16) -> f16;
+    pub(crate) safe fn ilogb(x: f64) -> i32;
+    pub(crate) safe fn ilogbf(x: f32) -> i32;
+    pub(crate) safe fn ilogbf128(x: f128) -> i32;
+    pub(crate) safe fn ilogbf16(x: f16) -> i32;
     pub(crate) safe fn rint(x: f64) -> f64;
     pub(crate) safe fn rintf(x: f32) -> f32;
     pub(crate) safe fn rintf128(x: f128) -> f128;
@@ -65,6 +75,10 @@ unsafe extern "C" {
     pub(crate) safe fn roundf(x: f32) -> f32;
     pub(crate) safe fn roundf128(x: f128) -> f128;
     pub(crate) safe fn roundf16(x: f16) -> f16;
+    pub(crate) safe fn scalbn(x: f64, e: i32) -> f64;
+    pub(crate) safe fn scalbnf(x: f32, e: i32) -> f32;
+    pub(crate) safe fn scalbnf128(x: f128, e: i32) -> f128;
+    pub(crate) safe fn scalbnf16(x: f16, e: i32) -> f16;
     pub(crate) safe fn sqrt(x: f64) -> f64;
     pub(crate) safe fn sqrtf(x: f32) -> f32;
     pub(crate) safe fn sqrtf128(x: f128) -> f128;
@@ -73,6 +87,27 @@ unsafe extern "C" {
     pub(crate) safe fn truncf(x: f32) -> f32;
     pub(crate) safe fn truncf128(x: f128) -> f128;
     pub(crate) safe fn truncf16(x: f16) -> f16;
+}
+
+/// These symbols are always provided by compiler-builtins.
+pub(crate) mod complex {
+    use crate::num::Complex;
+
+    unsafe extern "C" {
+        pub(crate) safe fn __mulsc3(a: f32, b: f32, c: f32, d: f32) -> Complex<f32>;
+        pub(crate) safe fn __muldc3(a: f64, b: f64, c: f64, d: f64) -> Complex<f64>;
+
+        pub(crate) safe fn __divsc3(a: f32, b: f32, c: f32, d: f32) -> Complex<f32>;
+        pub(crate) safe fn __divdc3(a: f64, b: f64, c: f64, d: f64) -> Complex<f64>;
+    }
+
+    unsafe extern "Rust" {
+        pub(crate) safe fn __rust_mulhc3(a: f16, b: f16, c: f16, d: f16) -> Complex<f16>;
+        pub(crate) safe fn __rust_multc3(a: f128, b: f128, c: f128, d: f128) -> Complex<f128>;
+
+        pub(crate) safe fn __rust_divhc3(a: f16, b: f16, c: f16, d: f16) -> Complex<f16>;
+        pub(crate) safe fn __rust_divtc3(a: f128, b: f128, c: f128, d: f128) -> Complex<f128>;
+    }
 }
 
 /// These symbols will be available when `std` is available, and on many no-std platforms. However,

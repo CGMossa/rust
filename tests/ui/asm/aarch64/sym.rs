@@ -1,5 +1,6 @@
 //@ only-aarch64
 //@ only-linux
+//@ ignore-ohos does not use #[thread_local]
 //@ needs-asm-support
 //@ run-pass
 
@@ -82,3 +83,5 @@ fn main() {
     .join()
     .unwrap();
 }
+
+//@ reference: asm.operand-type.supported-operands-sym

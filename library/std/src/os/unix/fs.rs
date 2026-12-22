@@ -12,14 +12,23 @@ use super::platform::fs::MetadataExt as _;
 use crate::ffi::OsStr;
 use crate::fs::{self, OpenOptions, Permissions};
 use crate::io::BorrowedCursor;
+use crate::macros::rustdoc_skip_body;
 use crate::os::unix::io::{AsFd, AsRawFd};
 use crate::path::Path;
 use crate::sys::{AsInner, AsInnerMut, FromInner};
 use crate::{io, sys};
 
 // Tests for this module
+#[cfg(not(target_os = "l4re"))]
 #[cfg(test)]
 mod tests;
+
+pub(crate) mod dirs;
+
+#[unstable(feature = "fs_media_dirs", issue = "162083")]
+pub use dirs::MediaDirsExt;
+#[unstable(feature = "fs_home_dirs", issue = "162082")]
+pub use dirs::{HomeDirsExt, XdgDirs};
 
 /// Unix-specific extensions to [`fs::File`].
 #[stable(feature = "file_offset", since = "1.15.0")]
@@ -40,7 +49,8 @@ pub trait FileExt {
     ///
     /// # Examples
     ///
-    /// ```no_run
+    #[cfg_attr(target_family = "unix", doc = "```no_run")]
+    #[cfg_attr(not(target_family = "unix"), doc = "```ignore (needs unix)")]
     /// use std::io;
     /// use std::fs::File;
     /// use std::os::unix::prelude::FileExt;
@@ -98,7 +108,8 @@ pub trait FileExt {
     ///
     /// # Examples
     ///
-    /// ```no_run
+    #[cfg_attr(target_family = "unix", doc = "```no_run")]
+    #[cfg_attr(not(target_family = "unix"), doc = "```ignore (needs unix)")]
     /// use std::io;
     /// use std::fs::File;
     /// use std::os::unix::prelude::FileExt;
@@ -138,7 +149,8 @@ pub trait FileExt {
     ///
     /// # Examples
     ///
-    /// ```no_run
+    #[cfg_attr(target_family = "unix", doc = "```no_run")]
+    #[cfg_attr(not(target_family = "unix"), doc = "```ignore (needs unix)")]
     /// #![feature(core_io_borrowed_buf)]
     /// #![feature(read_buf_at)]
     ///
@@ -174,7 +186,8 @@ pub trait FileExt {
     ///
     /// # Examples
     ///
-    /// ```no_run
+    #[cfg_attr(target_family = "unix", doc = "```no_run")]
+    #[cfg_attr(not(target_family = "unix"), doc = "```ignore (needs unix)")]
     /// #![feature(core_io_borrowed_buf)]
     /// #![feature(read_buf_at)]
     ///
@@ -208,7 +221,7 @@ pub trait FileExt {
             let prev_written = buf.written();
             match self.read_buf_at(buf.reborrow(), offset) {
                 Ok(()) => {}
-                Err(e) if e.is_interrupted() => {}
+                Err(e) if e.is_interrupted() => continue,
                 Err(e) => return Err(e),
             }
             let n = buf.written() - prev_written;
@@ -245,7 +258,8 @@ pub trait FileExt {
     /// Therefore, it is important to be vigilant while changing options to mitigate
     /// unexpected behavior.
     ///
-    /// ```no_run
+    #[cfg_attr(target_family = "unix", doc = "```no_run")]
+    #[cfg_attr(not(target_family = "unix"), doc = "```ignore (needs unix)")]
     /// use std::fs::File;
     /// use std::io;
     /// use std::os::unix::prelude::FileExt;
@@ -268,7 +282,8 @@ pub trait FileExt {
     ///
     /// # Examples
     ///
-    /// ```no_run
+    #[cfg_attr(target_family = "unix", doc = "```no_run")]
+    #[cfg_attr(not(target_family = "unix"), doc = "```ignore (needs unix)")]
     /// use std::fs::File;
     /// use std::io;
     /// use std::os::unix::prelude::FileExt;
@@ -317,7 +332,8 @@ pub trait FileExt {
     ///
     /// # Examples
     ///
-    /// ```no_run
+    #[cfg_attr(target_family = "unix", doc = "```no_run")]
+    #[cfg_attr(not(target_family = "unix"), doc = "```ignore (needs unix)")]
     /// use std::fs::File;
     /// use std::io;
     /// use std::os::unix::prelude::FileExt;
@@ -347,6 +363,53 @@ pub trait FileExt {
         }
         Ok(())
     }
+
+    /// Moves this file into or out of nonblocking mode.
+    ///
+    /// In nonblocking mode, reads and writes that cannot complete immediately
+    /// return an error with kind [`io::ErrorKind::WouldBlock`] instead of
+    /// waiting. This is mainly useful for devices, FIFOs, pipes, sockets, and
+    /// similar; it typically has no effect on regular files.
+    ///
+    /// This sets or clears the `O_NONBLOCK` flag, which is shared with any
+    /// duplicates of this file, such as those created by [`File::try_clone`].
+    ///
+    /// [`File::try_clone`]: fs::File::try_clone
+    ///
+    /// # Examples
+    ///
+    #[cfg_attr(target_family = "unix", doc = "```no_run")]
+    #[cfg_attr(not(target_family = "unix"), doc = "```ignore (needs unix)")]
+    /// #![feature(file_nonblocking)]
+    /// use std::fs::File;
+    /// use std::io::{self, Read};
+    /// use std::os::unix::fs::FileExt;
+    ///
+    /// fn main() -> io::Result<()> {
+    ///     let mut kmsg = File::open("/dev/kmsg")?;
+    ///     kmsg.set_nonblocking(true)?;
+    ///
+    ///     // Read the pending kernel messages without waiting for new ones.
+    ///     let mut buf = [0u8; 8192];
+    ///     loop {
+    ///         match kmsg.read(&mut buf) {
+    ///             Ok(0) => break,
+    ///             Ok(n) => print!("{}", String::from_utf8_lossy(&buf[..n])),
+    ///             Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+    ///             Err(e) => return Err(e),
+    ///         }
+    ///     }
+    ///     Ok(())
+    /// }
+    /// ```
+    #[unstable(feature = "file_nonblocking", issue = "166775")]
+    fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
+        let _ = nonblocking;
+        Err(io::const_error!(
+            io::ErrorKind::Unsupported,
+            "setting nonblocking mode is not supported by this type",
+        ))
+    }
 }
 
 #[stable(feature = "file_offset", since = "1.15.0")]
@@ -357,14 +420,20 @@ impl FileExt for fs::File {
     fn read_buf_at(&self, buf: BorrowedCursor<'_, u8>, offset: u64) -> io::Result<()> {
         self.as_inner().read_buf_at(buf, offset)
     }
+    #[rustdoc_skip_body]
     fn read_vectored_at(&self, bufs: &mut [io::IoSliceMut<'_>], offset: u64) -> io::Result<usize> {
         self.as_inner().read_vectored_at(bufs, offset)
     }
     fn write_at(&self, buf: &[u8], offset: u64) -> io::Result<usize> {
         self.as_inner().write_at(buf, offset)
     }
+    #[rustdoc_skip_body]
     fn write_vectored_at(&self, bufs: &[io::IoSlice<'_>], offset: u64) -> io::Result<usize> {
         self.as_inner().write_vectored_at(bufs, offset)
+    }
+    #[rustdoc_skip_body]
+    fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
+        self.as_inner().set_nonblocking(nonblocking)
     }
 }
 
@@ -372,7 +441,8 @@ impl FileExt for fs::File {
 ///
 /// # Examples
 ///
-/// ```no_run
+#[cfg_attr(target_family = "unix", doc = "```no_run")]
+#[cfg_attr(not(target_family = "unix"), doc = "```ignore (needs unix)")]
 /// use std::fs::{File, Permissions};
 /// use std::io::{ErrorKind, Result as IoResult};
 /// use std::os::unix::fs::PermissionsExt;
@@ -427,7 +497,8 @@ impl FileExt for fs::File {
 /// }
 /// ```
 ///
-/// ```no_run
+#[cfg_attr(target_family = "unix", doc = "```no_run")]
+#[cfg_attr(not(target_family = "unix"), doc = "```ignore (needs unix)")]
 /// use std::fs::Permissions;
 /// use std::os::unix::fs::PermissionsExt;
 ///
@@ -459,6 +530,7 @@ pub trait PermissionsExt {
 
 #[stable(feature = "fs_ext", since = "1.1.0")]
 impl PermissionsExt for Permissions {
+    #[rustdoc_skip_body]
     fn mode(&self) -> u32 {
         self.as_inner().mode()
     }
@@ -485,7 +557,8 @@ pub trait OpenOptionsExt {
     ///
     /// # Examples
     ///
-    /// ```no_run
+    #[cfg_attr(target_family = "unix", doc = "```no_run")]
+    #[cfg_attr(not(target_family = "unix"), doc = "```ignore (needs unix)")]
     /// use std::fs::OpenOptions;
     /// use std::os::unix::fs::OpenOptionsExt;
     ///
@@ -508,7 +581,8 @@ pub trait OpenOptionsExt {
     ///
     /// # Examples
     ///
-    /// ```no_run
+    #[cfg_attr(target_family = "unix", doc = "```no_run")]
+    #[cfg_attr(not(target_family = "unix"), doc = "```ignore (needs unix)")]
     /// # mod libc { pub const O_NOFOLLOW: i32 = 0; }
     /// use std::fs::OpenOptions;
     /// use std::os::unix::fs::OpenOptionsExt;
@@ -522,17 +596,50 @@ pub trait OpenOptionsExt {
     /// ```
     #[stable(feature = "open_options_ext", since = "1.10.0")]
     fn custom_flags(&mut self, flags: i32) -> &mut Self;
+
+    /// Sets the option to open the file in nonblocking mode.
+    ///
+    /// If this option is set, the file is opened with the `O_NONBLOCK` flag.
+    /// Opening it will not block (for example, on a FIFO that has no writer
+    /// yet), and the opened file will be in nonblocking mode, as if by
+    /// [`FileExt::set_nonblocking`].
+    ///
+    /// This typically has no effect when opening a regular file.
+    ///
+    /// # Examples
+    ///
+    #[cfg_attr(target_family = "unix", doc = "```no_run")]
+    #[cfg_attr(not(target_family = "unix"), doc = "```ignore (needs unix)")]
+    /// #![feature(file_nonblocking)]
+    /// use std::fs::OpenOptions;
+    /// use std::os::unix::fs::OpenOptionsExt;
+    ///
+    /// let file = OpenOptions::new().read(true).nonblocking(true).open("fifo");
+    /// ```
+    #[unstable(feature = "file_nonblocking", issue = "166775")]
+    fn nonblocking(&mut self, nonblocking: bool) -> &mut Self {
+        let _ = nonblocking;
+        panic!("setting nonblocking mode is not supported by this type")
+    }
 }
 
 #[stable(feature = "fs_ext", since = "1.1.0")]
 impl OpenOptionsExt for OpenOptions {
+    #[rustdoc_skip_body]
     fn mode(&mut self, mode: u32) -> &mut OpenOptions {
         self.as_inner_mut().mode(mode);
         self
     }
 
+    #[rustdoc_skip_body]
     fn custom_flags(&mut self, flags: i32) -> &mut OpenOptions {
         self.as_inner_mut().custom_flags(flags);
+        self
+    }
+
+    #[rustdoc_skip_body]
+    fn nonblocking(&mut self, nonblocking: bool) -> &mut OpenOptions {
+        self.as_inner_mut().nonblocking(nonblocking);
         self
     }
 }
@@ -544,7 +651,8 @@ pub trait MetadataExt {
     ///
     /// # Examples
     ///
-    /// ```no_run
+    #[cfg_attr(target_family = "unix", doc = "```no_run")]
+    #[cfg_attr(not(target_family = "unix"), doc = "```ignore (needs unix)")]
     /// use std::io;
     /// use std::fs;
     /// use std::os::unix::fs::MetadataExt;
@@ -561,7 +669,8 @@ pub trait MetadataExt {
     ///
     /// # Examples
     ///
-    /// ```no_run
+    #[cfg_attr(target_family = "unix", doc = "```no_run")]
+    #[cfg_attr(not(target_family = "unix"), doc = "```ignore (needs unix)")]
     /// use std::fs;
     /// use std::os::unix::fs::MetadataExt;
     /// use std::io;
@@ -578,7 +687,8 @@ pub trait MetadataExt {
     ///
     /// # Examples
     ///
-    /// ```no_run
+    #[cfg_attr(target_family = "unix", doc = "```no_run")]
+    #[cfg_attr(not(target_family = "unix"), doc = "```ignore (needs unix)")]
     /// use std::fs;
     /// use std::os::unix::fs::MetadataExt;
     /// use std::io;
@@ -599,7 +709,8 @@ pub trait MetadataExt {
     ///
     /// # Examples
     ///
-    /// ```no_run
+    #[cfg_attr(target_family = "unix", doc = "```no_run")]
+    #[cfg_attr(not(target_family = "unix"), doc = "```ignore (needs unix)")]
     /// use std::fs;
     /// use std::os::unix::fs::MetadataExt;
     /// use std::io;
@@ -616,7 +727,8 @@ pub trait MetadataExt {
     ///
     /// # Examples
     ///
-    /// ```no_run
+    #[cfg_attr(target_family = "unix", doc = "```no_run")]
+    #[cfg_attr(not(target_family = "unix"), doc = "```ignore (needs unix)")]
     /// use std::fs;
     /// use std::os::unix::fs::MetadataExt;
     /// use std::io;
@@ -633,7 +745,8 @@ pub trait MetadataExt {
     ///
     /// # Examples
     ///
-    /// ```no_run
+    #[cfg_attr(target_family = "unix", doc = "```no_run")]
+    #[cfg_attr(not(target_family = "unix"), doc = "```ignore (needs unix)")]
     /// use std::fs;
     /// use std::os::unix::fs::MetadataExt;
     /// use std::io;
@@ -650,7 +763,8 @@ pub trait MetadataExt {
     ///
     /// # Examples
     ///
-    /// ```no_run
+    #[cfg_attr(target_family = "unix", doc = "```no_run")]
+    #[cfg_attr(not(target_family = "unix"), doc = "```ignore (needs unix)")]
     /// use std::fs;
     /// use std::os::unix::fs::MetadataExt;
     /// use std::io;
@@ -667,7 +781,8 @@ pub trait MetadataExt {
     ///
     /// # Examples
     ///
-    /// ```no_run
+    #[cfg_attr(target_family = "unix", doc = "```no_run")]
+    #[cfg_attr(not(target_family = "unix"), doc = "```ignore (needs unix)")]
     /// use std::fs;
     /// use std::os::unix::fs::MetadataExt;
     /// use std::io;
@@ -684,7 +799,8 @@ pub trait MetadataExt {
     ///
     /// # Examples
     ///
-    /// ```no_run
+    #[cfg_attr(target_family = "unix", doc = "```no_run")]
+    #[cfg_attr(not(target_family = "unix"), doc = "```ignore (needs unix)")]
     /// use std::fs;
     /// use std::os::unix::fs::MetadataExt;
     /// use std::io;
@@ -703,7 +819,8 @@ pub trait MetadataExt {
     ///
     /// # Examples
     ///
-    /// ```no_run
+    #[cfg_attr(target_family = "unix", doc = "```no_run")]
+    #[cfg_attr(not(target_family = "unix"), doc = "```ignore (needs unix)")]
     /// use std::fs;
     /// use std::os::unix::fs::MetadataExt;
     /// use std::io;
@@ -720,7 +837,8 @@ pub trait MetadataExt {
     ///
     /// # Examples
     ///
-    /// ```no_run
+    #[cfg_attr(target_family = "unix", doc = "```no_run")]
+    #[cfg_attr(not(target_family = "unix"), doc = "```ignore (needs unix)")]
     /// use std::fs;
     /// use std::os::unix::fs::MetadataExt;
     /// use std::io;
@@ -739,7 +857,8 @@ pub trait MetadataExt {
     ///
     /// # Examples
     ///
-    /// ```no_run
+    #[cfg_attr(target_family = "unix", doc = "```no_run")]
+    #[cfg_attr(not(target_family = "unix"), doc = "```ignore (needs unix)")]
     /// use std::fs;
     /// use std::os::unix::fs::MetadataExt;
     /// use std::io;
@@ -756,7 +875,8 @@ pub trait MetadataExt {
     ///
     /// # Examples
     ///
-    /// ```no_run
+    #[cfg_attr(target_family = "unix", doc = "```no_run")]
+    #[cfg_attr(not(target_family = "unix"), doc = "```ignore (needs unix)")]
     /// use std::fs;
     /// use std::os::unix::fs::MetadataExt;
     /// use std::io;
@@ -775,7 +895,8 @@ pub trait MetadataExt {
     ///
     /// # Examples
     ///
-    /// ```no_run
+    #[cfg_attr(target_family = "unix", doc = "```no_run")]
+    #[cfg_attr(not(target_family = "unix"), doc = "```ignore (needs unix)")]
     /// use std::fs;
     /// use std::os::unix::fs::MetadataExt;
     /// use std::io;
@@ -792,7 +913,8 @@ pub trait MetadataExt {
     ///
     /// # Examples
     ///
-    /// ```no_run
+    #[cfg_attr(target_family = "unix", doc = "```no_run")]
+    #[cfg_attr(not(target_family = "unix"), doc = "```ignore (needs unix)")]
     /// use std::fs;
     /// use std::os::unix::fs::MetadataExt;
     /// use std::io;
@@ -811,7 +933,8 @@ pub trait MetadataExt {
     ///
     /// # Examples
     ///
-    /// ```no_run
+    #[cfg_attr(target_family = "unix", doc = "```no_run")]
+    #[cfg_attr(not(target_family = "unix"), doc = "```ignore (needs unix)")]
     /// use std::fs;
     /// use std::os::unix::fs::MetadataExt;
     /// use std::io;
@@ -895,7 +1018,8 @@ pub trait FileTypeExt {
     ///
     /// # Examples
     ///
-    /// ```no_run
+    #[cfg_attr(target_family = "unix", doc = "```no_run")]
+    #[cfg_attr(not(target_family = "unix"), doc = "```ignore (needs unix)")]
     /// use std::fs;
     /// use std::os::unix::fs::FileTypeExt;
     /// use std::io;
@@ -913,7 +1037,8 @@ pub trait FileTypeExt {
     ///
     /// # Examples
     ///
-    /// ```no_run
+    #[cfg_attr(target_family = "unix", doc = "```no_run")]
+    #[cfg_attr(not(target_family = "unix"), doc = "```ignore (needs unix)")]
     /// use std::fs;
     /// use std::os::unix::fs::FileTypeExt;
     /// use std::io;
@@ -931,7 +1056,8 @@ pub trait FileTypeExt {
     ///
     /// # Examples
     ///
-    /// ```no_run
+    #[cfg_attr(target_family = "unix", doc = "```no_run")]
+    #[cfg_attr(not(target_family = "unix"), doc = "```ignore (needs unix)")]
     /// use std::fs;
     /// use std::os::unix::fs::FileTypeExt;
     /// use std::io;
@@ -949,7 +1075,8 @@ pub trait FileTypeExt {
     ///
     /// # Examples
     ///
-    /// ```no_run
+    #[cfg_attr(target_family = "unix", doc = "```no_run")]
+    #[cfg_attr(not(target_family = "unix"), doc = "```ignore (needs unix)")]
     /// use std::fs;
     /// use std::os::unix::fs::FileTypeExt;
     /// use std::io;
@@ -967,15 +1094,19 @@ pub trait FileTypeExt {
 
 #[stable(feature = "file_type_ext", since = "1.5.0")]
 impl FileTypeExt for fs::FileType {
+    #[rustdoc_skip_body]
     fn is_block_device(&self) -> bool {
         self.as_inner().is(libc::S_IFBLK)
     }
+    #[rustdoc_skip_body]
     fn is_char_device(&self) -> bool {
         self.as_inner().is(libc::S_IFCHR)
     }
+    #[rustdoc_skip_body]
     fn is_fifo(&self) -> bool {
         self.as_inner().is(libc::S_IFIFO)
     }
+    #[rustdoc_skip_body]
     fn is_socket(&self) -> bool {
         self.as_inner().is(libc::S_IFSOCK)
     }
@@ -989,7 +1120,8 @@ pub trait DirEntryExt {
     ///
     /// # Examples
     ///
-    /// ```
+    #[cfg_attr(target_family = "unix", doc = "```no_run")]
+    #[cfg_attr(not(target_family = "unix"), doc = "```ignore (needs unix)")]
     /// use std::fs;
     /// use std::os::unix::fs::DirEntryExt;
     ///
@@ -1008,6 +1140,7 @@ pub trait DirEntryExt {
 
 #[stable(feature = "dir_entry_ext", since = "1.1.0")]
 impl DirEntryExt for fs::DirEntry {
+    #[rustdoc_skip_body]
     fn ino(&self) -> u64 {
         self.as_inner().ino()
     }
@@ -1020,7 +1153,8 @@ pub impl(self) trait DirEntryExt2 {
     ///
     /// # Examples
     ///
-    /// ```
+    #[cfg_attr(target_family = "unix", doc = "```no_run")]
+    #[cfg_attr(not(target_family = "unix"), doc = "```ignore (needs unix)")]
     /// #![feature(dir_entry_ext2)]
     /// use std::os::unix::fs::DirEntryExt2;
     /// use std::{fs, io};
@@ -1041,6 +1175,7 @@ pub impl(self) trait DirEntryExt2 {
 
 #[unstable(feature = "dir_entry_ext2", issue = "85573")]
 impl DirEntryExt2 for fs::DirEntry {
+    #[rustdoc_skip_body]
     fn file_name_ref(&self) -> &OsStr {
         self.as_inner().file_name_os_str()
     }
@@ -1052,7 +1187,8 @@ impl DirEntryExt2 for fs::DirEntry {
 ///
 /// # Examples
 ///
-/// ```no_run
+#[cfg_attr(target_family = "unix", doc = "```no_run")]
+#[cfg_attr(not(target_family = "unix"), doc = "```ignore (needs unix)")]
 /// use std::os::unix::fs;
 ///
 /// fn main() -> std::io::Result<()> {
@@ -1061,6 +1197,7 @@ impl DirEntryExt2 for fs::DirEntry {
 /// }
 /// ```
 #[stable(feature = "symlink", since = "1.1.0")]
+#[cfg_attr(not(test), rustc_diagnostic_item = "fs_symlink")]
 pub fn symlink<P: AsRef<Path>, Q: AsRef<Path>>(original: P, link: Q) -> io::Result<()> {
     sys::fs::symlink(original.as_ref(), link.as_ref())
 }
@@ -1073,7 +1210,8 @@ pub trait DirBuilderExt {
     ///
     /// # Examples
     ///
-    /// ```no_run
+    #[cfg_attr(target_family = "unix", doc = "```no_run")]
+    #[cfg_attr(not(target_family = "unix"), doc = "```ignore (needs unix)")]
     /// use std::fs::DirBuilder;
     /// use std::os::unix::fs::DirBuilderExt;
     ///
@@ -1086,6 +1224,7 @@ pub trait DirBuilderExt {
 
 #[stable(feature = "dir_builder", since = "1.6.0")]
 impl DirBuilderExt for fs::DirBuilder {
+    #[rustdoc_skip_body]
     fn mode(&mut self, mode: u32) -> &mut fs::DirBuilder {
         self.as_inner_mut().set_mode(mode);
         self
@@ -1110,7 +1249,8 @@ impl DirBuilderExt for fs::DirBuilder {
 ///
 /// # Examples
 ///
-/// ```no_run
+#[cfg_attr(target_family = "unix", doc = "```no_run")]
+#[cfg_attr(not(target_family = "unix"), doc = "```ignore (needs unix)")]
 /// use std::os::unix::fs;
 ///
 /// fn main() -> std::io::Result<()> {
@@ -1119,6 +1259,7 @@ impl DirBuilderExt for fs::DirBuilder {
 /// }
 /// ```
 #[stable(feature = "unix_chown", since = "1.73.0")]
+#[rustdoc_skip_body]
 pub fn chown<P: AsRef<Path>>(dir: P, uid: Option<u32>, gid: Option<u32>) -> io::Result<()> {
     sys::fs::chown(dir.as_ref(), uid.unwrap_or(u32::MAX), gid.unwrap_or(u32::MAX))
 }
@@ -1129,7 +1270,8 @@ pub fn chown<P: AsRef<Path>>(dir: P, uid: Option<u32>, gid: Option<u32>) -> io::
 ///
 /// # Examples
 ///
-/// ```no_run
+#[cfg_attr(target_family = "unix", doc = "```no_run")]
+#[cfg_attr(not(target_family = "unix"), doc = "```ignore (needs unix)")]
 /// use std::os::unix::fs;
 ///
 /// fn main() -> std::io::Result<()> {
@@ -1139,6 +1281,7 @@ pub fn chown<P: AsRef<Path>>(dir: P, uid: Option<u32>, gid: Option<u32>) -> io::
 /// }
 /// ```
 #[stable(feature = "unix_chown", since = "1.73.0")]
+#[rustdoc_skip_body]
 pub fn fchown<F: AsFd>(fd: F, uid: Option<u32>, gid: Option<u32>) -> io::Result<()> {
     sys::fs::fchown(fd.as_fd().as_raw_fd(), uid.unwrap_or(u32::MAX), gid.unwrap_or(u32::MAX))
 }
@@ -1150,7 +1293,8 @@ pub fn fchown<F: AsFd>(fd: F, uid: Option<u32>, gid: Option<u32>) -> io::Result<
 ///
 /// # Examples
 ///
-/// ```no_run
+#[cfg_attr(target_family = "unix", doc = "```no_run")]
+#[cfg_attr(not(target_family = "unix"), doc = "```ignore (needs unix)")]
 /// use std::os::unix::fs;
 ///
 /// fn main() -> std::io::Result<()> {
@@ -1159,6 +1303,7 @@ pub fn fchown<F: AsFd>(fd: F, uid: Option<u32>, gid: Option<u32>) -> io::Result<
 /// }
 /// ```
 #[stable(feature = "unix_chown", since = "1.73.0")]
+#[rustdoc_skip_body]
 pub fn lchown<P: AsRef<Path>>(dir: P, uid: Option<u32>, gid: Option<u32>) -> io::Result<()> {
     sys::fs::lchown(dir.as_ref(), uid.unwrap_or(u32::MAX), gid.unwrap_or(u32::MAX))
 }
@@ -1172,7 +1317,8 @@ pub fn lchown<P: AsRef<Path>>(dir: P, uid: Option<u32>, gid: Option<u32>) -> io:
 ///
 /// # Examples
 ///
-/// ```no_run
+#[cfg_attr(target_family = "unix", doc = "```no_run")]
+#[cfg_attr(not(target_family = "unix"), doc = "```ignore (needs unix)")]
 /// use std::os::unix::fs;
 ///
 /// fn main() -> std::io::Result<()> {
@@ -1184,6 +1330,7 @@ pub fn lchown<P: AsRef<Path>>(dir: P, uid: Option<u32>, gid: Option<u32>) -> io:
 /// ```
 #[stable(feature = "unix_chroot", since = "1.56.0")]
 #[cfg(not(target_os = "fuchsia"))]
+#[rustdoc_skip_body]
 pub fn chroot<P: AsRef<Path>>(dir: P) -> io::Result<()> {
     sys::fs::chroot(dir.as_ref())
 }
@@ -1192,7 +1339,8 @@ pub fn chroot<P: AsRef<Path>>(dir: P) -> io::Result<()> {
 ///
 /// # Examples
 ///
-/// ```no_run
+#[cfg_attr(target_family = "unix", doc = "```no_run")]
+#[cfg_attr(not(target_family = "unix"), doc = "```ignore (needs unix)")]
 /// # #![feature(unix_mkfifo)]
 /// # #[cfg(not(unix))]
 /// # fn main() {}
@@ -1220,6 +1368,7 @@ pub fn chroot<P: AsRef<Path>>(dir: P) -> io::Result<()> {
 /// # }
 /// ```
 #[unstable(feature = "unix_mkfifo", issue = "139324")]
+#[rustdoc_skip_body]
 pub fn mkfifo<P: AsRef<Path>>(path: P, permissions: Permissions) -> io::Result<()> {
     sys::fs::mkfifo(path.as_ref(), permissions.mode())
 }

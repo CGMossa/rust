@@ -5,14 +5,15 @@
 use std::fmt::Debug;
 
 use rustc_abi::{BackendRepr, FieldIdx, HasDataLayout, Size, TargetDataLayout, VariantIdx};
+use rustc_attr_ir::find_attr;
 use rustc_const_eval::const_eval::DummyMachine;
 use rustc_const_eval::interpret::{ImmTy, InterpCx, InterpResult, Projectable, Scalar, interp_ok};
 use rustc_data_structures::fx::FxHashSet;
+use rustc_hir::HirId;
 use rustc_hir::def::DefKind;
-use rustc_hir::{HirId, find_attr};
 use rustc_index::IndexVec;
 use rustc_index::bit_set::DenseBitSet;
-use rustc_middle::bug;
+use rustc_lint_defs::builtin::UNCONDITIONAL_PANIC;
 use rustc_middle::mir::visit::{MutatingUseContext, NonMutatingUseContext, PlaceContext, Visitor};
 use rustc_middle::mir::*;
 use rustc_middle::ty::layout::{LayoutError, LayoutOf, LayoutOfHelpers, TyAndLayout};
@@ -20,8 +21,7 @@ use rustc_middle::ty::{
     self, ConstInt, GenericArgKind, GenericParamDefKind, ScalarInt, Ty, TyCtxt, TypeVisitableExt,
     Unnormalized,
 };
-use rustc_session::lint::builtin::UNCONDITIONAL_PANIC;
-use rustc_span::Span;
+use rustc_span::{Span, bug};
 use tracing::{debug, instrument, trace};
 
 use crate::diagnostics::{AssertLint, AssertLintKind, ConstNIsZero};
@@ -37,7 +37,7 @@ impl<'tcx> crate::MirLint<'tcx> for KnownPanicsLint {
         let def_id = body.source.def_id().expect_local();
         let def_kind = tcx.def_kind(def_id);
         let is_fn_like = def_kind.is_fn_like();
-        let is_assoc_const = matches!(def_kind, DefKind::AssocConst { .. });
+        let is_assoc_const = def_kind == DefKind::AssocConst;
 
         // Only run const prop on functions, methods, closures and associated constants
         if !is_fn_like && !is_assoc_const {
@@ -181,9 +181,7 @@ impl<'tcx> ty::layout::HasTypingEnv<'tcx> for ConstPropagator<'_, 'tcx> {
 impl<'mir, 'tcx> ConstPropagator<'mir, 'tcx> {
     fn new(body: &'mir Body<'tcx>, tcx: TyCtxt<'tcx>) -> ConstPropagator<'mir, 'tcx> {
         let def_id = body.source.def_id();
-        // FIXME(#132279): This is used during the phase transition from analysis
-        // to runtime, so we have to manually specify the correct typing mode.
-        let typing_env = ty::TypingEnv::post_analysis(tcx, body.source.def_id());
+        let typing_env = body.typing_env(tcx);
         let can_const_prop = CanConstProp::check(tcx, typing_env, body);
         let ecx = InterpCx::new(tcx, tcx.def_span(def_id), typing_env, DummyMachine);
 
@@ -363,7 +361,7 @@ impl<'mir, 'tcx> ConstPropagator<'mir, 'tcx> {
                     // Invent a dummy value, the diagnostic ignores it anyway
                     ConstInt::new(
                         ScalarInt::try_from_uint(1_u8, left_size).unwrap(),
-                        left_ty.is_signed(),
+                        left_ty.signedness(),
                         left_ty.is_ptr_sized_integral(),
                     ),
                     r.to_const_int(),
@@ -777,11 +775,11 @@ impl<'tcx> Visitor<'tcx> for ConstPropagator<'_, 'tcx> {
                             let param_def = generics.param_at(index, self.tcx);
 
                             if let GenericParamDefKind::Const { .. } = param_def.kind
-                                && find_attr!(self.tcx, param_def.def_id, RustcPanicsWhenZero)
+                                && find_attr!(self.tcx, param_def.def_id, LintPanicsWhenZero)
                                 && let Some(0) = ct.try_to_target_usize(self.tcx)
                             {
                                 // We managed to figure-out that the value of a
-                                // `#[rustc_panics_when_zero]` const-generic parameter is zero.
+                                // `#[lint::panics_when_zero]` const-generic parameter is zero.
                                 //
                                 // Let's report it as an unconditional panic.
                                 let source_info = self.body.source_info(location);
@@ -975,7 +973,6 @@ impl<'tcx> Visitor<'tcx> for CanConstProp {
             // whether they'd be fine right now.
             MutatingUse(MutatingUseContext::Yield)
             | MutatingUse(MutatingUseContext::Drop)
-            | MutatingUse(MutatingUseContext::Retag)
             // These can't ever be propagated under any scheme, as we can't reason about indirect
             // mutation.
             | NonMutatingUse(NonMutatingUseContext::SharedBorrow)

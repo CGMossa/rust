@@ -2,7 +2,7 @@ mod intrinsic;
 mod json_parser;
 mod types;
 
-use crate::common::argument::Argument;
+use crate::common::argument::{Argument, ArgumentList};
 use crate::common::cli::{CcArgStyle, ProcessedCli};
 use crate::common::intrinsic::Intrinsic;
 use crate::common::intrinsic_helpers::{SimdLen, TypeDefinition, TypeKind};
@@ -13,6 +13,23 @@ use json_parser::get_intrinsics;
 
 #[derive(PartialEq)]
 pub struct Arm(Vec<Intrinsic<Arm>>);
+
+#[inline]
+fn has_sve_arg(args: &ArgumentList<Arm>) -> bool {
+    args.iter()
+        .any(|arg| arg.ty.num_lanes() == SimdLen::Scalable)
+}
+
+#[inline]
+fn has_arg_with_base_type(args: &ArgumentList<Arm>, kind: TypeKind, bit_cnt: u32) -> bool {
+    args.iter()
+        .any(|a| a.ty.kind() == kind && a.ty.bit_len == Some(bit_cnt))
+}
+
+#[inline]
+fn has_sve_retval(ty: &ArmType, kind: TypeKind, bit_cnt: u32) -> bool {
+    ty.kind() == kind && ty.bit_len == Some(bit_cnt) && ty.num_lanes() == SimdLen::Scalable
+}
 
 impl SupportedArchitecture for Arm {
     type Type = ArmType;
@@ -33,9 +50,12 @@ impl SupportedArchitecture for Arm {
 #include <arm_neon.h>
 #ifdef __ARM_FEATURE_SVE
 #include <arm_sve.h>
+#include <arm_neon_sve_bridge.h>
 #endif
 "#;
     const RUST_PRELUDE: &str = RUST_PRELUDE;
+
+    const C_NAME_PREFIX: &str = "";
 
     fn c_compiler_flags(&self, cli_options: &ProcessedCli) -> Vec<&str> {
         // GCC uses an extra `-` in the arch name
@@ -43,8 +63,8 @@ impl SupportedArchitecture for Arm {
         let a32 = cli_options.target.starts_with("armv7");
         match cli_options.cc_arg_style {
             CcArgStyle::Clang if !a32 && !big_endian => vec![
-                "-march=armv8.6a+crypto+crc+dotprod+fp16+sve2-aes+sve2-sm4+sve2-sha3+sve2-bitperm+\
-                 f32mm+f64mm+sve2p1",
+                "-march=armv8.6a+crypto+crc+dotprod+fp16+bf16+sve2-aes+sve2-sm4+sve2-sha3+\
+                 sve2-bitperm+f32mm+f64mm+sve2p1+sve-b16b16",
             ],
             CcArgStyle::Clang => vec!["-march=armv8.6a+crypto+crc+dotprod+fp16"],
             // SVE tests aren't run under GCC so there are no target features added for SVE
@@ -68,34 +88,19 @@ impl SupportedArchitecture for Arm {
             .into_iter()
             // Skip intrinsics that don't return a value.
             .filter(|i| i.results.kind() != TypeKind::Void)
-            // Skip bfloat intrinsics - not currently supported
-            .filter(|i| i.results.kind() != TypeKind::BFloat)
-            .filter(|i| !i.arguments.iter().any(|a| a.ty.kind() == TypeKind::BFloat))
             // Skip SVE intrinsics that have `f16` - not yet implemented!
             .filter(|i| {
-                let has_f16_arg = i
-                    .arguments
-                    .iter()
-                    .any(|a| a.ty.kind() == TypeKind::Float && a.ty.bit_len == Some(16));
-                let has_sve_arg = i
-                    .arguments
-                    .iter()
-                    .any(|a| a.ty.num_lanes() == SimdLen::Scalable);
-                !(has_f16_arg && has_sve_arg)
+                !(has_arg_with_base_type(&i.arguments, TypeKind::Float, 16)
+                    && has_sve_arg(&i.arguments))
             })
-            .filter(|i| {
-                let has_f16_ret =
-                    i.results.kind() == TypeKind::Float && i.results.bit_len == Some(16);
-                let has_sve_ret = i.results.num_lanes() == SimdLen::Scalable;
-                !(has_f16_ret && has_sve_ret)
-            })
+            .filter(|i| !has_sve_retval(&i.results, TypeKind::Float, 16))
             // Skip `svqcvtn{u,}n*_x2` intrinsics - not yet implemented!
             .filter(|i| !(i.name.starts_with("svqcvtn") && i.name.ends_with("_x2")))
             // Skip `svqrshr{u,}n*_x2` intrinsics - not yet implemented!
             .filter(|i| !(i.name.starts_with("svqrshrn") && i.name.ends_with("_x2")))
             .filter(|i| !(i.name.starts_with("svqrshrun") && i.name.ends_with("_x2")))
-            // Skip `svclamp*` intrinsics - not yet implemented!
-            .filter(|i| !i.name.starts_with("svclamp"))
+            // Only the BF16 forms of svclamp are implemented.
+            .filter(|i| !i.name.starts_with("svclamp") || i.results.kind() == TypeKind::BFloat)
             // Skip `svdot{_lane,}_{s,u}32_{s,u}16` intrinsics - not yet implemented!
             .filter(|i| {
                 i.name != "svdot_lane_u32_u16"
@@ -103,18 +108,14 @@ impl SupportedArchitecture for Arm {
                     && i.name != "svdot_u32_u16"
                     && i.name != "svdot_s32_s16"
             })
-            // Skip `svrevd*` intrinsics - not yet implemented!
-            .filter(|i| !i.name.starts_with("svrevd"))
+            // Only the BF16 forms of svrevd are implemented.
+            .filter(|i| !i.name.starts_with("svrevd") || i.results.kind() == TypeKind::BFloat)
             // Skip `svpsel_lane_b*` intrinsics - not yet implemented!
             .filter(|i| !i.name.starts_with("svpsel_lane_b"))
             // Skip `svundef*` intrinsics - to avoid undefined behaviour in Rust, these return
             // zeroed vectors in Rust, which are inherently going to be different than the
             // undefined vectors returned by the C intrinsics.
             .filter(|i| !i.name.starts_with("svundef"))
-            // Skip `sveorv` intrinsics - the code produced by `intrinsic-test` for these
-            // miscompiles and the Rust intrinsic call gets replaced by a constant zero (see
-            // llvm/llvm-project#203921).
-            .filter(|i| !i.name.starts_with("sveorv"))
             // These load intrinsics expect each element in the scalable vector `bases` argument to
             // be able to be cast to a pointer, which we don't support generating tests for yet.
             .filter(|i| !(i.name.starts_with("svld") && i.name.contains("_gather_")))
@@ -123,17 +124,19 @@ impl SupportedArchitecture for Arm {
             .filter(|i| !i.arguments.iter().any(|a| a.is_ptr()))
             // Skip intrinsics with 128-bit elements (e.g. `p128`)
             .filter(|i| !i.arguments.iter().any(|a| a.ty.inner_size() == 128))
+            // A32 does not provide polynomial 128-bit return types either.
+            .filter(|i| !(a32 && i.results.inner_size() == 128))
             // Skip intrinsics from `--skip`
             .filter(|i| !cli_options.skip.contains(&i.name))
             // Skip A64-specific intrinsics on A32
             .filter(|i| !(a32 && i.arch_tags == vec!["A64".to_string()]))
             // Skip SVE intrinsics on big endian
-            .filter(|i| !(big_endian && (i.extension == "SVE" || i.extension == "SVE2")))
+            .filter(|i| !(big_endian && (i.extensions[0] == "SVE" || i.extensions[0] == "SVE2")))
             // Skip SVE intrinsics when testing against GCC as our wrappers run into ICEs
             // See <https://gcc.gnu.org/bugzilla/show_bug.cgi?id=125818>
             .filter(|i| {
                 !(matches!(cli_options.cc_arg_style, CcArgStyle::Gcc)
-                    && (i.extension == "SVE" || i.extension == "SVE2"))
+                    && (i.extensions[0] == "SVE" || i.extensions[0] == "SVE2"))
             })
             .take(sample_size)
             .collect::<Vec<_>>();
@@ -180,9 +183,14 @@ const RUST_PRELUDE: &str = r#"
 #![cfg_attr(any(target_arch = "aarch64", target_arch = "arm64ec"), feature(stdarch_neon_ftts))]
 #![cfg_attr(any(target_arch = "aarch64", target_arch = "arm64ec"), feature(stdarch_neon_feat_lut))]
 #![cfg_attr(any(target_arch = "aarch64", target_arch = "arm64ec"), feature(stdarch_neon_fp8))]
+#![cfg_attr(any(target_arch = "aarch64", target_arch = "arm64ec"), feature(stdarch_neon_bf16))]
 #![cfg_attr(all(any(target_arch = "aarch64", target_arch = "arm64ec"), target_endian = "little"), feature(stdarch_aarch64_sve))]
+#![cfg_attr(all(any(target_arch = "aarch64", target_arch = "arm64ec"), target_endian = "little"), feature(stdarch_sve_bf16))]
 #![cfg_attr(any(target_arch = "aarch64", target_arch = "arm64ec"), feature(faminmax))]
 #![feature(stdarch_neon_f16)]
+#![feature(f16b)]
+
+use core::num::f16b;
 
 #[cfg(any(target_arch = "aarch64", target_arch = "arm64ec"))]
 use core_arch::arch::aarch64::*;
@@ -233,72 +241,98 @@ const fn svprfop_from_i32(value: i32) -> svprfop {
     }
 }
 
-macro_rules! debug_print_integral {
-    ($($name:ident => ($ty:ty, $svptrue_fn:ident, $svcnt_fn:ident, $svst_fn:ident)),*) => {
-        $(
-            #[inline]
-            #[target_feature(enable = "sve")]
-            #[cfg(all(any(target_arch = "aarch64", target_arch = "arm64ec"), target_endian = "little"))]
-            pub fn $name(v: $ty) -> String {
-                unsafe {
-                    let __pred = $svptrue_fn();
-                    let __num_elems = $svcnt_fn() as usize;
-                    let mut __buf = std::vec::Vec::with_capacity(__num_elems);
-                    $svst_fn(__pred, __buf.as_mut_ptr(), v);
-                    __buf.set_len(__num_elems);
-                    format!(
-                        "[{}]",
-                        __buf.iter().map(|el| el.to_string()).collect::<Vec<_>>().join(", ")
-                    )
-                }
-            }
-        )*
+#[cfg(all(any(target_arch = "aarch64", target_arch = "arm64ec"), target_endian = "little"))]
+fn svint8_to_slice(a: &svint8_t) -> &[i8] {
+    unsafe {
+        core::slice::from_raw_parts(core::ptr::from_ref(a).cast(), svcntb() as usize)
     }
 }
 
-debug_print_integral! {
-    debug_print_f32 => (svfloat32_t, svptrue_b32, svcntw, svst1_f32),
-    debug_print_f64 => (svfloat64_t, svptrue_b64, svcntd, svst1_f64),
-    debug_print_s8 => (svint8_t, svptrue_b8, svcntb, svst1_s8),
-    debug_print_s16 => (svint16_t, svptrue_b16, svcnth, svst1_s16),
-    debug_print_s32 => (svint32_t, svptrue_b32, svcntw, svst1_s32),
-    debug_print_s64 => (svint64_t, svptrue_b64, svcntd, svst1_s64),
-    debug_print_u8 => (svuint8_t, svptrue_b8, svcntb, svst1_u8),
-    debug_print_u16 => (svuint16_t, svptrue_b16, svcnth, svst1_u16),
-    debug_print_u32 => (svuint32_t, svptrue_b32, svcntw, svst1_u32),
-    debug_print_u64 => (svuint64_t, svptrue_b64, svcntd, svst1_u64)
-}
-
-macro_rules! debug_print_bool {
-    ($($name:ident => ($ty:ty, $svst_fn:ident, $svdup_fn:ident)),*) => {
-        $(
-            #[inline]
-            #[target_feature(enable = "sve")]
-            #[cfg(all(any(target_arch = "aarch64", target_arch = "arm64ec"), target_endian = "little"))]
-            pub fn $name(v: $ty) -> String {
-                unsafe {
-                    let __num_elems = svcntb() as usize;
-                    let mut __buf = std::vec::Vec::with_capacity(__num_elems);
-                    $svst_fn(v, __buf.as_mut_ptr(), $svdup_fn(1));
-                    __buf.set_len(__num_elems);
-                    format!(
-                        "[{}]",
-                        __buf.iter()
-                            .map(|el| *el == 1)
-                            .map(|el| el.to_string())
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    )
-                }
-            }
-        )*
+#[cfg(all(any(target_arch = "aarch64", target_arch = "arm64ec"), target_endian = "little"))]
+fn svuint8_to_slice(a: &svuint8_t) -> &[u8] {
+    unsafe {
+        core::slice::from_raw_parts(core::ptr::from_ref(a).cast(), svcntb() as usize)
     }
 }
 
-debug_print_bool! {
-    debug_print_b8 => (svbool_t, svst1_u8, svdup_n_u8),
-    debug_print_b16 => (svbool_t, svst1_u16, svdup_n_u16),
-    debug_print_b32 => (svbool_t, svst1_u32, svdup_n_u32),
-    debug_print_b64 => (svbool_t, svst1_u64, svdup_n_u64)
+#[cfg(all(any(target_arch = "aarch64", target_arch = "arm64ec"), target_endian = "little"))]
+fn svint16_to_slice(a: &svint16_t) -> &[i16] {
+    unsafe {
+        core::slice::from_raw_parts(core::ptr::from_ref(a).cast(), svcnth() as usize)
+    }
 }
+
+#[cfg(all(any(target_arch = "aarch64", target_arch = "arm64ec"), target_endian = "little"))]
+fn svuint16_to_slice(a: &svuint16_t) -> &[u16] {
+    unsafe {
+        core::slice::from_raw_parts(core::ptr::from_ref(a).cast(), svcnth() as usize)
+    }
+}
+
+#[cfg(all(any(target_arch = "aarch64", target_arch = "arm64ec"), target_endian = "little"))]
+fn svint32_to_slice(a: &svint32_t) -> &[i32] {
+    unsafe {
+        core::slice::from_raw_parts(core::ptr::from_ref(a).cast(), svcntw() as usize)
+    }
+}
+
+#[cfg(all(any(target_arch = "aarch64", target_arch = "arm64ec"), target_endian = "little"))]
+fn svuint32_to_slice(a: &svuint32_t) -> &[u32] {
+    unsafe {
+        core::slice::from_raw_parts(core::ptr::from_ref(a).cast(), svcntw() as usize)
+    }
+}
+
+#[cfg(all(any(target_arch = "aarch64", target_arch = "arm64ec"), target_endian = "little"))]
+fn svint64_to_slice(a: &svint64_t) -> &[i64] {
+    unsafe {
+        core::slice::from_raw_parts(core::ptr::from_ref(a).cast(), svcntd() as usize)
+    }
+}
+
+#[cfg(all(any(target_arch = "aarch64", target_arch = "arm64ec"), target_endian = "little"))]
+fn svuint64_to_slice(a: &svuint64_t) -> &[u64] {
+    unsafe {
+        core::slice::from_raw_parts(core::ptr::from_ref(a).cast(), svcntd() as usize)
+    }
+}
+
+#[cfg(all(any(target_arch = "aarch64", target_arch = "arm64ec"), target_endian = "little"))]
+fn svbfloat16_to_slice(a: &svbfloat16_t) -> &[NanEqF16b] {
+    unsafe {
+        core::slice::from_raw_parts(core::ptr::from_ref(a).cast(), svcnth() as usize)
+    }
+}
+
+#[cfg(all(any(target_arch = "aarch64", target_arch = "arm64ec"), target_endian = "little"))]
+fn svfloat32_to_slice(a: &svfloat32_t) -> &[NanEqF32] {
+    unsafe {
+        core::slice::from_raw_parts(core::ptr::from_ref(a).cast(), svcntw() as usize)
+    }
+}
+
+#[cfg(all(any(target_arch = "aarch64", target_arch = "arm64ec"), target_endian = "little"))]
+fn svfloat64_to_slice(a: &svfloat64_t) -> &[NanEqF64] {
+    unsafe {
+        core::slice::from_raw_parts(core::ptr::from_ref(a).cast(), svcntd() as usize)
+    }
+}
+
+#[repr(transparent)]
+#[derive(Copy,Clone,PartialEq,Eq)]
+struct b8(u8);
+
+impl std::fmt::Debug for b8 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:08b}", self.0)
+    }
+}
+
+#[cfg(all(any(target_arch = "aarch64", target_arch = "arm64ec"), target_endian = "little"))]
+fn svbool_to_slice(a: &svbool_t) -> &[b8] {
+    unsafe {
+        core::slice::from_raw_parts(core::ptr::from_ref(a).cast(), svcntd() as usize)
+    }
+}
+
 "#;

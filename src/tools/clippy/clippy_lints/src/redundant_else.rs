@@ -1,11 +1,10 @@
 use clippy_utils::diagnostics::span_lint_hir_and_then;
 use clippy_utils::is_from_proc_macro;
-use clippy_utils::source::{SpanExt, indent_of, reindent_multiline};
+use clippy_utils::source::{SpanExt as _, indent_of, reindent_multiline};
 use rustc_errors::Applicability;
 use rustc_hir::{Block, Expr, ExprKind, MatchSource, Stmt, StmtKind};
-use rustc_lint::{LateContext, LateLintPass};
+use rustc_lint::{LateContext, LateLintPass, declare_lint_pass};
 use rustc_middle::ty::TypeckResults;
-use rustc_session::declare_lint_pass;
 use rustc_span::{ExpnKind, SyntaxContext};
 
 declare_clippy_lint! {
@@ -119,7 +118,7 @@ fn expr_needs_semi(ctxt: SyntaxContext, e: &Expr<'_>) -> bool {
         },
         ExprKind::Loop(..) => {
             let expn = e.span.ctxt().outer_expn_data();
-            ctxt != expn.call_site.ctxt() || !matches!(expn.kind, ExpnKind::Desugaring(_))
+            ctxt != expn.call_site.ctxt() || !matches!(expn.kind, ExpnKind::Desugaring(..))
         },
         ExprKind::Match(_, _, MatchSource::ForLoopDesugar) => ctxt != e.span.ctxt().outer_expn_data().call_site.ctxt(),
         _ => true,

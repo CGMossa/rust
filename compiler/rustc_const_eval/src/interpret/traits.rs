@@ -5,7 +5,8 @@ use tracing::trace;
 
 use super::util::ensure_monomorphic_enough;
 use super::{
-    InterpCx, MPlaceTy, Machine, MemPlaceMeta, OffsetMode, Projectable, interp_ok, throw_ub,
+    InterpCx, MPlaceTy, Machine, MemPlaceMeta, OffsetMode, Projectable, interp_ok, throw_inval,
+    throw_ub,
 };
 
 impl<'tcx, M: Machine<'tcx>> InterpCx<'tcx, M> {
@@ -43,22 +44,27 @@ impl<'tcx, M: Machine<'tcx>> InterpCx<'tcx, M> {
         let ty = self.get_ptr_vtable_ty(vtable, expected_trait)?;
         let layout = self.layout_of(ty)?;
         assert!(layout.is_sized(), "there are no vtables for unsized types");
-        interp_ok((layout.size, layout.align.abi))
+        interp_ok((layout.size, layout.align))
     }
 
     pub(super) fn vtable_entries(
         &self,
         trait_: Option<ty::PolyExistentialTraitRef<'tcx>>,
         dyn_ty: Ty<'tcx>,
-    ) -> &'tcx [VtblEntry<'tcx>] {
+    ) -> InterpResult<'tcx, &'tcx [VtblEntry<'tcx>]> {
         if let Some(trait_) = trait_ {
             let trait_ref = trait_.with_self_ty(*self.tcx, dyn_ty);
             let trait_ref = self.tcx.erase_and_anonymize_regions(
                 self.tcx.instantiate_bound_regions_with_erased(trait_ref),
             );
-            self.tcx.vtable_entries(trait_ref)
+            // This can fail if the impl is erroneous. There's no good way to taint
+            // parts of the program when that happens, so we check it dynamically.
+            match self.tcx.vtable_entries(trait_ref) {
+                Ok(entries) => interp_ok(entries),
+                Err(guar) => throw_inval!(ErroneousVtable(guar)),
+            }
         } else {
-            TyCtxt::COMMON_VTABLE_ENTRIES
+            interp_ok(TyCtxt::COMMON_VTABLE_ENTRIES)
         }
     }
 
@@ -112,7 +118,7 @@ impl<'tcx, M: Machine<'tcx>> InterpCx<'tcx, M> {
             matches!(mplace.layout.ty.kind(), ty::Dynamic(_, _)),
             "`unpack_dyn_trait` only makes sense on `dyn*` types"
         );
-        let vtable = mplace.meta().unwrap_meta().to_pointer(self)?;
+        let vtable = mplace.meta().unwrap_meta().to_pointer(self);
         let ty = self.get_ptr_vtable_ty(vtable, Some(expected_trait))?;
         // This is a kind of transmute, from a place with unsized type and metadata to
         // a place with sized type and no metadata.

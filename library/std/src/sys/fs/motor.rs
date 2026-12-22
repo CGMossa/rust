@@ -4,9 +4,23 @@ use crate::io::{self, BorrowedCursor, IoSlice, IoSliceMut, SeekFrom};
 use crate::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, RawFd};
 use crate::path::{Path, PathBuf};
 use crate::sys::fd::FileDesc;
-pub use crate::sys::fs::common::{Dir, exists};
+pub use crate::sys::fs::common::{Dir, ExtraHomeDirs, ExtraMediaDirs};
 use crate::sys::time::SystemTime;
-use crate::sys::{AsInner, AsInnerMut, FromInner, IntoInner, map_motor_error, unsupported};
+use crate::sys::{
+    AsInner, AsInnerMut, FromInner, IntoInner, io_slices, io_slices_mut, map_motor_error,
+    unsupported,
+};
+
+fn try_lock(fd: RawFd, operation: u8) -> Result<(), crate::fs::TryLockError> {
+    moto_rt::fs::file_lock(fd, operation).map_err(|err| {
+        let err = map_motor_error(err);
+        if err.kind() == io::ErrorKind::WouldBlock {
+            crate::fs::TryLockError::WouldBlock
+        } else {
+            crate::fs::TryLockError::Error(err)
+        }
+    })
+}
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct FileType {
@@ -106,11 +120,12 @@ impl FileAttr {
 #[derive(Clone, Debug)]
 pub struct OpenOptions {
     rt_open_options: u32,
+    pub(super) nofollow: bool,
 }
 
 impl OpenOptions {
     pub fn new() -> OpenOptions {
-        OpenOptions { rt_open_options: 0 }
+        OpenOptions { rt_open_options: 0, nofollow: false }
     }
 
     pub fn read(&mut self, read: bool) {
@@ -160,6 +175,10 @@ impl OpenOptions {
             self.rt_open_options &= !moto_rt::fs::O_CREATE_NEW;
         }
     }
+
+    pub fn nofollow(&mut self, nofollow: bool) {
+        self.nofollow = nofollow;
+    }
 }
 
 #[derive(Debug)]
@@ -196,11 +215,12 @@ impl File {
     }
 
     pub fn read_vectored(&self, bufs: &mut [IoSliceMut<'_>]) -> io::Result<usize> {
-        crate::io::default_read_vectored(|b| self.read(b), bufs)
+        moto_rt::fs::read_vectored(self.as_raw_fd(), &mut io_slices_mut(bufs))
+            .map_err(map_motor_error)
     }
 
     pub fn is_read_vectored(&self) -> bool {
-        false
+        true
     }
 
     pub fn read_buf(&self, cursor: BorrowedCursor<'_, u8>) -> io::Result<()> {
@@ -212,11 +232,11 @@ impl File {
     }
 
     pub fn write_vectored(&self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
-        crate::io::default_write_vectored(|b| self.write(b), bufs)
+        moto_rt::fs::write_vectored(self.as_raw_fd(), &io_slices(bufs)).map_err(map_motor_error)
     }
 
     pub fn is_write_vectored(&self) -> bool {
-        false
+        true
     }
 
     pub fn flush(&self) -> io::Result<()> {
@@ -259,23 +279,24 @@ impl File {
     }
 
     pub fn lock(&self) -> io::Result<()> {
-        unsupported()
+        moto_rt::fs::file_lock(self.as_raw_fd(), moto_rt::fs::LOCK_EXCLUSIVE)
+            .map_err(map_motor_error)
     }
 
     pub fn lock_shared(&self) -> io::Result<()> {
-        unsupported()
+        moto_rt::fs::file_lock(self.as_raw_fd(), moto_rt::fs::LOCK_SHARED).map_err(map_motor_error)
     }
 
     pub fn try_lock(&self) -> Result<(), crate::fs::TryLockError> {
-        Err(crate::fs::TryLockError::Error(io::Error::from(io::ErrorKind::Unsupported)))
+        try_lock(self.as_raw_fd(), moto_rt::fs::TRY_LOCK_EXCLUSIVE)
     }
 
     pub fn try_lock_shared(&self) -> Result<(), crate::fs::TryLockError> {
-        Err(crate::fs::TryLockError::Error(io::Error::from(io::ErrorKind::Unsupported)))
+        try_lock(self.as_raw_fd(), moto_rt::fs::TRY_LOCK_SHARED)
     }
 
     pub fn unlock(&self) -> io::Result<()> {
-        unsupported()
+        moto_rt::fs::file_lock(self.as_raw_fd(), moto_rt::fs::UNLOCK).map_err(map_motor_error)
     }
 
     pub fn size(&self) -> Option<io::Result<u64>> {
@@ -297,20 +318,28 @@ impl DirBuilder {
     }
 }
 
-pub fn unlink(path: &Path) -> io::Result<()> {
-    let path = path.to_str().ok_or(io::Error::from(io::ErrorKind::InvalidFilename))?;
+pub fn unlink(path: &str) -> io::Result<()> {
     moto_rt::fs::unlink(path).map_err(map_motor_error)
 }
 
-pub fn rename(old: &Path, new: &Path) -> io::Result<()> {
-    let old = old.to_str().ok_or(io::Error::from(io::ErrorKind::InvalidFilename))?;
-    let new = new.to_str().ok_or(io::Error::from(io::ErrorKind::InvalidFilename))?;
+pub fn rename(old: &str, new: &str) -> io::Result<()> {
     moto_rt::fs::rename(old, new).map_err(map_motor_error)
 }
 
-pub fn rmdir(path: &Path) -> io::Result<()> {
-    let path = path.to_str().ok_or(io::Error::from(io::ErrorKind::InvalidFilename))?;
+pub fn rename_noreplace(_old: &str, _new: &str) -> io::Result<()> {
+    unsupported()
+}
+
+pub fn rmdir(path: &str) -> io::Result<()> {
     moto_rt::fs::rmdir(path).map_err(map_motor_error)
+}
+
+pub fn exists(path: &str) -> io::Result<bool> {
+    match stat(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 pub fn remove_dir_all(path: &Path) -> io::Result<()> {
@@ -318,48 +347,45 @@ pub fn remove_dir_all(path: &Path) -> io::Result<()> {
     moto_rt::fs::rmdir_all(path).map_err(map_motor_error)
 }
 
-pub fn set_perm(path: &Path, perm: FilePermissions) -> io::Result<()> {
+pub fn set_perm(path: &str, perm: FilePermissions) -> io::Result<()> {
     // Motor does not support symlinks
     set_perm_nofollow(path, perm)
 }
 
-pub fn set_perm_nofollow(path: &Path, perm: FilePermissions) -> io::Result<()> {
-    let path = path.to_str().ok_or(io::Error::from(io::ErrorKind::InvalidFilename))?;
+pub fn set_perm_nofollow(path: &str, perm: FilePermissions) -> io::Result<()> {
     moto_rt::fs::set_perm(path, perm.rt_perm).map_err(map_motor_error)
 }
 
-pub fn set_times(_p: &Path, _times: FileTimes) -> io::Result<()> {
+pub fn set_times(_p: &str, _times: FileTimes) -> io::Result<()> {
     unsupported()
 }
 
-pub fn set_times_nofollow(_p: &Path, _times: FileTimes) -> io::Result<()> {
+pub fn set_times_nofollow(_p: &str, _times: FileTimes) -> io::Result<()> {
     unsupported()
 }
 
-pub fn readlink(_p: &Path) -> io::Result<PathBuf> {
+pub fn readlink(_p: &str) -> io::Result<PathBuf> {
     unsupported()
 }
 
-pub fn symlink(_original: &Path, _link: &Path) -> io::Result<()> {
+pub fn symlink(_original: &str, _link: &str) -> io::Result<()> {
     unsupported()
 }
 
-pub fn link(_src: &Path, _dst: &Path) -> io::Result<()> {
+pub fn link(_src: &str, _dst: &str) -> io::Result<()> {
     unsupported()
 }
 
-pub fn stat(path: &Path) -> io::Result<FileAttr> {
-    let path = path.to_str().ok_or(io::Error::from(io::ErrorKind::InvalidFilename))?;
+pub fn stat(path: &str) -> io::Result<FileAttr> {
     let inner = moto_rt::fs::stat(path).map_err(map_motor_error)?;
     Ok(FileAttr { inner })
 }
 
-pub fn lstat(path: &Path) -> io::Result<FileAttr> {
+pub fn lstat(path: &str) -> io::Result<FileAttr> {
     stat(path)
 }
 
-pub fn canonicalize(path: &Path) -> io::Result<PathBuf> {
-    let path = path.to_str().ok_or(io::Error::from(io::ErrorKind::InvalidFilename))?;
+pub fn canonicalize(path: &str) -> io::Result<PathBuf> {
     let path = moto_rt::fs::canonicalize(path).map_err(map_motor_error)?;
     Ok(path.into())
 }
@@ -388,6 +414,14 @@ pub fn readdir(path: &Path) -> io::Result<ReadDir> {
         rt_fd: moto_rt::fs::opendir(path).map_err(map_motor_error)?,
         path: path.to_owned(),
     })
+}
+
+impl ReadDir {
+    pub fn dir(&self) -> io::Result<Dir> {
+        let mut options = OpenOptions::new();
+        options.read(true);
+        Dir::open(Path::new(&self.path), &options)
+    }
 }
 
 impl Iterator for ReadDir {

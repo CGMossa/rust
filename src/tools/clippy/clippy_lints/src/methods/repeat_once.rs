@@ -1,9 +1,9 @@
 use clippy_utils::consts::{ConstEvalCtxt, Constant};
 use clippy_utils::diagnostics::span_lint_and_sugg;
-use clippy_utils::res::MaybeDef;
 use clippy_utils::source::snippet;
+use rustc_attr_ir::lang_items::LangItem;
 use rustc_errors::Applicability;
-use rustc_hir::{Expr, LangItem};
+use rustc_hir::Expr;
 use rustc_lint::LateContext;
 
 use super::REPEAT_ONCE;
@@ -36,7 +36,7 @@ pub(super) fn check<'tcx>(
                 format!("{}.to_vec()", snippet(cx, recv.span, r#""...""#)),
                 Applicability::MachineApplicable,
             );
-        } else if ty.is_lang_item(cx, LangItem::String) {
+        } else if ty.is_lang_item(cx.tcx, LangItem::String) {
             span_lint_and_sugg(
                 cx,
                 REPEAT_ONCE,

@@ -12,10 +12,8 @@ use crate::PassPolicy;
 pub(super) struct StripDebugInfo;
 
 impl<'tcx> crate::MirPass<'tcx> for StripDebugInfo {
-    fn policy(&self, sess: &rustc_session::Session) -> PassPolicy {
-        PassPolicy::optional_non_optimization(
-            sess.opts.unstable_opts.mir_strip_debuginfo != MirStripDebugInfo::None,
-        )
+    fn policy(&self, ctx: &crate::PassCtx<'_>) -> PassPolicy {
+        PassPolicy::optional(ctx.opts.unstable_opts.mir_strip_debuginfo != MirStripDebugInfo::None)
     }
 
     fn run_pass(&self, tcx: TyCtxt<'tcx>, body: &mut Body<'tcx>) {
@@ -24,7 +22,7 @@ impl<'tcx> crate::MirPass<'tcx> for StripDebugInfo {
             MirStripDebugInfo::AllLocals => {}
             MirStripDebugInfo::LocalsInTinyFunctions
                 if let TerminatorKind::Return { .. } =
-                    body.basic_blocks[START_BLOCK].terminator().kind => {}
+                    body.basic_blocks[START_BLOCK].terminator.kind => {}
             MirStripDebugInfo::LocalsInTinyFunctions => return,
         }
 

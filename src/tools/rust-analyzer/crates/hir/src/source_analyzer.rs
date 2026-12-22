@@ -25,7 +25,7 @@ use hir_def::{
     lang_item::LangItems,
     nameres::MacroSubNs,
     resolver::{ResolveValueResult, Resolver, TypeNs, ValueNs, resolver_for_scope},
-    type_ref::{Mutability, TypeRefId},
+    type_ref::{ConstRef, Mutability, TypeRefId},
     visibility::Visibility,
 };
 use hir_expand::{
@@ -33,7 +33,7 @@ use hir_expand::{
     mod_path::{ModPath, PathKind, path},
     name::{AsName, Name},
 };
-use hir_ty::{
+use hir_ide::{
     Adjustment, InferBodyId, InferenceResult, LifetimeElisionKind, LifetimeLoweringMode,
     ParamEnvAndCrate, TyLoweringContext, TyLoweringInferVarsCtx,
     diagnostics::{
@@ -53,7 +53,7 @@ use itertools::Itertools;
 use rustc_hash::FxHashSet;
 use rustc_type_ir::{
     AliasTyKind,
-    inherent::{IntoKind, Ty as _},
+    inherent::{IntoKind, Term as _, Ty as _},
 };
 use smallvec::SmallVec;
 use stdx::never;
@@ -78,7 +78,7 @@ pub(crate) struct SourceAnalyzer<'db> {
     pub(crate) file_id: HirFileId,
     pub(crate) resolver: Resolver<'db>,
     pub(crate) body_or_sig: Option<BodyOrSig<'db>>,
-    pub(crate) type_owner: TypeOwnerId<'db>,
+    pub(crate) type_owner: TypeOwnerId,
     pub(crate) infer_body: Option<InferBodyId<'db>>,
 }
 
@@ -350,21 +350,18 @@ impl<'db> SourceAnalyzer<'db> {
     }
 
     fn trait_environment(&self, db: &'db dyn HirDatabase) -> ParamEnvAndCrate<'db> {
-        self.param_and(self.body_or_sig.as_ref().map_or_else(
-            || ParamEnv::empty(DbInterner::new_no_crate(db)),
-            |body_or_sig| {
-                let def = match *body_or_sig {
-                    BodyOrSig::Body { def, .. } => def.generic_def(db),
-                    BodyOrSig::VariantFields { def, .. } => match def {
-                        VariantId::EnumVariantId(def) => def.loc(db).parent.into(),
-                        VariantId::StructId(def) => def.into(),
-                        VariantId::UnionId(def) => def.into(),
-                    },
-                    BodyOrSig::Sig { def, .. } => def,
-                };
-                db.trait_environment(def)
-            },
-        ))
+        self.param_and(self.body_or_sig.as_ref().map_or_else(ParamEnv::empty, |body_or_sig| {
+            let def = match *body_or_sig {
+                BodyOrSig::Body { def, .. } => def.generic_def(db),
+                BodyOrSig::VariantFields { def, .. } => match def {
+                    VariantId::EnumVariantId(def) => def.loc(db).parent.into(),
+                    VariantId::StructId(def) => def.into(),
+                    VariantId::UnionId(def) => def.into(),
+                },
+                BodyOrSig::Sig { def, .. } => def,
+            };
+            db.trait_environment(def)
+        }))
     }
 
     pub(crate) fn evaluate_where_clause(
@@ -464,7 +461,7 @@ impl<'db> SourceAnalyzer<'db> {
             db,
             &self.resolver,
             self.store()?,
-            generic_def.into(),
+            self.resolver.expression_store_owner().unwrap_or_else(|| generic_def.into()),
             generic_def,
             &generics,
             // FIXME: Is this correct here? Anyway that should impact mostly diagnostics, which we don't emit here
@@ -473,6 +470,7 @@ impl<'db> SourceAnalyzer<'db> {
             LifetimeElisionKind::Infer,
             LifetimeLoweringMode::LateParam,
         )
+        .with_interning_mode(LoweringMode::Ide)
         .with_infer_vars_behavior(Some(&mut vars_cts))
         .lower_ty(type_ref);
 
@@ -482,20 +480,30 @@ impl<'db> SourceAnalyzer<'db> {
         }
 
         impl<'db> TyLoweringInferVarsCtx<'db> for VarsCtx<'_, 'db> {
-            fn next_ty_var(&mut self, span: hir_ty::Span) -> Ty<'db> {
-                if let hir_ty::Span::TypeRefId(type_ref) = span
-                    && let Some(ty) =
-                        self.infer.and_then(|infer| infer.type_of_type_placeholder(type_ref))
-                {
-                    ty
-                } else {
-                    self.types.types.error
-                }
+            fn next_ty_var(&mut self, span: hir_ide::Span) -> Ty<'db> {
+                let term_ref = match span {
+                    hir_ide::Span::TypeRefId(type_ref) => type_ref.into(),
+                    _ => return self.types.types.error,
+                };
+
+                self.infer
+                    .and_then(|infer| infer.term_of_term_placeholder(term_ref))
+                    .and_then(|term| term.as_type())
+                    .unwrap_or(self.types.types.error)
             }
-            fn next_const_var(&mut self, _span: hir_ty::Span) -> hir_ty::next_solver::Const<'db> {
-                self.types.consts.error
+            fn next_const_var(&mut self, span: hir_ide::Span) -> hir_ide::next_solver::Const<'db> {
+                let term_ref = match span {
+                    hir_ide::Span::TypeRefId(type_ref) => type_ref.into(),
+                    hir_ide::Span::ExprId(expr) => ConstRef { expr }.into(),
+                    _ => return self.types.consts.error,
+                };
+
+                self.infer
+                    .and_then(|infer| infer.term_of_term_placeholder(term_ref))
+                    .and_then(|generic_arg| generic_arg.as_const())
+                    .unwrap_or(self.types.consts.error)
             }
-            fn next_region_var(&mut self, _span: hir_ty::Span) -> Region<'db> {
+            fn next_region_var(&mut self, _span: hir_ide::Span) -> Region<'db> {
                 self.types.regions.error
             }
         }
@@ -604,11 +612,11 @@ impl<'db> SourceAnalyzer<'db> {
         let id = self.pat_id(&pat.clone().into())?;
         let infer = self.infer()?;
         Some(match infer.binding_mode(id.as_pat()?)? {
-            hir_ty::BindingMode(hir_ty::ByRef::No, _) => BindingMode::Move,
-            hir_ty::BindingMode(hir_ty::ByRef::Yes(hir_ty::next_solver::Mutability::Mut), _) => {
+            hir_ide::BindingMode(hir_ide::ByRef::No, _) => BindingMode::Move,
+            hir_ide::BindingMode(hir_ide::ByRef::Yes(hir_ide::next_solver::Mutability::Mut), _) => {
                 BindingMode::Ref(Mutability::Mut)
             }
-            hir_ty::BindingMode(hir_ty::ByRef::Yes(hir_ty::next_solver::Mutability::Not), _) => {
+            hir_ide::BindingMode(hir_ide::ByRef::Yes(hir_ide::next_solver::Mutability::Not), _) => {
                 BindingMode::Ref(Mutability::Shared)
             }
         })
@@ -1890,12 +1898,13 @@ fn resolve_hir_path_<'db>(
                     db,
                     resolver,
                     store?,
-                    def.into(),
+                    resolver.expression_store_owner().unwrap_or_else(|| def.into()),
                     def,
                     &generics,
                     LifetimeElisionKind::Infer,
                     LifetimeLoweringMode::LateParam,
                 )
+                .with_interning_mode(LoweringMode::Ide)
                 .lower_ty_ext(type_ref);
                 res.map(|ty_ns| (ty_ns, path.segments().first(), Visibility::Public))
             }),
@@ -1943,7 +1952,7 @@ fn resolve_hir_path_<'db>(
             Some(unresolved) => resolver
                 .generic_def()
                 .and_then(|def| {
-                    hir_ty::associated_type_shorthand_candidates(
+                    hir_ide::associated_type_shorthand_candidates(
                         db,
                         def,
                         res.in_type_ns()?,
@@ -2094,12 +2103,13 @@ fn resolve_hir_path_qualifier<'db>(
                     db,
                     resolver,
                     store,
-                    def.into(),
+                    resolver.expression_store_owner().unwrap_or_else(|| def.into()),
                     def,
                     &generics,
                     LifetimeElisionKind::Infer,
                     LifetimeLoweringMode::LateParam,
                 )
+                .with_interning_mode(LoweringMode::Ide)
                 .lower_ty_ext(type_ref);
                 res.map(|ty_ns| (ty_ns, path.segments().first()))
             }),
@@ -2143,7 +2153,7 @@ fn resolve_hir_path_qualifier<'db>(
             Some(unresolved) => resolver
                 .generic_def()
                 .and_then(|def| {
-                    hir_ty::associated_type_shorthand_candidates(
+                    hir_ide::associated_type_shorthand_candidates(
                         db,
                         def,
                         res.in_type_ns()?,

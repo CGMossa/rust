@@ -23,32 +23,31 @@
 use std::ops;
 
 use itertools::izip;
-use rustc_abi::{FieldIdx, VariantIdx};
+use rustc_abi::{FieldIdx, PackCoroutineLayout, VariantIdx};
+use rustc_attr_ir::find_attr;
+use rustc_attr_ir::lang_items::LangItem;
 use rustc_data_structures::fx::FxHashSet;
 use rustc_errors::pluralize;
-use rustc_hir::{self as hir, find_attr};
+use rustc_hir as hir;
 use rustc_index::bit_set::{BitMatrix, DenseBitSet};
 use rustc_index::{Idx, IndexVec};
+use rustc_infer::traits::TraitErrors;
+use rustc_lint_defs::builtin::MUST_NOT_SUSPEND;
 use rustc_middle::mir::*;
-use rustc_middle::span_bug;
 use rustc_middle::ty::{self, CoroutineArgs, CoroutineArgsExt, Ty, TyCtxt, TypingMode};
 use rustc_mir_dataflow::impls::{
     MaybeBorrowedLocals, MaybeLiveLocals, MaybeRequiresStorage, MaybeStorageLive,
     always_storage_live_locals,
 };
-use rustc_mir_dataflow::{
-    Analysis, Results, ResultsCursor, ResultsVisitor, visit_reachable_results,
-};
-use rustc_span::Span;
+use rustc_mir_dataflow::{Analysis, Results, ResultsCursor, ResultsVisitor, visit_results};
 use rustc_span::def_id::{DefId, LocalDefId};
+use rustc_span::{Span, span_bug};
 use rustc_trait_selection::error_reporting::InferCtxtErrorExt;
 use rustc_trait_selection::infer::TyCtxtInferExt as _;
 use rustc_trait_selection::traits::{ObligationCause, ObligationCauseCode, ObligationCtxt};
-use tracing::{debug, instrument, trace};
+use tracing::{debug, instrument};
 
-use crate::diagnostics::{MustNotSupend, MustNotSuspendReason};
-
-const SELF_ARG: Local = Local::arg(0);
+use crate::diagnostics::{MustNotSuspend, MustNotSuspendReason};
 
 pub(super) struct LivenessInfo {
     /// Which locals are live across any suspension point.
@@ -110,7 +109,7 @@ pub(super) fn locals_live_across_suspend_points<'tcx>(
     let mut borrowed_locals_cursor = ResultsCursor::new_owning(body, borrowed_locals);
 
     for (block, data) in body.basic_blocks.iter_enumerated() {
-        let TerminatorKind::Yield { .. } = data.terminator().kind else { continue };
+        let TerminatorKind::Yield { .. } = data.terminator.kind else { continue };
 
         let loc = Location { block, statement_index: data.statements.len() };
 
@@ -144,7 +143,7 @@ pub(super) fn locals_live_across_suspend_points<'tcx>(
         live_locals.intersect(requires_storage_cursor.get());
 
         // The coroutine argument is ignored.
-        live_locals.remove(SELF_ARG);
+        live_locals.remove(ty::CAPTURE_STRUCT_LOCAL);
 
         debug!(?loc, ?live_locals);
 
@@ -153,7 +152,7 @@ pub(super) fn locals_live_across_suspend_points<'tcx>(
         live_locals_at_any_suspension_point.union(&live_locals);
 
         live_locals_at_suspension_points.push(live_locals);
-        source_info_at_suspension_points.push(data.terminator().source_info);
+        source_info_at_suspension_points.push(data.terminator.source_info);
     }
 
     debug!(?live_locals_at_any_suspension_point);
@@ -249,13 +248,20 @@ fn compute_storage_conflicts<'mir, 'tcx>(
 
     // Compute the storage conflicts for all eligible locals.
     let mut visitor = StorageConflictVisitor {
-        body,
         saved_locals,
         local_conflicts: BitMatrix::from_row_n(&ineligible_locals, body.local_decls.len()),
         eligible_storage_live: DenseBitSet::new_empty(body.local_decls.len()),
+        last_recorded_storage_live: DenseBitSet::new_empty(body.local_decls.len()),
     };
 
-    visit_reachable_results(body, results, &mut visitor);
+    // Filter out:
+    // - unreachable blocks;
+    // - reachable blocks that end in `Unreachable`, because they never complete execution and
+    //   conflicts within them are spurious.
+    let blocks = traversal::reachable(body).filter_map(|(bb, data)| {
+        (!matches!(data.terminator.kind, TerminatorKind::Unreachable)).then_some(bb)
+    });
+    visit_results(body, blocks, results, &mut visitor);
 
     let local_conflicts = visitor.local_conflicts;
 
@@ -283,55 +289,52 @@ fn compute_storage_conflicts<'mir, 'tcx>(
     storage_conflicts
 }
 
-struct StorageConflictVisitor<'a, 'tcx> {
-    body: &'a Body<'tcx>,
+struct StorageConflictVisitor<'a> {
     saved_locals: &'a CoroutineSavedLocals,
     // FIXME(tmandry): Consider using sparse bitsets here once we have good
     // benchmarks for coroutines.
     local_conflicts: BitMatrix<Local, Local>,
     // We keep this bitset as a buffer to avoid reallocating memory.
     eligible_storage_live: DenseBitSet<Local>,
+    // The last live set whose conflicts were recorded. This is just a fast path:
+    // if the current live set is a subset, we can skip updating the conflict matrix
+    // since its conflicts have already been recorded.
+    last_recorded_storage_live: DenseBitSet<Local>,
 }
 
-impl<'a, 'tcx> ResultsVisitor<'tcx, MaybeRequiresStorage> for StorageConflictVisitor<'a, 'tcx> {
+impl<'a, 'tcx> ResultsVisitor<'tcx, MaybeRequiresStorage> for StorageConflictVisitor<'a> {
     fn visit_after_early_statement_effect(
         &mut self,
-        _analysis: &MaybeRequiresStorage,
         state: &DenseBitSet<Local>,
         _statement: &Statement<'tcx>,
-        loc: Location,
+        _loc: Location,
     ) {
-        self.apply_state(state, loc);
+        self.apply_state(state);
     }
 
     fn visit_after_early_terminator_effect(
         &mut self,
-        _analysis: &MaybeRequiresStorage,
         state: &DenseBitSet<Local>,
         _terminator: &Terminator<'tcx>,
-        loc: Location,
+        _loc: Location,
     ) {
-        self.apply_state(state, loc);
+        self.apply_state(state);
     }
 }
 
-impl StorageConflictVisitor<'_, '_> {
-    fn apply_state(&mut self, state: &DenseBitSet<Local>, loc: Location) {
-        // Ignore unreachable blocks.
-        if let TerminatorKind::Unreachable = self.body.basic_blocks[loc.block].terminator().kind {
-            return;
-        }
-
+impl StorageConflictVisitor<'_> {
+    fn apply_state(&mut self, state: &DenseBitSet<Local>) {
         self.eligible_storage_live.clone_from(state);
         self.eligible_storage_live.intersect(&**self.saved_locals);
+
+        if self.last_recorded_storage_live.superset(&self.eligible_storage_live) {
+            return;
+        }
 
         for local in self.eligible_storage_live.iter() {
             self.local_conflicts.union_row_with(&self.eligible_storage_live, local);
         }
-
-        if self.eligible_storage_live.count() > 1 {
-            trace!("at {:?}, eligible_storage_live={:?}", loc, self.eligible_storage_live);
-        }
+        std::mem::swap(&mut self.last_recorded_storage_live, &mut self.eligible_storage_live);
     }
 }
 
@@ -438,8 +441,14 @@ pub(super) fn compute_layout<'tcx>(
         tys[saved_local].debuginfo_name.get_or_insert(var.name);
     }
 
-    let layout =
-        CoroutineLayout { field_tys: tys, variant_fields, variant_source_info, storage_conflicts };
+    let layout = CoroutineLayout {
+        field_tys: tys,
+        variant_fields,
+        variant_source_info,
+        storage_conflicts,
+        // FIXME(-Zpack-coroutine-layout): Stop ignoring the flag here.
+        pack: PackCoroutineLayout::Classic,
+    };
     debug!(?remap);
     debug!(?layout);
     debug!(?storage_liveness);
@@ -459,7 +468,7 @@ pub(crate) fn mir_coroutine_witnesses<'tcx>(
     // The first argument is the coroutine type passed by value
     let coroutine_ty = body.local_decls[ty::CAPTURE_STRUCT_LOCAL].ty;
 
-    let movable = match *coroutine_ty.kind() {
+    let movable = match coroutine_ty.kind() {
         ty::Coroutine(def_id, _) => tcx.coroutine_movability(def_id) == hir::Movability::Movable,
         ty::Error(_) => return None,
         _ => span_bug!(body.span, "unexpected coroutine type {}", coroutine_ty),
@@ -509,13 +518,13 @@ fn check_field_tys_sized<'tcx>(
             ),
             param_env,
             field_ty.ty,
-            tcx.require_lang_item(hir::LangItem::Sized, field_ty.source_info.span),
+            tcx.require_lang_item(LangItem::Sized, field_ty.source_info.span),
         );
     }
 
     let errors = ocx.evaluate_obligations_error_on_ambiguity();
     debug!(?errors);
-    if !errors.is_empty() {
+    if let TraitErrors::HasErrors(errors) = errors {
         infcx.err_ctxt().report_fulfillment_errors(errors);
     }
 }
@@ -581,7 +590,7 @@ fn check_must_not_suspend_ty<'tcx>(
 
     debug!("Checking must_not_suspend for {}", ty);
 
-    match *ty.kind() {
+    match ty.kind() {
         ty::Adt(_, args) if ty.is_box() => {
             let boxed_ty = args.type_at(0);
             let allocator_ty = args.type_at(1);
@@ -695,13 +704,13 @@ fn check_must_not_suspend_def(
     hir_id: hir::HirId,
     data: SuspendCheckData<'_>,
 ) -> bool {
-    if let Some(reason_str) = find_attr!(tcx, def_id, MustNotSupend {reason} => reason) {
+    if let Some(reason_str) = find_attr!(tcx, def_id, MustNotSuspend {reason} => reason) {
         let reason = reason_str.map(|s| MustNotSuspendReason { span: data.source_span, reason: s });
         tcx.emit_node_span_lint(
-            rustc_session::lint::builtin::MUST_NOT_SUSPEND,
+            MUST_NOT_SUSPEND,
             hir_id,
             data.source_span,
-            MustNotSupend {
+            MustNotSuspend {
                 tcx,
                 yield_sp: data.yield_span,
                 reason,

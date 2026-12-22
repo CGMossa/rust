@@ -1,9 +1,8 @@
-use std::assert_matches;
 use std::ops::Deref;
 
-use rustc_abi::{Align, Scalar, Size, WrappingRange};
+use rustc_abi::{Align, Scalar, Signedness, Size, WrappingRange};
 use rustc_ast::expand::typetree::{FncTree, TypeTree};
-use rustc_hir::attrs::AttributeKind;
+use rustc_attr_ir::UnrollAttr;
 use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrs;
 use rustc_middle::mir;
 use rustc_middle::ty::layout::{FnAbiOf, LayoutOf, TyAndLayout};
@@ -23,7 +22,7 @@ use super::misc::MiscCodegenMethods;
 use super::type_::{ArgAbiBuilderMethods, BaseTypeCodegenMethods, LayoutTypeCodegenMethods};
 use super::{CodegenMethods, StaticBuilderMethods};
 use crate::MemFlags;
-use crate::common::{AtomicRmwBinOp, IntPredicate, RealPredicate, SynchronizationScope, TypeKind};
+use crate::common::{AtomicRmwBinOp, IntPredicate, RealPredicate, SynchronizationScope};
 use crate::mir::operand::{OperandRef, OperandValue};
 use crate::mir::place::{PlaceRef, PlaceValue};
 
@@ -32,6 +31,20 @@ pub enum OverflowOp {
     Add,
     Sub,
     Mul,
+}
+
+/// The location of the return value for the call.
+#[derive(Copy, Clone, Debug)]
+pub enum ReturnSlot<V> {
+    Direct,
+    /// The return value will be passed via sret (e.g. `PassMode::Indirect`).
+    Indirect(V),
+}
+
+impl<V> ReturnSlot<V> {
+    pub fn is_indirect(&self) -> bool {
+        matches!(self, ReturnSlot::Indirect(_))
+    }
 }
 
 pub trait BuilderMethods<'a, 'tcx>:
@@ -58,6 +71,7 @@ pub trait BuilderMethods<'a, 'tcx>:
             Type = Self::Type,
             FunctionSignature = Self::FunctionSignature,
             Funclet = Self::Funclet,
+            PhiBuilder = Self::PhiBuilder,
             DIScope = Self::DIScope,
             DILocation = Self::DILocation,
             DIVariable = Self::DIVariable,
@@ -80,9 +94,20 @@ pub trait BuilderMethods<'a, 'tcx>:
     fn ret_void(&mut self);
     fn ret(&mut self, v: Self::Value);
     fn br(&mut self, dest: Self::BasicBlock);
-    fn br_with_attrs(&mut self, dest: Self::BasicBlock, _attributes: &[AttributeKind]) {
+    fn br_with_attrs(&mut self, dest: Self::BasicBlock, _loop_hint_attrs: &[UnrollAttr]) {
         self.br(dest)
     }
+    /// Unconditional branch to `dest` with the given values for the `phi_builders`.
+    ///
+    /// Inputs are added to a `PhiBuilder` as part of the branch (instead of with a separate method)
+    /// as some backends (like `rustc_codegen_gcc`) need to insert statements before the basic block
+    /// terminator. Having a combined `br_with_phi` operation prevents incorrect usage of the API
+    /// even on backends that don't need to insert any statements, like rustc_codegen_llvm.
+    fn br_with_phi<const N: usize>(
+        &mut self,
+        dest: Self::BasicBlock,
+        phi_builders: [(&mut Self::PhiBuilder, Self::Value); N],
+    );
     fn cond_br(
         &mut self,
         cond: Self::Value,
@@ -135,6 +160,7 @@ pub trait BuilderMethods<'a, 'tcx>:
         fn_attrs: Option<&CodegenFnAttrs>,
         fn_abi: Option<&FnAbi<'tcx, Ty<'tcx>>>,
         llfn: Self::Value,
+        return_slot: ReturnSlot<Self::Value>,
         args: &[Self::Value],
         then: Self::BasicBlock,
         catch: Self::BasicBlock,
@@ -250,6 +276,7 @@ pub trait BuilderMethods<'a, 'tcx>:
         ty: Self::Type,
         ptr: Self::Value,
         order: AtomicOrdering,
+        volatile: bool,
         size: Size,
     ) -> Self::Value;
     fn load_from_place(&mut self, ty: Self::Type, place: PlaceValue<Self::Value>) -> Self::Value {
@@ -292,22 +319,20 @@ pub trait BuilderMethods<'a, 'tcx>:
     ///
     /// You may want to check the optimization level before bothering calling this.
     fn assume_nonnull(&mut self, val: Self::Value) {
-        // Arguably in LLVM it'd be better to emit an assume operand bundle instead
-        // <https://llvm.org/docs/LangRef.html#assume-operand-bundles>
-        // but this works fine for all backends.
-
         let null = self.const_null(self.type_ptr());
-        let is_null = self.icmp(IntPredicate::IntNE, val, null);
-        self.assume(is_null);
+        let is_nonnull = self.icmp(IntPredicate::IntNE, val, null);
+        self.assume(is_nonnull);
     }
 
     fn range_metadata(&mut self, load: Self::Value, range: WrappingRange);
     fn nonnull_metadata(&mut self, load: Self::Value);
 
-    fn store(&mut self, val: Self::Value, ptr: Self::Value, align: Align) -> Self::Value;
-    fn store_to_place(&mut self, val: Self::Value, place: PlaceValue<Self::Value>) -> Self::Value {
+    fn store(&mut self, val: Self::Value, ptr: Self::Value, align: Align) {
+        self.store_with_flags(val, ptr, align, MemFlags::empty())
+    }
+    fn store_to_place(&mut self, val: Self::Value, place: PlaceValue<Self::Value>) {
         assert_eq!(place.llextra, None);
-        self.store(val, place.llval, place.align)
+        self.store(val, place.llval, place.align);
     }
     fn store_with_flags(
         &mut self,
@@ -315,13 +340,13 @@ pub trait BuilderMethods<'a, 'tcx>:
         ptr: Self::Value,
         align: Align,
         flags: MemFlags,
-    ) -> Self::Value;
+    );
     fn store_to_place_with_flags(
         &mut self,
         val: Self::Value,
         place: PlaceValue<Self::Value>,
         flags: MemFlags,
-    ) -> Self::Value {
+    ) {
         assert_eq!(place.llextra, None);
         self.store_with_flags(val, place.llval, place.align, flags)
     }
@@ -330,30 +355,29 @@ pub trait BuilderMethods<'a, 'tcx>:
         val: Self::Value,
         ptr: Self::Value,
         order: AtomicOrdering,
+        volatile: bool,
         size: Size,
     );
 
-    fn gep(&mut self, ty: Self::Type, ptr: Self::Value, indices: &[Self::Value]) -> Self::Value;
-    fn inbounds_gep(
-        &mut self,
-        ty: Self::Type,
-        ptr: Self::Value,
-        indices: &[Self::Value],
-    ) -> Self::Value;
+    fn gep(&mut self, stride: Size, ptr: Self::Value, index: Self::Value) -> Self::Value;
+    fn inbounds_gep(&mut self, stride: Size, ptr: Self::Value, index: Self::Value) -> Self::Value {
+        self.gep(stride, ptr, index)
+    }
     fn inbounds_nuw_gep(
         &mut self,
-        ty: Self::Type,
+        stride: Size,
         ptr: Self::Value,
-        indices: &[Self::Value],
+        index: Self::Value,
     ) -> Self::Value {
-        self.inbounds_gep(ty, ptr, indices)
+        self.inbounds_gep(stride, ptr, index)
     }
     fn ptradd(&mut self, ptr: Self::Value, offset: Self::Value) -> Self::Value {
-        self.gep(self.cx().type_i8(), ptr, &[offset])
+        self.gep(Size::from_bytes(1), ptr, offset)
     }
     fn inbounds_ptradd(&mut self, ptr: Self::Value, offset: Self::Value) -> Self::Value {
-        self.inbounds_gep(self.cx().type_i8(), ptr, &[offset])
+        self.inbounds_gep(Size::from_bytes(1), ptr, offset)
     }
+    fn ptr_mask(&mut self, ptr: Self::Value, mask: Self::Value) -> Self::Value;
 
     fn trunc(&mut self, val: Self::Value, dest_ty: Self::Type) -> Self::Value;
     /// Produces the same value as [`Self::trunc`] (and defaults to that),
@@ -379,34 +403,35 @@ pub trait BuilderMethods<'a, 'tcx>:
     fn ptrtoint(&mut self, val: Self::Value, dest_ty: Self::Type) -> Self::Value;
     fn inttoptr(&mut self, val: Self::Value, dest_ty: Self::Type) -> Self::Value;
     fn bitcast(&mut self, val: Self::Value, dest_ty: Self::Type) -> Self::Value;
-    fn intcast(&mut self, val: Self::Value, dest_ty: Self::Type, is_signed: bool) -> Self::Value;
+    fn intcast(
+        &mut self,
+        val: Self::Value,
+        dest_ty: Self::Type,
+        signedness: Signedness,
+    ) -> Self::Value;
     fn pointercast(&mut self, val: Self::Value, dest_ty: Self::Type) -> Self::Value;
 
     fn cast_float_to_int(
         &mut self,
-        signed: bool,
+        signedness: Signedness,
         x: Self::Value,
         dest_ty: Self::Type,
     ) -> Self::Value {
         let in_ty = self.cx().val_ty(x);
-        let (float_ty, int_ty) = if self.cx().type_kind(dest_ty) == TypeKind::Vector
-            && self.cx().type_kind(in_ty) == TypeKind::Vector
+        let (float_ty, int_ty) = if let Some(dest_ty) = self.cx().vector_element_type(dest_ty)
+            && let Some(in_ty) = self.cx().vector_element_type(in_ty)
         {
-            (self.cx().element_type(in_ty), self.cx().element_type(dest_ty))
+            (in_ty, dest_ty)
         } else {
             (in_ty, dest_ty)
         };
-        assert_matches!(
-            self.cx().type_kind(float_ty),
-            TypeKind::Half | TypeKind::Float | TypeKind::Double | TypeKind::FP128
-        );
-        assert_eq!(self.cx().type_kind(int_ty), TypeKind::Integer);
+        assert!(self.cx().float_type(float_ty).is_some_and(|f| f.is_ieee()));
+        assert!(self.cx().int_width(int_ty).is_some());
 
-        if let Some(false) = self.cx().sess().opts.unstable_opts.saturating_float_casts {
-            return if signed { self.fptosi(x, dest_ty) } else { self.fptoui(x, dest_ty) };
+        match signedness {
+            Signedness::Signed => self.fptosi_sat(x, dest_ty),
+            Signedness::Unsigned => self.fptoui_sat(x, dest_ty),
         }
-
-        if signed { self.fptosi_sat(x, dest_ty) } else { self.fptoui_sat(x, dest_ty) }
     }
 
     fn icmp(&mut self, op: IntPredicate, lhs: Self::Value, rhs: Self::Value) -> Self::Value;
@@ -424,7 +449,7 @@ pub trait BuilderMethods<'a, 'tcx>:
         // reevaluated with respect to the remaining backends like cg_gcc, whether they might use
         // specialized implementations as well, or continue to use a generic implementation here.
         use std::cmp::Ordering;
-        let pred = |op| crate::base::bin_op_to_icmp_predicate(op, ty.is_signed());
+        let pred = |op| crate::base::bin_op_to_icmp_predicate(op, ty.signedness());
         if self.cx().sess().opts.optimize == OptLevel::No {
             // This actually generates tighter assembly, and is a classic trick:
             // <https://graphics.stanford.edu/~seander/bithacks.html#CopyIntegerSign>.
@@ -526,12 +551,15 @@ pub trait BuilderMethods<'a, 'tcx>:
             let tt = tt.add_indirection();
             let fnc_tree = FncTree { args: vec![tt.clone(), tt], ret: TypeTree::new() };
             let bytes = self.const_usize(layout.size.bytes());
-            let bytes = if layout.peel_transparent_wrappers(self).ty.is_scalable_vector() {
-                let vscale = self.vscale(self.type_i64());
-                self.mul(vscale, bytes)
-            } else {
-                bytes
-            };
+            let bytes =
+                // FIXME(rustc_scalable_vector/stdarch_aarch64_sve): Scalable vectors aren't
+                // actually sized, but we pretend they are. Here we have to hack around that.
+                if layout.peel_transparent_wrappers_from_non_1zst(self).ty.is_scalable_vector() {
+                    let vscale = self.vscale(self.type_i64());
+                    self.mul(vscale, bytes)
+                } else {
+                    bytes
+                };
             self.memcpy(dst.llval, dst.align, src.llval, src.align, bytes, flags, Some(fnc_tree));
         }
     }
@@ -567,9 +595,8 @@ pub trait BuilderMethods<'a, 'tcx>:
         else_val: Self::Value,
     ) -> Self::Value;
 
-    fn va_arg(&mut self, list: Self::Value, ty: Self::Type) -> Self::Value;
     fn extract_element(&mut self, vec: Self::Value, idx: Self::Value) -> Self::Value;
-    fn vector_splat(&mut self, num_elts: usize, elt: Self::Value) -> Self::Value;
+    fn vector_splat(&mut self, num_elts: u64, elt: Self::Value) -> Self::Value;
     fn extract_value(&mut self, agg_val: Self::Value, idx: u64) -> Self::Value;
     fn insert_value(&mut self, agg_val: Self::Value, elt: Self::Value, idx: u64) -> Self::Value;
 
@@ -640,16 +667,20 @@ pub trait BuilderMethods<'a, 'tcx>:
     /// The typical case that they are None is during the codegen of intrinsics and lang-items,
     /// as those are "fake functions" with only a trivial ABI if any, et cetera.
     ///
+    /// `return_slot` must be `ReturnSlot::Indirect` if an argument uses `PassMode::Indirect`.
+    ///
     /// ## Return
     ///
-    /// Must return the value the function will return so it can be written to the destination,
-    /// assuming the function does not explicitly pass the destination as a pointer in `args`.
+    /// Must return the value the function will return so it can be written to the destination.
+    /// For calls with an indirect return, the returned value is meaningless and must not be
+    /// used: the return value lives in the return slot.
     fn call(
         &mut self,
         llty: Self::FunctionSignature,
         caller_attrs: Option<&CodegenFnAttrs>,
         fn_abi: Option<&FnAbi<'tcx, Ty<'tcx>>>,
         fn_val: Self::Value,
+        return_slot: ReturnSlot<Self::Value>,
         args: &[Self::Value],
         funclet: Option<&Self::Funclet>,
         callee_instance: Option<Instance<'tcx>>,
@@ -661,6 +692,7 @@ pub trait BuilderMethods<'a, 'tcx>:
         caller_attrs: Option<&CodegenFnAttrs>,
         fn_abi: &FnAbi<'tcx, Ty<'tcx>>,
         llfn: Self::Value,
+        return_slot: ReturnSlot<Self::Value>,
         args: &[Self::Value],
         funclet: Option<&Self::Funclet>,
         callee_instance: Option<Instance<'tcx>>,
@@ -669,4 +701,12 @@ pub trait BuilderMethods<'a, 'tcx>:
     fn zext(&mut self, val: Self::Value, dest_ty: Self::Type) -> Self::Value;
 
     fn apply_attrs_to_cleanup_callsite(&mut self, llret: Self::Value);
+
+    /// Creates a new `PhiBuilder`, which allows a block to get a value from multiple direct
+    /// predecessors, with each predecessor supplying a value for this `PhiBuilder` via
+    /// [`BuilderMethods::br_with_phi`]. The destination block can then get the output with
+    /// [`BuilderMethods::phi_output`].
+    fn new_phi(&mut self) -> Self::PhiBuilder;
+    /// Gets the output of a phi. Must be called in the destination block.
+    fn phi_output(&mut self, phi: Self::PhiBuilder) -> Self::Value;
 }

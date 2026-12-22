@@ -1,5 +1,5 @@
 //@ add-minicore
-//@ compile-flags: --target aarch64-unknown-linux-gnu -C target-feature=+neon
+//@ compile-flags: --target aarch64-unknown-linux-gnu -C target-feature=+neon,+sve
 //@ needs-llvm-components: aarch64
 //@ ignore-backends: gcc
 #![crate_type = "lib"]
@@ -38,15 +38,15 @@ fn main() {
         asm!("", in("x19") foo);
         //~^ ERROR invalid register `x19`: x19 is used internally by LLVM and cannot be used as an operand for inline asm
 
-        asm!("", in("p0") foo);
-        //~^ ERROR register class `preg` can only be used as a clobber, not as an input or output
+        asm!("", in("ffr") foo);
+        //~^ ERROR register class `ffr` can only be used as a clobber, not as an input or output
         //~| ERROR type `i32` cannot be used with this register class
-        asm!("", out("p0") _);
-        asm!("{}", in(preg) foo);
-        //~^ ERROR register class `preg` can only be used as a clobber, not as an input or output
+        asm!("", out("ffr") _);
+        asm!("{}", in(ffr) foo);
+        //~^ ERROR register class `ffr` can only be used as a clobber, not as an input or output
         //~| ERROR type `i32` cannot be used with this register class
-        asm!("{}", out(preg) _);
-        //~^ ERROR register class `preg` can only be used as a clobber, not as an input or output
+        asm!("{}", out(ffr) _);
+        //~^ ERROR register class `ffr` can only be used as a clobber, not as an input or output
 
         // Explicit register conflicts
         // (except in/lateout which don't conflict)
@@ -63,3 +63,11 @@ fn main() {
         asm!("", in("v0") foo, lateout("q0") bar);
     }
 }
+
+//@ reference: asm.operand-type.supported-operands-lateout
+//@ reference: asm.register-names.not-for-io
+//@ reference: asm.register-operands.equivalence-to-base-register
+//@ reference: asm.register-operands.error-two-operands
+//@ reference: asm.register-operands.register-or-class
+//@ reference: asm.register-operands.supported-register-classes
+//@ reference: asm.template-modifiers.supported-modifiers

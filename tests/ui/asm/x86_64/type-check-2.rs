@@ -1,6 +1,6 @@
 //@ only-x86_64
 
-#![feature(repr_simd, never_type)]
+#![feature(repr_simd)]
 
 use std::arch::{asm, global_asm};
 
@@ -74,3 +74,8 @@ fn test2() {
 }
 
 fn main() {}
+
+//@ reference: asm.operand-type.supported-operands-in
+//@ reference: asm.operand-type.supported-operands-inout
+//@ reference: asm.operand-type.supported-operands-out
+//@ reference: asm.register-operands.allowed-types

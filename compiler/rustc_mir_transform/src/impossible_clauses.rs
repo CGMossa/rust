@@ -58,7 +58,7 @@ fn has_structurally_impossible_sized_clause<'tcx>(
     };
     let trait_predicate = trait_predicate.skip_binder();
 
-    trait_predicate.polarity == ty::PredicatePolarity::Positive
+    trait_predicate.polarity == ty::ClausePolarity::Positive
         && trait_predicate.def_id() == sized_trait
         && is_structurally_unsized(tcx, trait_predicate.self_ty())
 }
@@ -67,6 +67,10 @@ pub(crate) struct ImpossibleClauses;
 
 pub(crate) fn has_impossible_clauses<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId) -> bool {
     let clauses = tcx.clauses_of(def_id).instantiate_identity(tcx);
+    if clauses.is_empty() {
+        return false;
+    }
+
     tracing::trace!(?clauses);
 
     // Some `Sized` clauses that mention local generics are still impossible
@@ -108,14 +112,14 @@ impl<'tcx> MirPass<'tcx> for ImpossibleClauses {
             let bbs = body.basic_blocks.as_mut();
             bbs.raw.truncate(1);
             bbs[START_BLOCK].statements.clear();
-            bbs[START_BLOCK].terminator_mut().kind = TerminatorKind::Unreachable;
+            bbs[START_BLOCK].terminator.kind = TerminatorKind::Unreachable;
             body.var_debug_info.clear();
             body.local_decls.raw.truncate(body.arg_count + 1);
         }
     }
 
-    fn policy(&self, _sess: &rustc_session::Session) -> PassPolicy {
+    fn policy(&self, _ctx: &crate::PassCtx<'_>) -> PassPolicy {
         // This can only replace code proven unreachable with immediate UB, so it cannot remove UB.
-        PassPolicy::optional_non_optimization(true)
+        PassPolicy::optional(true)
     }
 }

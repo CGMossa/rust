@@ -1,11 +1,12 @@
 use std::fmt;
 
+use crate::predicates::{Clause, Predicate};
 #[cfg(feature = "nightly")]
 use crate::{AliasConst, ClosureKind};
 use crate::{
-    AliasTerm, AliasTy, Binder, CoercePredicate, ExistentialProjection, ExistentialTraitRef, FnSig,
-    HostEffectPredicate, Interner, NormalizesTo, OutlivesClause, PatternKind, Placeholder,
-    ProjectionPredicate, Region, SubtypePredicate, TraitPredicate, TraitRef,
+    AliasTerm, AliasTy, Binder, CoercePredicate, Const, ExistentialProjection, ExistentialTraitRef,
+    FnSig, HostEffectClause, Interner, OutlivesClause, PatternKind, Placeholder, ProjectionClause,
+    Region, SelectAssocCandidate, SubtypePredicate, TraitClause, TraitRef,
 };
 
 pub trait IrPrint<T> {
@@ -39,14 +40,14 @@ macro_rules! define_debug_via_print {
 
 define_display_via_print!(
     TraitRef,
-    TraitPredicate,
+    TraitClause,
     ExistentialTraitRef,
     ExistentialProjection,
-    ProjectionPredicate,
-    NormalizesTo,
+    ProjectionClause,
+    SelectAssocCandidate,
     SubtypePredicate,
     CoercePredicate,
-    HostEffectPredicate,
+    HostEffectClause,
     AliasTy,
     AliasTerm,
     FnSig,
@@ -61,6 +62,27 @@ where
 {
     fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
         <I as IrPrint<Region<I>>>::print(self, fmt)
+    }
+}
+
+impl<I: Interner + IrPrint<Predicate<I>>> fmt::Display for Predicate<I> {
+    fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
+        <I as IrPrint<Self>>::print(self, fmt)
+    }
+}
+
+impl<I: Interner + IrPrint<Clause<I>>> fmt::Display for Clause<I> {
+    fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
+        <I as IrPrint<Self>>::print(self, fmt)
+    }
+}
+
+impl<I: Interner> fmt::Display for Const<I>
+where
+    I: IrPrint<Const<I>>,
+{
+    fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
+        <I as IrPrint<Const<I>>>::print(self, fmt)
     }
 }
 
@@ -91,50 +113,85 @@ where
     }
 }
 
+/// Formats predicates and clauses for diagnostics, including long-type paths.
+///
+/// This is a separate trait implemented downstream as `rustc_middle` has some
+/// custom diagnostics printing behavior which differs from their `Display`
+/// implementation.
+#[cfg(feature = "nightly")]
+pub trait PredicateDiagFormatter: Interner {
+    fn predicate_diag_string(
+        predicate: Predicate<Self>,
+        path: &mut Option<std::path::PathBuf>,
+    ) -> String;
+
+    fn clause_diag_string(clause: Clause<Self>, path: &mut Option<std::path::PathBuf>) -> String;
+}
+
 #[cfg(feature = "nightly")]
 mod into_diag_arg_impls {
     use rustc_error_messages::{DiagArgValue, IntoDiagArg};
 
     use super::*;
 
-    impl<I: Interner> IntoDiagArg for TraitRef<I> {
+    impl<I: PredicateDiagFormatter + IrPrint<Predicate<I>>> IntoDiagArg for Predicate<I> {
         fn into_diag_arg(self, path: &mut Option<std::path::PathBuf>) -> DiagArgValue {
-            self.to_string().into_diag_arg(path)
+            I::predicate_diag_string(self, path).full_string()
+        }
+
+        fn full_string(self) -> DiagArgValue {
+            self.to_string().full_string()
+        }
+    }
+
+    impl<I: PredicateDiagFormatter + IrPrint<Clause<I>>> IntoDiagArg for Clause<I> {
+        fn into_diag_arg(self, path: &mut Option<std::path::PathBuf>) -> DiagArgValue {
+            I::clause_diag_string(self, path).full_string()
+        }
+
+        fn full_string(self) -> DiagArgValue {
+            self.to_string().full_string()
+        }
+    }
+
+    impl<I: Interner> IntoDiagArg for TraitRef<I> {
+        fn full_string(self) -> DiagArgValue {
+            self.to_string().full_string()
         }
     }
 
     impl<I: Interner> IntoDiagArg for ExistentialTraitRef<I> {
-        fn into_diag_arg(self, path: &mut Option<std::path::PathBuf>) -> DiagArgValue {
-            self.to_string().into_diag_arg(path)
+        fn full_string(self) -> DiagArgValue {
+            self.to_string().full_string()
         }
     }
 
     impl<I: Interner + IrPrint<Region<I>>> IntoDiagArg for Region<I> {
-        fn into_diag_arg(self, path: &mut Option<std::path::PathBuf>) -> DiagArgValue {
-            self.to_string().into_diag_arg(path)
+        fn full_string(self) -> DiagArgValue {
+            self.to_string().full_string()
         }
     }
 
     impl<I: Interner> IntoDiagArg for AliasConst<I> {
-        fn into_diag_arg(self, path: &mut Option<std::path::PathBuf>) -> DiagArgValue {
-            format!("{self:?}").into_diag_arg(path)
+        fn full_string(self) -> DiagArgValue {
+            format!("{self:?}").full_string()
         }
     }
 
     impl<I: Interner> IntoDiagArg for FnSig<I> {
-        fn into_diag_arg(self, path: &mut Option<std::path::PathBuf>) -> DiagArgValue {
-            format!("{self:?}").into_diag_arg(path)
+        fn full_string(self) -> DiagArgValue {
+            format!("{self:?}").full_string()
         }
     }
 
     impl<I: Interner, T: IntoDiagArg> IntoDiagArg for Binder<I, T> {
-        fn into_diag_arg(self, path: &mut Option<std::path::PathBuf>) -> DiagArgValue {
-            self.skip_binder().into_diag_arg(path)
+        fn full_string(self) -> DiagArgValue {
+            self.skip_binder().full_string()
         }
     }
 
     impl IntoDiagArg for ClosureKind {
-        fn into_diag_arg(self, _: &mut Option<std::path::PathBuf>) -> DiagArgValue {
+        fn full_string(self) -> DiagArgValue {
             DiagArgValue::Str(self.as_str().into())
         }
     }

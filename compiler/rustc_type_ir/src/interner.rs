@@ -1,10 +1,12 @@
 use std::borrow::Borrow;
-use std::fmt::Debug;
+use std::fmt::{Debug, Display};
 use std::hash::Hash;
 use std::ops::Deref;
 
 use rustc_ast_ir::Movability;
 use rustc_ast_ir::visit::VisitorResult;
+#[cfg(feature = "nightly")]
+use rustc_data_structures::stable_hash::StableHash;
 use rustc_index::bit_set::DenseBitSet;
 
 use crate::fold::TypeFoldable;
@@ -13,15 +15,38 @@ use crate::intern::Interned;
 use crate::ir_print::IrPrint;
 use crate::lang_items::{SolverAdtLangItem, SolverProjectionLangItem, SolverTraitLangItem};
 use crate::relate::Relate;
+use crate::search_graph::RequiredDepth;
 use crate::solve::{
-    AccessedOpaques, CanonicalInput, Certainty, ExternalConstraintsData, QueryResult, inspect,
+    AccessedOpaques, CanonicalInputData, Certainty, ExternalConstraintsData, QueryResult, inspect,
 };
+use crate::sty::predicates::{Clause, Predicate as InternedPredicate};
 use crate::visit::{Flags, TypeVisitable};
 use crate::{
-    self as ty, BoundRegion, BoundVar, CanonicalParamEnvCacheEntry, DebruijnIndex, Region,
-    RegionKind, TraitRef, search_graph,
+    self as ty, AliasTermKind, BoundRegion, BoundVar, CanonicalParamEnvCache, Const, ConstKind,
+    DebruijnIndex, Region, RegionKind, RegionVid, TraitRef, ValTreeKind, WithCachedTypeInfo,
+    search_graph,
 };
 
+/// The central trait in the shared abstraction layer, specifying all implementation-specific
+/// details for rustc and rust-analyzer.
+///
+/// Among its essential responsibilities:
+/// - it specifies the concrete types used by each implementation via its associated types; these
+///   form the backbone of how each compiler frontend instantiates the shared IR.
+/// - it provides the context required by the solver (e.g., querying lang items, enumerating all
+///   blanket impls for a trait)
+/// - it implements [IrPrint] for formatting and tracing.
+///
+/// In rustc, it is [implemented by TyCtxt][interner-impl-doc]. In rust-analyzer, the implementing
+/// type is named [DbInterner][dbinterner-code] (as it performs most interning through the salsa
+/// database).
+///
+/// More information can also be found in the dedicated chapter in the dev-guide, in [this
+/// section][dev-guide].
+///
+/// [interner-impl-doc]: https://doc.rust-lang.org/nightly/nightly-rustc/rustc_middle/ty/struct.TyCtxt.html#impl-Interner-for-TyCtxt%3C'tcx%3E
+/// [dbinterner-code]: https://github.com/rust-lang/rust-analyzer/blob/a50c1ccc9cf3dab1afdc857a965a9992fbad7a53/crates/hir-ty/src/next_solver/interner.rs#L272
+/// [dev-guide]: https://rustc-dev-guide.rust-lang.org/solve/sharing-crates-with-rust-analyzer.html#trait-interner
 #[cfg_attr(feature = "nightly", rustc_diagnostic_item = "type_ir_interner")]
 pub trait Interner:
     Sized
@@ -29,17 +54,29 @@ pub trait Interner:
     + IrPrint<ty::AliasTy<Self>>
     + IrPrint<ty::AliasTerm<Self>>
     + IrPrint<ty::TraitRef<Self>>
-    + IrPrint<ty::TraitPredicate<Self>>
-    + IrPrint<ty::HostEffectPredicate<Self>>
+    + IrPrint<ty::TraitClause<Self>>
+    + IrPrint<ty::HostEffectClause<Self>>
     + IrPrint<ty::ExistentialTraitRef<Self>>
     + IrPrint<ty::ExistentialProjection<Self>>
-    + IrPrint<ty::ProjectionPredicate<Self>>
-    + IrPrint<ty::NormalizesTo<Self>>
+    + IrPrint<ty::ProjectionClause<Self>>
+    + IrPrint<ty::SelectAssocCandidate<Self>>
     + IrPrint<ty::SubtypePredicate<Self>>
     + IrPrint<ty::CoercePredicate<Self>>
     + IrPrint<ty::FnSig<Self>>
     + IrPrint<ty::PatternKind<Self>>
 {
+    /// Encode a value using the encoder's shorthand cache.
+    #[cfg(feature = "nightly")]
+    fn encode_with_shorthand<E, T, M>(encoder: &mut E, value: &T, cache: M)
+    where
+        E: crate::TyEncoder<Interner = Self>,
+        T: crate::EncodableWithShorthand<E>,
+        T::Variant: std::marker::DiscriminantKind<Discriminant = isize>,
+        M: for<'b> Fn(&'b mut E) -> &'b mut rustc_data_structures::fx::FxHashMap<T, usize>,
+    {
+        crate::encode_with_shorthand(encoder, value, cache);
+    }
+
     fn next_trait_solver_globally(self) -> bool {
         true
     }
@@ -63,10 +100,10 @@ pub trait Interner:
     type AnonConstId: SpecificDefId<Self>;
     type TraitAssocTyId: SpecificDefId<Self>
         + Into<Self::TraitAssocTermId>
-        + TryFrom<Self::TraitAssocTermId>;
+        + TryFrom<Self::TraitAssocTermId, Error: Debug>;
     type TraitAssocConstId: SpecificDefId<Self>
         + Into<Self::TraitAssocTermId>
-        + TryFrom<Self::TraitAssocTermId>;
+        + TryFrom<Self::TraitAssocTermId, Error: Debug>;
     type TraitAssocTermId: SpecificDefId<Self>;
     type OpaqueTyId: SpecificDefId<Self, Self::LocalOpaqueTyId>;
     type LocalOpaqueTyId: Copy
@@ -89,11 +126,14 @@ pub trait Interner:
     type Span: Span<Self>;
 
     type GenericArgs: GenericArgs<Self>;
-    type GenericArgsSlice: Copy + Debug + Hash + Eq + SliceLike<Item = Self::GenericArg>;
+    type GenericArgsSlice<'a>: Copy + Debug + Hash + Eq + SliceLike<Item = Self::GenericArg>
+    where
+        Self: 'a;
     type GenericArg: GenericArg<Self>;
     type Term: Term<Self>;
 
     type BoundVarKinds: BoundVarKinds<Self>;
+    type TypingEnv: TypingEnv<Self>;
 
     type PredefinedOpaques: Copy
         + Debug
@@ -154,7 +194,11 @@ pub trait Interner:
     type Symbol: Symbol<Self>;
 
     // Things stored inside of tys
-    type ErrorGuaranteed: Copy + Debug + Hash + Eq;
+
+    // `TypeVisitable<Self>` is required to prevent a problem where the flags
+    // on `Const` indicated that an error was present, as the visitor could no
+    // longer reach the corresponding ErrorGuaranteed
+    type ErrorGuaranteed: Copy + Debug + Hash + Eq + TypeVisitable<Self>;
     type BoundExistentialPredicates: BoundExistentialPredicates<Self>;
     type AllocId: Copy + Debug + Hash + Eq;
     type Pat: Copy
@@ -175,19 +219,48 @@ pub trait Interner:
     type Safety: Safety<Self>;
 
     // Kinds of consts
-    type Const: Const<Self>;
-    type Consts: Copy + Debug + Hash + Eq + SliceLike<Item = Self::Const> + Default;
+    type Consts: Copy + Debug + Hash + Eq + SliceLike<Item = Const<Self>> + Default;
     type ParamConst: Copy + Debug + Hash + Eq + ParamLike;
-    type ValueConst: ValueConst<Self>;
+    type ValueConst: ValueConst<Self> + TypeFoldable<Self> + Display;
     type ExprConst: ExprConst<Self>;
     type ValTree: Copy + Debug + Hash + Eq + IntoKind<Kind = ty::ValTreeKind<Self>>;
-    type ScalarInt: Copy + Debug + Hash + Eq;
+    type ScalarInt: ScalarInt<Self>;
+    type Scalar: Copy + Debug + Hash + Eq;
 
     // Kinds of regions
-    type EarlyParamRegion: ParamLike;
-    type LateParamRegion: Copy + Debug + Hash + Eq;
+    /// (2026/08/13)
+    /// Do not uplift, the underlying types differ between r-a and rustc.
+    ///
+    /// See <https://github.com/rust-lang/rust/pull/160986#issuecomment-5269817932>.
+    type EarlyParamRegion: ParamLike + RegionName<Self>;
+    /// (2026/08/13)
+    /// Do not uplift, the underlying types differ between r-a and rustc.
+    ///
+    /// See <https://github.com/rust-lang/rust/pull/160986#issuecomment-5269817932>.
+    #[cfg(feature = "nightly")]
+    type LateParamRegionKind: Clone
+        + Copy
+        + Debug
+        + PartialEq
+        + Eq
+        + Hash
+        + StableHash
+        + DefIdGetter<Self>
+        + RegionName<Self>;
+
+    #[cfg(not(feature = "nightly"))]
+    type LateParamRegionKind: Clone
+        + Copy
+        + Debug
+        + PartialEq
+        + Eq
+        + Hash
+        + DefIdGetter<Self>
+        + RegionName<Self>;
 
     type InternedRegionKind: Interned<Self, Value = RegionKind<Self>>;
+    type InternedConstKind: Interned<Self, Value = WithCachedTypeInfo<ConstKind<Self>>>;
+    type InternedPredicateKind: Interned<Self, Value = WithCachedTypeInfo<ty::Binder<Self, ty::PredicateKind<Self>>>>;
 
     type RegionAssumptions: Copy
         + Debug
@@ -198,17 +271,18 @@ pub trait Interner:
 
     // Predicates
     type ParamEnv: ParamEnv<Self>;
-    type Predicate: Predicate<Self>;
-    type Clause: Clause<Self>;
     type Clauses: Clauses<Self>;
+
+    fn intern_predicate(
+        self,
+        predicate: ty::Binder<Self, ty::PredicateKind<Self>>,
+    ) -> InternedPredicate<Self>;
 
     fn with_global_cache<R>(self, f: impl FnOnce(&mut search_graph::GlobalCache<Self>) -> R) -> R;
 
-    fn canonical_param_env_cache_get_or_insert<R>(
+    fn with_canonical_param_env_cache<R>(
         self,
-        param_env: Self::ParamEnv,
-        f: impl FnOnce() -> CanonicalParamEnvCacheEntry<Self>,
-        from_entry: impl FnOnce(&CanonicalParamEnvCacheEntry<Self>) -> R,
+        f: impl FnOnce(&mut CanonicalParamEnvCache<Self>) -> R,
     ) -> R;
 
     /// Useful for testing. If a cache entry is replaced, this should
@@ -233,8 +307,11 @@ pub trait Interner:
         self,
         def_id: Self::LocalOpaqueTyId,
     ) -> ty::EarlyBinder<Self, Self::Ty>;
-    fn is_type_const(self, def_id: Self::DefId) -> bool;
-    fn const_of_item(self, def_id: Self::DefId) -> ty::EarlyBinder<Self, Self::Const>;
+    fn is_direct_const(self, alias: ty::AliasConstKind<Self>) -> bool;
+    fn const_of_item(
+        self,
+        alias: ty::AliasConstKind<Self>,
+    ) -> Option<ty::EarlyBinder<Self, Const<Self>>>;
     fn anon_const_kind(self, def_id: Self::DefId) -> ty::AnonConstKind;
 
     fn def_span(self, def_id: Self::DefId) -> Self::Span;
@@ -242,16 +319,11 @@ pub trait Interner:
     type AdtDef: AdtDef<Self>;
     fn adt_def(self, adt_def_id: Self::AdtId) -> Self::AdtDef;
 
-    fn alias_const_kind_from_def_id(self, def_id: Self::DefId) -> ty::AliasConstKind<Self>;
-
-    // FIXME: remove in favor of explicit construction
-    fn alias_term_kind_from_def_id(self, def_id: Self::DefId) -> ty::AliasTermKind<Self>;
-
-    fn trait_ref_and_own_args_for_alias(
+    fn trait_ref_and_own_args_for_alias<'a>(
         self,
         def_id: Self::TraitAssocTermId,
-        args: Self::GenericArgs,
-    ) -> (ty::TraitRef<Self>, Self::GenericArgsSlice);
+        args: &'a Self::GenericArgs,
+    ) -> (ty::TraitRef<Self>, Self::GenericArgsSlice<'a>);
 
     fn mk_args(self, args: &[Self::GenericArg]) -> Self::GenericArgs;
 
@@ -260,9 +332,18 @@ pub trait Interner:
         I: Iterator<Item = T>,
         T: CollectAndApply<Self::GenericArg, Self::GenericArgs>;
 
-    fn check_args_compatible(self, def_id: Self::DefId, args: Self::GenericArgs) -> bool;
+    fn check_alias_term_args_compatible(
+        self,
+        term_kind: AliasTermKind<Self>,
+        args: Self::GenericArgs,
+    ) -> bool;
 
     fn debug_assert_args_compatible(self, def_id: Self::DefId, args: Self::GenericArgs);
+    fn debug_assert_alias_term_args_compatible(
+        self,
+        term_kind: AliasTermKind<Self>,
+        args: Self::GenericArgs,
+    );
 
     /// Assert that the args from an `ExistentialTraitRef` or `ExistentialProjection`
     /// are compatible with the `DefId`.
@@ -272,6 +353,8 @@ pub trait Interner:
     where
         I: Iterator<Item = T>,
         T: CollectAndApply<Self::Ty, Self::Tys>;
+
+    fn mk_ct_from_kind(self, kind: ConstKind<Self>) -> Const<Self>;
 
     fn projection_parent(self, def_id: Self::TraitAssocTermId) -> Self::TraitId;
 
@@ -285,9 +368,25 @@ pub trait Interner:
     type Features: Features<Self>;
     fn features(self) -> Self::Features;
 
-    fn assumptions_on_binders(self) -> bool;
+    /// Whether any `-Zassumptions-on-binders` mode is enabled.
+    fn assumptions_on_binders_any(self) -> bool;
+
+    /// Whether the full `-Zassumptions-on-binders` mode is enabled.
+    fn assumptions_on_binders_full(self) -> bool;
+
+    /// Whether `-Zassumptions-on-binders=min_coroutines` is enabled.
+    fn assumptions_on_binders_min_coroutines(self) -> bool;
 
     fn renormalize_rigid_aliases(self) -> bool;
+
+    fn erase_and_anonymize_regions<T: TypeFoldable<Self>>(self, value: T) -> T;
+
+    fn const_eval_resolve_for_typeck(
+        self,
+        typing_env: Self::TypingEnv,
+        ct: ty::AliasConst<Self>,
+        span: Self::Span,
+    ) -> ty::ConstEvalResult<Self>;
 
     fn coroutine_hidden_types(
         self,
@@ -308,44 +407,47 @@ pub trait Interner:
     fn item_bounds(
         self,
         def_id: Self::DefId,
-    ) -> ty::EarlyBinder<Self, impl IntoIterator<Item = Self::Clause>>;
+    ) -> ty::EarlyBinder<Self, impl IntoIterator<Item = Clause<Self>>>;
 
     fn item_self_bounds(
         self,
         def_id: Self::DefId,
-    ) -> ty::EarlyBinder<Self, impl IntoIterator<Item = Self::Clause>>;
+    ) -> ty::EarlyBinder<Self, impl IntoIterator<Item = Clause<Self>>>;
 
     fn item_non_self_bounds(
         self,
         def_id: Self::DefId,
-    ) -> ty::EarlyBinder<Self, impl IntoIterator<Item = Self::Clause>>;
+    ) -> ty::EarlyBinder<Self, impl IntoIterator<Item = Clause<Self>>>;
 
     fn clauses_of(
         self,
         def_id: Self::DefId,
-    ) -> ty::EarlyBinder<Self, impl IntoIterator<Item = Self::Clause>>;
+    ) -> ty::EarlyBinder<Self, impl IntoIterator<Item = Clause<Self>>>;
 
     fn own_clauses_of(
         self,
         def_id: Self::DefId,
-    ) -> ty::EarlyBinder<Self, impl IntoIterator<Item = Self::Clause>>;
+    ) -> ty::EarlyBinder<Self, impl IntoIterator<Item = Clause<Self>>>;
 
     fn explicit_super_clauses_of(
         self,
         def_id: Self::TraitId,
-    ) -> ty::EarlyBinder<Self, impl IntoIterator<Item = (Self::Clause, Self::Span)>>;
+    ) -> ty::EarlyBinder<Self, impl IntoIterator<Item = (Clause<Self>, Self::Span)>>;
 
     fn explicit_implied_clauses_of(
         self,
         def_id: Self::DefId,
-    ) -> ty::EarlyBinder<Self, impl IntoIterator<Item = (Self::Clause, Self::Span)>>;
+    ) -> ty::EarlyBinder<Self, impl IntoIterator<Item = (Clause<Self>, Self::Span)>>;
 
     /// This is equivalent to computing the super-clauses of the trait for this impl
     /// and filtering them to the outlives clauses. This is purely for performance.
     fn impl_super_outlives(
         self,
         impl_def_id: Self::ImplId,
-    ) -> ty::EarlyBinder<Self, impl IntoIterator<Item = Self::Clause>>;
+    ) -> ty::EarlyBinder<Self, impl IntoIterator<Item = Clause<Self>>>;
+
+    fn supertrait_def_ids(self, trait_def_id: Self::TraitId)
+    -> impl Iterator<Item = Self::TraitId>;
 
     fn impl_is_const(self, def_id: Self::ImplId) -> bool;
     fn fn_is_const(self, def_id: Self::FunctionId) -> bool;
@@ -381,9 +483,13 @@ pub trait Interner:
 
     fn is_trait_lang_item(self, def_id: Self::TraitId, lang_item: SolverTraitLangItem) -> bool;
 
-    fn is_adt_lang_item(self, def_id: Self::AdtId, lang_item: SolverAdtLangItem) -> bool;
-
     fn is_default_trait(self, def_id: Self::TraitId) -> bool;
+
+    fn is_implicit_trait(
+        self,
+        def_id: Self::TraitId,
+        including_sized: IncludeSizedImplicitBounds,
+    ) -> bool;
 
     fn is_sizedness_trait(self, def_id: Self::TraitId) -> bool;
 
@@ -401,11 +507,22 @@ pub trait Interner:
         def_id: Self::TraitId,
     ) -> impl IntoIterator<Item = Self::DefId>;
 
-    fn for_each_relevant_impl<R: VisitorResult>(
+    fn for_each_impl_reject_via_simplified_self_ty<R: VisitorResult>(
         self,
         trait_ref: TraitRef<Self>,
         f: impl FnMut(Self::ImplId) -> R,
     ) -> R;
+
+    fn for_each_impl_reject_via_simplified_and_ground_self_ty<R: VisitorResult>(
+        self,
+        trait_ref: TraitRef<Self>,
+        f: impl FnMut(Self::ImplId) -> R,
+    ) -> R {
+        // `for_each_impl_reject_via_simplified_and_ground_self_ty` is allowed to consider
+        // groundness when rejecting, but by default it doesn't.
+        self.for_each_impl_reject_via_simplified_self_ty(trait_ref, f)
+    }
+
     fn for_each_blanket_impl<R: VisitorResult>(
         self,
         trait_def_id: Self::TraitId,
@@ -427,6 +544,8 @@ pub trait Interner:
 
     fn trait_is_auto(self, trait_def_id: Self::TraitId) -> bool;
 
+    fn trait_is_marker(self, trait_def_id: Self::TraitId) -> bool;
+
     fn trait_is_coinductive(self, trait_def_id: Self::TraitId) -> bool;
 
     fn trait_is_alias(self, trait_def_id: Self::TraitId) -> bool;
@@ -438,9 +557,8 @@ pub trait Interner:
     /// Returns `true` if this is an `unsafe trait`.
     fn trait_is_unsafe(self, trait_def_id: Self::TraitId) -> bool;
 
-    fn is_impl_trait_in_trait(self, def_id: Self::DefId) -> bool;
-
     fn delay_bug(self, msg: impl ToString) -> Self::ErrorGuaranteed;
+    fn span_delayed_bug(self, span: Self::Span, msg: impl ToString) -> Self::ErrorGuaranteed;
 
     fn is_general_coroutine(self, coroutine_def_id: Self::CoroutineId) -> bool;
     fn coroutine_is_async(self, coroutine_def_id: Self::CoroutineId) -> bool;
@@ -466,19 +584,15 @@ pub trait Interner:
     fn mk_probe(self, probe: inspect::Probe<Self>) -> Self::Probe;
     fn evaluate_root_goal_for_proof_tree_raw(
         self,
-        canonical_goal: CanonicalInput<Self>,
+        canonical_goal: Self::CanonicalInput,
         root_depth: usize,
-    ) -> (QueryResult<Self>, Self::Probe);
-
-    fn emit_next_solver_overflow_fcw(self, predicate: Self::Predicate, span: Self::Span);
+    ) -> (QueryResult<Self>, Self::Probe, RequiredDepth);
 
     fn item_name(self, item_index: Self::DefId) -> Self::Symbol;
 
-    fn get_anon_re_bounds_lifetime(self, idx: usize, var_idx: usize) -> Option<Region<Self>>;
-
-    fn get_anon_re_canonical_bounds_lifetime(self, idx: usize) -> Option<Region<Self>>;
-
     fn get_re_static_lifetime(self) -> Region<Self>;
+
+    fn intern_re_var(self, rv: RegionVid) -> Region<Self>;
 
     fn intern_region(self, region_kind: RegionKind<Self>) -> Region<Self>;
 
@@ -489,6 +603,13 @@ pub trait Interner:
     ) -> Region<Self>;
 
     fn intern_canonical_bound(self, var: BoundVar) -> Region<Self>;
+
+    fn intern_valtree(self, valtree_kind: ValTreeKind<Self>) -> Self::ValTree;
+
+    type CanonicalInput: Copy + Debug + Hash + Eq + Deref<Target = CanonicalInputData<Self>>;
+    fn mk_canonical_input(self, data: CanonicalInputData<Self>) -> Self::CanonicalInput;
+
+    fn const_zst(self) -> Self::ValTree;
 }
 
 macro_rules! declare_lift_into {
@@ -513,7 +634,6 @@ macro_rules! declare_lift_into {
 
 declare_lift_into! {
     BoundVarKinds,
-    Const,
     DefId,
     EarlyParamRegion,
     ErrorGuaranteed,
@@ -523,8 +643,9 @@ declare_lift_into! {
     GenericArgs,
     InherentAssocConstId,
     InherentAssocTyId,
+    InternedConstKind,
+    InternedPredicateKind,
     InternedRegionKind,
-    LateParamRegion,
     OpaqueTyId,
     ParamEnv,
     PatList,
@@ -602,15 +723,7 @@ impl<T, R> CollectAndApply<T, R> for T {
             return f(&[t0, t1, t2, t3, t4, t5]);
         };
 
-        let Some(t7) = iter.next() else {
-            return f(&[t0, t1, t2, t3, t4, t5, t6]);
-        };
-
-        let Some(t8) = iter.next() else {
-            return f(&[t0, t1, t2, t3, t4, t5, t6, t7]);
-        };
-
-        f(&[t0, t1, t2, t3, t4, t5, t6, t7, t8].into_iter().chain(iter).collect::<Vec<_>>())
+        f(&[t0, t1, t2, t3, t4, t5, t6].into_iter().chain(iter).collect::<Vec<_>>())
     }
 }
 
@@ -663,17 +776,7 @@ impl<T, R, E> CollectAndApply<T, R> for Result<T, E> {
         };
         let t6 = t6?;
 
-        let Some(t7) = iter.next() else {
-            return Ok(f(&[t0, t1, t2, t3, t4, t5, t6]));
-        };
-        let t7 = t7?;
-
-        let Some(t8) = iter.next() else {
-            return Ok(f(&[t0, t1, t2, t3, t4, t5, t6, t7]));
-        };
-        let t8 = t8?;
-
-        Ok(f(&[Ok(t0), Ok(t1), Ok(t2), Ok(t3), Ok(t4), Ok(t5), Ok(t6), Ok(t7), Ok(t8)]
+        Ok(f(&[Ok(t0), Ok(t1), Ok(t2), Ok(t3), Ok(t4), Ok(t5), Ok(t6)]
             .into_iter()
             .chain(iter)
             .collect::<Result<Vec<_>, _>>()?))
@@ -681,8 +784,8 @@ impl<T, R, E> CollectAndApply<T, R> for Result<T, E> {
 }
 
 impl<I: Interner> search_graph::Cx for I {
-    type Input = CanonicalInput<I>;
-    type Result = (QueryResult<I>, AccessedOpaques<I>);
+    type Input = I::CanonicalInput;
+    type Result = (QueryResult<I>, AccessedOpaques);
     type AmbiguityKind = Certainty;
 
     type DepNodeIndex = I::DepNodeIndex;
@@ -706,4 +809,9 @@ impl<I: Interner> search_graph::Cx for I {
     fn assert_evaluation_is_concurrent(&self) {
         self.assert_evaluation_is_concurrent()
     }
+}
+
+pub enum IncludeSizedImplicitBounds {
+    Yes,
+    No,
 }

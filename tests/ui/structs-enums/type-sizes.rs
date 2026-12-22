@@ -3,7 +3,6 @@
 
 #![allow(non_camel_case_types)]
 #![allow(dead_code)]
-#![feature(never_type)]
 #![feature(pointer_is_aligned_to)]
 #![feature(rustc_attrs)]
 
@@ -354,3 +353,7 @@ pub fn main() {
     let v = ReorderEndNiche { a: EndNiche8([0; 7], false), b: MiddleNiche4(0, 0, false, 0) };
     assert!(ptr::from_ref(&v.a).addr() > ptr::from_ref(&v.b).addr());
 }
+
+//@ reference: layout.primitive.size
+//@ reference: layout.repr.rust.enum-empty-zst
+//@ reference: layout.repr.rust.enum-struct-like-zst

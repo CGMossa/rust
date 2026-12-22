@@ -2,12 +2,12 @@ use clippy_utils::diagnostics::span_lint_and_then;
 use clippy_utils::source::snippet;
 use clippy_utils::sym;
 use rustc_ast::ast::{Fn, FnRetTy, GenericParam, GenericParamKind};
-use rustc_ast::visit::{FnCtxt, FnKind};
-use rustc_ast::{HasAttrs as _, NodeId};
+use rustc_ast::visit::{BoundKind, FnCtxt, FnKind, Visitor, walk_ty};
+use rustc_ast::{HasAttrs as _, NodeId, Ty, TyKind};
 use rustc_errors::Applicability;
-use rustc_lint::{EarlyContext, EarlyLintPass, LintContext};
-use rustc_session::impl_lint_pass;
+use rustc_lint::{EarlyContext, EarlyLintPass, LintContext as _, impl_lint_pass};
 use rustc_span::Span;
+use std::ops::ControlFlow;
 
 declare_clippy_lint! {
     /// ### What it does
@@ -20,7 +20,7 @@ declare_clippy_lint! {
     /// Avoid complex inline bounds, which could make a function declaration more difficult to read.
     ///
     /// ### Known limitations
-    /// Only lints functions and method declararions. Bounds on structs, enums,
+    /// Only lints functions and method declarations. Bounds on structs, enums,
     /// and impl blocks are not yet covered.
     ///
     /// ### Example
@@ -91,7 +91,9 @@ fn lint_fn(cx: &EarlyContext<'_>, f: &Fn) {
         .params
         .iter()
         .filter(|param| {
-            !param.bounds.is_empty() && matches!(param.kind, GenericParamKind::Lifetime | GenericParamKind::Type { .. })
+            !param.bounds.is_empty()
+                && matches!(param.kind, GenericParamKind::Lifetime | GenericParamKind::Type { .. })
+                && !has_impl_trait(param)
         })
         .collect();
     if offenders.is_empty() {
@@ -161,4 +163,27 @@ fn build_predicate_text(cx: &EarlyContext<'_>, param: &GenericParam) -> String {
     let rhs = snippet(cx, bounds_span, "..");
 
     format!("{lhs}: {rhs}")
+}
+
+// `impl Trait` not allowed in `where` clauses, params with those bounds can't be moved
+fn has_impl_trait(param: &GenericParam) -> bool {
+    struct Finder;
+
+    impl<'ast> Visitor<'ast> for Finder {
+        type Result = ControlFlow<()>;
+
+        fn visit_ty(&mut self, ty: &'ast Ty) -> Self::Result {
+            if let TyKind::ImplTrait(..) = ty.kind {
+                return ControlFlow::Break(());
+            }
+            // walk into nested types to look for things like `Vec<impl Trait>`
+            walk_ty(self, ty)
+        }
+    }
+
+    // look for things like `T: Iterator<Item = impl Debug>`
+    param
+        .bounds
+        .iter()
+        .any(|b| Finder.visit_param_bound(b, BoundKind::Bound).is_break())
 }

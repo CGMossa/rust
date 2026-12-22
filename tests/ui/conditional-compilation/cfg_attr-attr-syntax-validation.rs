@@ -46,7 +46,15 @@ struct S12;
 //~| WARN previously accepted
 struct S13;
 
+#[cfg_attr(true, cfg_attr(true, 3))] //~ ERROR expected identifier, found `3`
+struct S14;
+
 #[cfg_attr(true, inline())] //~ ERROR malformed `inline` attribute input
 fn f1() {}
 
 fn main() {}
+
+//@ reference: cfg.cfg_attr.syntax
+//@ reference: cfg.option-key-value
+//@ reference: cfg.option-name
+//@ reference: cfg.syntax

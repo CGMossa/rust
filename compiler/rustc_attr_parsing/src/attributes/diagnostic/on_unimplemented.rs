@@ -1,5 +1,5 @@
+use rustc_attr_ir::diagnostic::Directive;
 use rustc_feature::AttributeStability;
-use rustc_hir::attrs::diagnostic::Directive;
 
 use crate::attributes::diagnostic::*;
 use crate::attributes::prelude::*;
@@ -45,10 +45,9 @@ impl AttributeParser for OnUnimplementedParser {
             },
         ),
     ];
-    const ALLOWED_TARGETS: AllowedTargets<'_> =
-        AllowedTargets::AllowListWarnRest(&[Allow(Target::Trait)]);
+    const ALLOWED_TARGETS: AllowedTargets<'_> = AllowedTargets::AllowList(&[Allow(Target::Trait)]);
 
-    fn finalize(self, _cx: &FinalizeContext<'_, '_>) -> Option<AttributeKind> {
+    fn finalize(self, _cx: &mut FinalizeContext<'_, '_>) -> Option<AttributeKind> {
         if let Some(_span) = self.span {
             Some(AttributeKind::OnUnimplemented {
                 directive: self.directive.map(|d| Box::new(d.1)),

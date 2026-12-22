@@ -5,6 +5,8 @@ use std::{fs, io};
 
 use rustc_abi::Size;
 use rustc_ast::InlineAsmTemplatePiece;
+use rustc_hir::Constness;
+use rustc_span::bug;
 use tracing::trace;
 use ty::print::PrettyPrinter;
 
@@ -23,7 +25,7 @@ pub(crate) const ALIGN: usize = 40;
 
 /// An indication of where we are in the control flow graph. Used for printing
 /// extra information in `dump_mir`
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PassWhere {
     /// We have not started dumping the control flow graph, but we are about to.
     BeforeCFG,
@@ -329,7 +331,13 @@ pub fn write_mir_pretty<'tcx>(tcx: TyCtxt<'tcx>, w: &mut dyn io::Write) -> io::R
         }
 
         let render_body = |w: &mut dyn io::Write, body| -> io::Result<()> {
-            writer.write_mir_fn(body, w)?;
+            if let Some(mut extra_data) = tcx.mir_pretty_extra_data(body) {
+                let mut writer = MirWriter::new(tcx);
+                writer.extra_data = &mut *extra_data;
+                writer.write_mir_fn(body, w)?;
+            } else {
+                writer.write_mir_fn(body, w)?;
+            }
 
             for body in tcx.promoted_mir(def_id) {
                 writeln!(w)?;
@@ -340,12 +348,18 @@ pub fn write_mir_pretty<'tcx>(tcx: TyCtxt<'tcx>, w: &mut dyn io::Write) -> io::R
 
         // For `const fn` we want to render both the optimized MIR and the MIR for ctfe.
         if tcx.is_const_fn(def_id) {
-            render_body(w, tcx.optimized_mir(def_id))?;
-            writeln!(w)?;
-            writeln!(w, "// MIR FOR CTFE")?;
-            // Do not use `render_body`, as that would render the promoteds again, but these
-            // are shared between mir_for_ctfe and optimized_mir
-            writer.write_mir_fn(tcx.mir_for_ctfe(def_id), w)?;
+            // In case where comptime const fn, should only render the MIR for ctfe,
+            // since comptime functions cannot have their MIR optimized
+            if matches!(tcx.constness(def_id), Constness::Const { always: true }) {
+                render_body(w, tcx.mir_for_ctfe(def_id))?;
+            } else {
+                render_body(w, tcx.optimized_mir(def_id))?;
+                writeln!(w)?;
+                writeln!(w, "// MIR FOR CTFE")?;
+                // Do not use `render_body`, as that would render the promoteds again, but these
+                // are shared between mir_for_ctfe and optimized_mir
+                writer.write_mir_fn(tcx.mir_for_ctfe(def_id), w)?;
+            }
         } else {
             if let Some((val, ty)) = tcx.trivial_const(def_id) {
                 ty::print::with_forced_impl_filename_line! {
@@ -559,8 +573,9 @@ fn write_coroutine_layout<'tcx>(
     w: &mut dyn io::Write,
     options: PrettyPrintMirOptions,
 ) -> io::Result<()> {
-    let CoroutineLayout { field_tys, variant_fields, variant_source_info, storage_conflicts } =
-        layout;
+    let CoroutineLayout {
+        field_tys, variant_fields, variant_source_info, storage_conflicts, ..
+    } = layout;
 
     writeln!(w, "{INDENT}coroutine layout {{")?;
 
@@ -623,45 +638,18 @@ fn write_mir_intro<'tcx>(
     // Add an empty line before the first block is printed.
     writeln!(w)?;
 
-    if let Some(coverage_info_hi) = &body.coverage_info_hi {
-        write_coverage_info_hi(coverage_info_hi, w)?;
-    }
-    if let Some(function_coverage_info) = &body.function_coverage_info {
-        write_function_coverage_info(function_coverage_info, w)?;
+    if let Some(mir_info) = &body.coverage_mir_info {
+        write_coverage_mir_info(mir_info, w)?;
     }
 
     Ok(())
 }
 
-fn write_coverage_info_hi(
-    coverage_info_hi: &coverage::CoverageInfoHi,
+fn write_coverage_mir_info(
+    mir_info: &coverage::CoverageMirInfo,
     w: &mut dyn io::Write,
 ) -> io::Result<()> {
-    let coverage::CoverageInfoHi { num_block_markers: _, branch_spans } = coverage_info_hi;
-
-    // Only add an extra trailing newline if we printed at least one thing.
-    let mut did_print = false;
-
-    for coverage::BranchSpan { span, true_marker, false_marker } in branch_spans {
-        writeln!(
-            w,
-            "{INDENT}coverage branch {{ true: {true_marker:?}, false: {false_marker:?} }} => {span:?}",
-        )?;
-        did_print = true;
-    }
-
-    if did_print {
-        writeln!(w)?;
-    }
-
-    Ok(())
-}
-
-fn write_function_coverage_info(
-    function_coverage_info: &coverage::FunctionCoverageInfo,
-    w: &mut dyn io::Write,
-) -> io::Result<()> {
-    let coverage::FunctionCoverageInfo { mappings, .. } = function_coverage_info;
+    let coverage::CoverageMirInfo { mappings, .. } = mir_info;
 
     for coverage::Mapping { kind, span } in mappings {
         writeln!(w, "{INDENT}coverage {kind:?} => {span:?};")?;
@@ -685,7 +673,7 @@ fn write_mir_sig(tcx: TyCtxt<'_>, body: &Body<'_>, w: &mut dyn io::Write) -> io:
     };
     match (kind, body.source.promoted) {
         (_, Some(_)) => write!(w, "const ")?, // promoteds are the closest to consts
-        (DefKind::Const { .. } | DefKind::AssocConst { .. }, _) => write!(w, "const ")?,
+        (DefKind::Const | DefKind::AssocConst, _) => write!(w, "const ")?,
         (DefKind::Static { safety: _, mutability: hir::Mutability::Not, nested: false }, _) => {
             write!(w, "static ")?
         }
@@ -778,7 +766,7 @@ impl<'a, 'tcx> MirWriter<'a, 'tcx> {
         writeln!(w, "{INDENT}{block:?}{cleanup_text}: {{")?;
 
         // List of statements in the middle.
-        let mut current_location = Location { block, statement_index: 0 };
+        let mut current_location = block.start_location();
         for statement in &data.statements {
             (self.extra_data)(PassWhere::BeforeLocation(current_location), w)?;
 
@@ -822,32 +810,30 @@ impl<'a, 'tcx> MirWriter<'a, 'tcx> {
 
         // Terminator at the bottom.
         (self.extra_data)(PassWhere::BeforeLocation(current_location), w)?;
-        if data.terminator.is_some() {
-            let indented_terminator = format!("{0}{0}{1:?};", INDENT, data.terminator().kind);
-            if self.options.include_extra_comments {
-                writeln!(
-                    w,
-                    "{:A$} // {}{}",
-                    indented_terminator,
-                    if self.tcx.sess.verbose_internals() {
-                        format!("{current_location:?}: ")
-                    } else {
-                        String::new()
-                    },
-                    comment(self.tcx, data.terminator().source_info),
-                    A = ALIGN,
-                )?;
-            } else {
-                writeln!(w, "{indented_terminator}")?;
-            }
-
-            write_extra(
-                self.tcx,
+        let indented_terminator = format!("{0}{0}{1:?};", INDENT, data.terminator.kind);
+        if self.options.include_extra_comments {
+            writeln!(
                 w,
-                &|visitor| visitor.visit_terminator(data.terminator(), current_location),
-                self.options,
+                "{:A$} // {}{}",
+                indented_terminator,
+                if self.tcx.sess.verbose_internals() {
+                    format!("{current_location:?}: ")
+                } else {
+                    String::new()
+                },
+                comment(self.tcx, data.terminator.source_info),
+                A = ALIGN,
             )?;
+        } else {
+            writeln!(w, "{indented_terminator}")?;
         }
+
+        write_extra(
+            self.tcx,
+            w,
+            &|visitor| visitor.visit_terminator(&data.terminator, current_location),
+            self.options,
+        )?;
 
         (self.extra_data)(PassWhere::AfterLocation(current_location), w)?;
         (self.extra_data)(PassWhere::AfterTerminator(block), w)?;
@@ -864,6 +850,7 @@ impl Debug for StatementKind<'_> {
             FakeRead((ref cause, ref place)) => {
                 write!(fmt, "FakeRead({cause:?}, {place:?})")
             }
+            StorageAlloc(ref local) => write!(fmt, "StorageAlloc({local:?})"),
             StorageLive(ref place) => write!(fmt, "StorageLive({place:?})"),
             StorageDead(ref place) => write!(fmt, "StorageDead({place:?})"),
             SetDiscriminant { ref place, variant_index } => {
@@ -1249,13 +1236,11 @@ impl<'tcx> Debug for Rvalue<'tcx> {
                         };
                         let mut struct_fmt = fmt.debug_struct(&name);
 
-                        // FIXME(project-rfc-2229#48): This should be a list of capture names/places
-                        if let Some(def_id) = def_id.as_local()
-                            && let Some(upvars) = tcx.upvars_mentioned(def_id)
-                        {
-                            for (&var_id, place) in iter::zip(upvars.keys(), places) {
-                                let var_name = tcx.hir_name(var_id);
-                                struct_fmt.field(var_name.as_str(), place);
+                        if let Some(def_id) = def_id.as_local() {
+                            let captures = tcx.closure_captures(def_id);
+                            assert_eq!(captures.len(), places.len());
+                            for (&capture, place) in iter::zip(captures, places) {
+                                struct_fmt.field(capture.to_symbol().as_str(), place);
                             }
                         } else {
                             for (index, place) in places.iter().enumerate() {
@@ -1270,13 +1255,11 @@ impl<'tcx> Debug for Rvalue<'tcx> {
                         let name = format!("{{coroutine@{:?}}}", tcx.def_span(def_id));
                         let mut struct_fmt = fmt.debug_struct(&name);
 
-                        // FIXME(project-rfc-2229#48): This should be a list of capture names/places
-                        if let Some(def_id) = def_id.as_local()
-                            && let Some(upvars) = tcx.upvars_mentioned(def_id)
-                        {
-                            for (&var_id, place) in iter::zip(upvars.keys(), places) {
-                                let var_name = tcx.hir_name(var_id);
-                                struct_fmt.field(var_name.as_str(), place);
+                        if let Some(def_id) = def_id.as_local() {
+                            let captures = tcx.closure_captures(def_id);
+                            assert_eq!(captures.len(), places.len());
+                            for (&capture, place) in iter::zip(captures, places) {
+                                struct_fmt.field(capture.to_symbol().as_str(), place);
                             }
                         } else {
                             for (index, place) in places.iter().enumerate() {
@@ -1364,6 +1347,16 @@ fn pre_fmt_projection(projection: &[PlaceElem<'_>], fmt: &mut Formatter<'_>) -> 
             ProjectionElem::UnwrapUnsafeBinder(_) => {
                 write!(fmt, "unwrap_binder!(")?;
             }
+            ProjectionElem::PhantomDeref => {
+                write!(fmt, "reborrow!(")?;
+            }
+            ProjectionElem::Wrap(kind) => match kind {
+                PlaceWrapperTy::MaybeDangling => write!(fmt, "maybe_dangling!(")?,
+            },
+
+            ProjectionElem::View(_) => {
+                write!(fmt, "view!(")?;
+            }
         }
     }
 
@@ -1382,7 +1375,7 @@ fn post_fmt_projection(projection: &[PlaceElem<'_>], fmt: &mut Formatter<'_>) ->
             ProjectionElem::Downcast(None, index) => {
                 write!(fmt, " as variant#{index:?})")?;
             }
-            ProjectionElem::Deref => {
+            ProjectionElem::Deref | ProjectionElem::PhantomDeref => {
                 write!(fmt, ")")?;
             }
             ProjectionElem::Field(field, ty) => {
@@ -1411,6 +1404,14 @@ fn post_fmt_projection(projection: &[PlaceElem<'_>], fmt: &mut Formatter<'_>) ->
             }
             ProjectionElem::UnwrapUnsafeBinder(ty) => {
                 write!(fmt, "; {ty})")?;
+            }
+            ProjectionElem::Wrap(_) => {
+                write!(fmt, ")")?;
+            }
+            ProjectionElem::View(fields) => {
+                with_no_trimmed_paths! {
+                    write!(fmt, ".{{ {fields:?} }}")
+                }?;
             }
         }
     }
@@ -1451,7 +1452,7 @@ impl<'tcx> ExtraComments<'tcx> {
 }
 
 fn use_verbose(ty: Ty<'_>, fn_def: bool) -> bool {
-    match *ty.kind() {
+    match ty.kind() {
         ty::Int(_) | ty::Uint(_) | ty::Bool | ty::Char | ty::Float(_) => false,
         // Unit type
         ty::Tuple(g_args) if g_args.is_empty() => false,
@@ -1494,7 +1495,8 @@ impl<'tcx> Visitor<'tcx> for ExtraComments<'tcx> {
                     ty::ConstKind::Alias(_, alias_const) => {
                         let kind = match alias_const.kind {
                             ty::AliasConstKind::Projection { def_id }
-                            | ty::AliasConstKind::Inherent { def_id }
+                            | ty::AliasConstKind::InherentSelf { def_id }
+                            | ty::AliasConstKind::InherentImpl { def_id }
                             | ty::AliasConstKind::Free { def_id }
                             | ty::AliasConstKind::Anon { def_id } => self.tcx.def_path_str(def_id),
                         };
@@ -1942,14 +1944,14 @@ fn pretty_print_const_value_tcx<'tcx>(
         }
         (_, ty::Ref(_, inner_ty, _))
             if let ty::Slice(t) = inner_ty.kind()
-                && *t == u8_type =>
+                && t == u8_type =>
         {
             if let Some(data) = ct.try_get_slice_bytes_for_diagnostics(tcx) {
                 pretty_print_byte_str(fmt, data)?;
                 return Ok(());
             }
         }
-        (ConstValue::Indirect { alloc_id, offset }, ty::Array(t, n)) if *t == u8_type => {
+        (ConstValue::Indirect { alloc_id, offset }, ty::Array(t, n)) if t == u8_type => {
             let n = n.try_to_target_usize(tcx).unwrap();
             let alloc = tcx.global_alloc(alloc_id).unwrap_memory();
             // cast is ok because we already checked for pointer size (32 or 64 bit) above
@@ -1970,7 +1972,7 @@ fn pretty_print_const_value_tcx<'tcx>(
         (_, ty::Array(..) | ty::Tuple(..) | ty::Adt(..)) if !ty.has_non_region_param() => {
             if let Some(contents) = tcx.try_destructure_mir_constant_for_user_output(ct, ty) {
                 let fields: Vec<(ConstValue, Ty<'_>)> = contents.fields.to_vec();
-                match *ty.kind() {
+                match ty.kind() {
                     ty::Array(..) => {
                         fmt.write_str("[")?;
                         comma_sep(tcx, fmt, fields)?;
@@ -2035,7 +2037,7 @@ fn pretty_print_const_value_tcx<'tcx>(
         (ConstValue::ZeroSized, ty::FnDef(d, s)) => {
             let mut p = FmtPrinter::new(tcx, Namespace::ValueNS);
             p.print_alloc_ids = true;
-            p.pretty_print_value_path(*d, s.no_bound_vars().unwrap())?;
+            p.pretty_print_value_path(d, s.no_bound_vars().unwrap())?;
             fmt.write_str(&p.into_buffer())?;
             return Ok(());
         }

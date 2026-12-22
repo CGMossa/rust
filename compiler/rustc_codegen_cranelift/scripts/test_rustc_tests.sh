@@ -53,12 +53,15 @@ rm tests/ui/c-variadic/roundtrip.rs
 
 # inline assembly features
 rm tests/ui/asm/global-asm-mono-sym-fn.rs # same
-rm tests/ui/asm/naked-asm-mono-sym-fn.rs # same
+rm tests/ui/asm/naked-functions/mono-sym-fn.rs # same
+rm tests/ui/asm/x86_64/const-operand-vtable.rs # same
+rm tests/ui/asm/x86_64/issue-96797.rs # same
 rm tests/ui/asm/x86_64/goto.rs # inline asm labels not supported
 rm tests/ui/asm/label-operand.rs # same
 rm tests/ui/asm/may_unwind.rs # asm unwinding not supported
 rm tests/ui/asm/aarch64/may_unwind.rs # same
 rm tests/ui/asm/x86_64/may_unwind.rs # same
+rm tests/ui/never_type/diverging-inline-asm-input-place-copy.rs # same
 
 # misc unimplemented things
 rm tests/ui/target-feature/missing-plusminus.rs # error not implemented
@@ -72,6 +75,7 @@ rm -r tests/ui/explicit-tail-calls # tail calls
 rm -r tests/run-make/pointer-auth-link-with-c # pointer auth
 rm -r tests/ui/eii # EII not yet implemented
 rm -r tests/run-make/forced-unwind-terminate-pof # forced unwinding doesn't take precedence
+rm -r tests/run-make/complex-abi # unsupported type
 
 # requires LTO
 rm -r tests/ui/lto
@@ -87,6 +91,7 @@ rm -r tests/run-make/reachable-extern-fn-available-lto
 rm -r tests/run-make/no-builtins-linker-plugin-lto
 rm -r tests/run-make/fat-then-thin-lto
 rm -r tests/run-make/cross-lang-lto-upstream-rlibs
+rm -r tests/run-make/fat-lto-module-summary
 
 # coverage instrumentation
 rm tests/ui/consts/precise-drop-with-coverage.rs
@@ -115,6 +120,7 @@ rm tests/ui/codegen/remark-flag-functionality.rs # same
 rm -r tests/run-make/print-to-output # requires --print relocation-models
 rm tests/ui/abi/rust-preserve-none-cc.rs # extern "rust-preserve-none" is LLVM specific
 rm tests/ui/abi/rust-tail-cc.rs # extern "rust-tail" is LLVM specific
+rm tests/ui/target-feature/missing-plusminus-llvm.rs # error implemented in cg_llvm
 
 # requires asm, llvm-ir and/or llvm-bc emit support
 # =============================================
@@ -136,6 +142,7 @@ rm -r tests/run-make/panic-impl-transitive
 rm tests/ui/debuginfo/debuginfo-emit-llvm-ir-and-split-debuginfo.rs
 rm tests/ui/statics/issue-91050-1.rs
 rm tests/ui/statics/issue-91050-2.rs
+rm -r tests/run-make/locate-panic-runtime
 
 # giving different but possibly correct results
 # =============================================
@@ -155,23 +162,24 @@ rm -r tests/run-make/strip # same
 rm -r tests/run-make-cargo/compiler-builtins # Expects lib/rustlib/src/rust to contains the standard library source
 rm -r tests/run-make-cargo/panic-immediate-abort-works # same
 rm -r tests/run-make-cargo/panic-immediate-abort-codegen # same
-rm -r tests/run-make/missing-unstable-trait-bound # This disables support for unstable features, but running cg_clif needs some unstable features
-rm -r tests/run-make/const-trait-stable-toolchain # same
-rm -r tests/run-make/print-request-help-stable-unstable # same
-rm -r tests/run-make/issue-149402-suggest-unresolve # same
-rm -r tests/run-make/const-destruct-stable-toolchain # same
+rm -r tests/run-make-cargo/panic-strategies # same
+rm tests/ui/target-feature/unstable-target-feature-on-nightly.rs
 rm -r tests/run-make/incr-add-rust-src-component
 rm tests/ui/errors/remap-path-prefix-sysroot.rs # different sysroot source path
 rm -r tests/run-make/export # something about rustc version mismatches
 rm tests/ui/compiletest-self-test/compile-flags-incremental.rs # needs compiletest compiled with panic=unwind
 rm tests/ui/extern/extern-types-field-offset.rs # expects /rustc/<hash> rather than /rustc/FAKE_PREFIX
 rm tests/ui/process/println-with-broken-pipe.rs # same
+rm -r tests/run-make/unspecified-edition # warning suppressed when extra args are passed to rustc
 
 # genuine bugs
 # ============
 rm -r tests/run-make/extern-fn-explicit-align # argument alignment not yet supported
 rm -r tests/run-make/panic-abort-eh_frame # .eh_frame emitted with panic=abort
 rm -r tests/run-make/used-proc-macro # doesn't work on arm64 for some reason
+rm tests/ui/async-await/async-drop/async-drop-async-gen-return-pending.rs # rustc side fnsig issue
+rm -r tests/run-make/no-alloc-shim # undefined reference to nearbyint
+rm -r tests/run-make/remap-path-prefix-doctest-panic # wrong path remapping
 
 # bugs in the test suite
 # ======================
@@ -181,6 +189,7 @@ rm tests/incremental/extern_static/issue-49153.rs # assumes reference to undefin
 rm tests/ui/linkage-attr/raw-dylib/elf/glibc-x86_64.rs # implicitly depends on libcore getting optimized away to avoid symbol refs
 rm tests/ui/thread-local/thread-local-issue-37508.rs # incorrect rust_eh_personality signature
 rm -r tests/run-make/staticlib-hide-internal-symbols # missing needs-unwind
+rm tests/ui/impl-trait/in-trait/method-compatability-via-leakage-cycle.rs # different output with panic=abort
 rm -r tests/run-make/staticlib-rename-internal-symbols # needs files from staticlib-hide-internal-symbols
 
 rm tests/ui/intrinsics/panic-uninitialized-zeroed.rs # really slow with unoptimized libstd
@@ -200,7 +209,7 @@ index 073116933bd..c3e4578204d 100644
 -            .env("RUSTC_BOOTSTRAP", "-1")
              .arg("-o")
              .arg(&recipe_bin)
-             // Specify library search paths for \`run_make_support\`.
+             .arg(format!("@{deps_argfile_path}"))
 EOF
 
 echo "[TEST] rustc test suite"

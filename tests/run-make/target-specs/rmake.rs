@@ -5,6 +5,7 @@
 // using them correctly, or fails with the right error message when using them improperly.
 // See https://github.com/rust-lang/rust/pull/16156
 //@ needs-llvm-components: x86
+//@ ignore-backends: gcc
 
 use run_make_support::{diff, rfs, rustc};
 
@@ -95,5 +96,43 @@ fn main() {
         .crate_type("lib")
         .arg("-Ctarget-cpu=generic")
         .run();
-    rustc().arg("-Zunstable-options").target("require-explicit-cpu").print("target-cpus").run();
+    rustc()
+        .arg("-Zunstable-options")
+        .target("require-explicit-cpu")
+        .print("target-cpus")
+        .run()
+        .assert_stdout_not_contains("default target CPU");
+    rustc()
+        .arg("-Zunstable-options")
+        .input("foo.rs")
+        .crate_type("lib")
+        .target("std-crates-parsing-pass.json")
+        .run();
+    rustc()
+        .arg("-Zunstable-options")
+        .input("foo.rs")
+        .crate_type("lib")
+        .target("std-crates-parsing-error.json")
+        .run_fail()
+        .assert_stderr_contains(
+            "invalid standard library support: 'cor'. \
+            allowed values: 'core', 'alloc', 'std'",
+        );
+    rustc()
+        .arg("-Zunstable-options")
+        .input("foo.rs")
+        .crate_type("lib")
+        .target("std-crates-default-exceed.json")
+        .run_fail()
+        .assert_stderr_contains(
+            "`standard_library_support.default` can only be set to a \
+            value which is a subset of `supported`",
+        );
+    rustc()
+        .arg("-Zunstable-options")
+        .input("foo.rs")
+        .crate_type("lib")
+        .target("std-crates-consistency.json")
+        .run_fail()
+        .assert_stderr_contains("Invalid combination of supported standard library crates");
 }

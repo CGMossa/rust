@@ -9,12 +9,12 @@
 use rustc_data_structures::graph::dominators::Dominators;
 use rustc_index::bit_set::DenseBitSet;
 use rustc_index::{IndexSlice, IndexVec};
-use rustc_middle::bug;
 use rustc_middle::middle::resolve_bound_vars::Set1;
 use rustc_middle::mir::visit::*;
 use rustc_middle::mir::*;
 use rustc_middle::ty::{self, TyCtxt};
 use rustc_mir_dataflow::Analysis;
+use rustc_span::bug;
 use tracing::{debug, instrument, trace};
 
 pub(super) struct SsaLocals {
@@ -161,11 +161,13 @@ impl SsaLocals {
     ///   _d => _a // transitively through _c
     ///
     /// Exception: we do not see through the return place, as it cannot be instantiated.
+    #[inline]
     pub(super) fn copy_classes(&self) -> &IndexSlice<Local, Local> {
         &self.copy_classes
     }
 
     /// Set of SSA locals that are immutably borrowed.
+    #[inline]
     pub(super) fn borrowed_locals(&self) -> &DenseBitSet<Local> {
         &self.borrowed_locals
     }
@@ -260,7 +262,7 @@ impl<'tcx> Visitor<'tcx> for SsaVisitor<'_, 'tcx> {
             PlaceContext::MutatingUse(MutatingUseContext::Call) => {
                 let call = loc.block;
                 let TerminatorKind::Call { target, .. } =
-                    self.body.basic_blocks[call].terminator().kind
+                    self.body.basic_blocks[call].terminator.kind
                 else {
                     bug!()
                 };

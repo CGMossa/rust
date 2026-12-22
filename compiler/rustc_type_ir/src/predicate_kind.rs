@@ -5,7 +5,7 @@ use derive_where::derive_where;
 use rustc_macros::{Decodable_NoContext, Encodable_NoContext, StableHash_NoContext};
 use rustc_type_ir_macros::{GenericTypeVisitable, TypeFoldable_Generic, TypeVisitable_Generic};
 
-use crate::{self as ty, Interner, Region};
+use crate::{self as ty, Const, Interner, Region};
 
 /// A clause is something that can appear in where bounds or be inferred
 /// by implied bounds.
@@ -19,7 +19,7 @@ pub enum ClauseKind<I: Interner> {
     /// Corresponds to `where Foo: Bar<A, B, C>`. `Foo` here would be
     /// the `Self` type of the trait reference and `A`, `B`, and `C`
     /// would be the type parameters.
-    Trait(ty::TraitPredicate<I>),
+    Trait(ty::TraitClause<I>),
 
     /// `where 'a: 'r`
     RegionOutlives(ty::OutlivesClause<I, Region<I>>),
@@ -28,24 +28,24 @@ pub enum ClauseKind<I: Interner> {
     TypeOutlives(ty::OutlivesClause<I, I::Ty>),
 
     /// `where <T as TraitRef>::Name == X`, approximately.
-    /// See the `ProjectionPredicate` struct for details.
-    Projection(ty::ProjectionPredicate<I>),
+    /// See the `ProjectionClause` struct for details.
+    Projection(ty::ProjectionClause<I>),
 
     /// Ensures that a const generic argument to a parameter `const N: u8`
     /// is of type `u8`.
-    ConstArgHasType(I::Const, I::Ty),
+    ConstArgHasType(Const<I>, I::Ty),
 
     /// No syntax: `T` well-formed.
     WellFormed(I::Term),
 
     /// Constant initializer must evaluate successfully.
-    ConstEvaluatable(I::Const),
+    ConstEvaluatable(Const<I>),
 
-    /// Enforces the constness of the predicate we're calling. Like a projection
+    /// Enforces the constness of the clause we're calling. Like a projection
     /// goal from a where clause, it's always going to be paired with a
     /// corresponding trait clause; this just enforces the *constness* of that
     /// implementation.
-    HostEffect(ty::HostEffectPredicate<I>),
+    HostEffect(ty::HostEffectClause<I>),
 
     /// Support marking impl as unstable.
     UnstableFeature(
@@ -53,6 +53,16 @@ pub enum ClauseKind<I: Interner> {
         #[type_visitable(ignore)]
         I::Symbol,
     ),
+
+    /// You never have to deal with this. It's an implementation detail of how ParamEnvs are stored.
+    /// It represents a couple of very simple, super common clauses as a bitset, and gets interned
+    /// as one. This variant is created behind the scenes, when constructing a ParamEnv, but when
+    /// iterating over a `ParamEnv` these are flattened out and reified into their corresponding
+    /// real clauses.
+    ///
+    /// There's some complexity surrounding these clauses in `TypeFoldable` and `TypeVisitable`,
+    /// to make sure that there these bitsets are also properly reified.
+    CompressedTrait(ty::CompressedTraitClause<I>),
 }
 
 impl<I: Interner> Eq for ClauseKind<I> {}
@@ -88,7 +98,7 @@ pub enum PredicateKind<I: Interner> {
     Coerce(ty::CoercePredicate<I>),
 
     /// Constants must be equal. The first component is the const that is expected.
-    ConstEquate(I::Const, I::Const),
+    ConstEquate(Const<I>, Const<I>),
 
     /// A marker predicate that is always ambiguous.
     /// Used for coherence to mark opaque types as possibly equal to each other but ambiguous.
@@ -100,9 +110,9 @@ pub enum PredicateKind<I: Interner> {
     /// be normalized in the current environment - this constrains `term` to be equal to
     /// the alias itself.
     ///
-    /// It is likely more useful to think of this as a function `normalizes_to(alias)`,
+    /// It is likely more useful to think of this as a function `select_assoc_candidate(alias)`,
     /// whose return value is written into `term`.
-    NormalizesTo(ty::NormalizesTo<I>),
+    SelectAssocCandidate(ty::SelectAssocCandidate<I>),
 }
 
 impl<I: Interner> Eq for PredicateKind<I> {}
@@ -123,6 +133,9 @@ impl<I: Interner> fmt::Debug for ClauseKind<I> {
             ClauseKind::UnstableFeature(feature_name) => {
                 write!(f, "UnstableFeature({feature_name:?})")
             }
+            ClauseKind::CompressedTrait(c) => {
+                write!(f, "CompressedTrait({c:?})")
+            }
         }
     }
 }
@@ -138,7 +151,7 @@ impl<I: Interner> fmt::Debug for PredicateKind<I> {
             }
             PredicateKind::ConstEquate(c1, c2) => write!(f, "ConstEquate({c1:?}, {c2:?})"),
             PredicateKind::Ambiguous => write!(f, "Ambiguous"),
-            PredicateKind::NormalizesTo(p) => p.fmt(f),
+            PredicateKind::SelectAssocCandidate(p) => p.fmt(f),
         }
     }
 }

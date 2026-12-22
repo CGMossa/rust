@@ -12,9 +12,9 @@ use std::iter;
 
 use rustc_index::{Idx, IndexVec};
 use rustc_middle::arena::ArenaAllocatable;
-use rustc_middle::bug;
 use rustc_middle::infer::canonical::{CanonicalVarKind, QueryRegionConstraint};
 use rustc_middle::ty::{self, BoundVar, GenericArg, GenericArgKind, Ty, TyCtxt, TypeFoldable};
+use rustc_span::bug;
 use tracing::{debug, instrument};
 
 use crate::infer::canonical::instantiate::{CanonicalExt, instantiate_value};
@@ -28,7 +28,9 @@ use crate::infer::{
     TypeOutlivesConstraint,
 };
 use crate::traits::query::NoSolution;
-use crate::traits::{ObligationCause, PredicateObligations, ScrubbedTraitError, TraitEngine};
+use crate::traits::{
+    ObligationCause, PredicateObligations, ScrubbedTraitError, TraitEngine, TraitErrors,
+};
 
 impl<'tcx> InferCtxt<'tcx> {
     /// This method is meant to be invoked as the final step of a canonical query
@@ -106,7 +108,7 @@ impl<'tcx> InferCtxt<'tcx> {
         };
 
         self.canonicalize_response(QueryResponse {
-            var_values: inference_vars,
+            var_values: inference_vars.var_values,
             region_constraints: QueryRegionConstraints::default(),
             certainty: Certainty::Proven, // Ambiguities are OK!
             opaque_types,
@@ -129,24 +131,31 @@ impl<'tcx> InferCtxt<'tcx> {
         // Select everything, returning errors.
         let errors = fulfill_cx.evaluate_obligations_error_on_ambiguity(self);
 
-        // True error!
-        if errors.iter().any(|e| e.is_true_error()) {
-            return Err(NoSolution);
-        }
+        let certainty = match errors {
+            TraitErrors::HasErrors(errors) => {
+                if errors.iter().any(|e| e.is_true_error()) {
+                    // True error!
+                    return Err(NoSolution);
+                } else {
+                    Certainty::Ambiguous
+                }
+            }
+            TraitErrors::NoErrors => Certainty::Proven,
+        };
 
-        let region_obligations = self.take_registered_region_obligations();
+        let type_outlives_constraints = self.take_registered_type_outlives_constraints();
         let region_assumptions = self.take_registered_region_assumptions();
-        debug!(?region_obligations);
+        debug!(?type_outlives_constraints);
+        let solver_constraints = self.take_solver_region_constraints();
         let region_constraints = self.with_region_constraints(|region_constraints| {
             make_query_region_constraints(
-                region_obligations,
+                type_outlives_constraints,
                 region_constraints,
                 region_assumptions,
+                solver_constraints,
             )
         });
         debug!(?region_constraints);
-
-        let certainty = if errors.is_empty() { Certainty::Proven } else { Certainty::Ambiguous };
 
         let opaque_types = self
             .inner
@@ -157,7 +166,7 @@ impl<'tcx> InferCtxt<'tcx> {
             .collect();
 
         Ok(QueryResponse {
-            var_values: inference_vars,
+            var_values: inference_vars.var_values,
             region_constraints,
             certainty,
             value: answer,
@@ -188,9 +197,9 @@ impl<'tcx> InferCtxt<'tcx> {
         let InferOk { value: result_args, obligations } =
             self.query_response_instantiation(cause, param_env, original_values, query_response)?;
 
-        for QueryRegionConstraint { constraint, visible_for_leak_check: vis, .. } in
-            &query_response.value.region_constraints.constraints
-        {
+        let QueryRegionConstraints { constraints, assumptions, solver_constraints } =
+            &query_response.value.region_constraints;
+        for QueryRegionConstraint { constraint, visible_for_leak_check: vis, .. } in constraints {
             let constraint = instantiate_value(self.tcx, &result_args, *constraint);
             match constraint {
                 ty::RegionConstraint::Outlives(clause) => {
@@ -202,9 +211,19 @@ impl<'tcx> InferCtxt<'tcx> {
             }
         }
 
-        for assumption in &query_response.value.region_constraints.assumptions {
+        for assumption in assumptions {
             let assumption = instantiate_value(self.tcx, &result_args, *assumption);
             self.register_region_assumption(assumption);
+        }
+
+        if let Some(solver_constraints) = solver_constraints {
+            let constraint =
+                instantiate_value(self.tcx, &result_args, (**solver_constraints).clone());
+            // FIXME(-Zassumptions-on-binders): `VisibleForLeakCheck::No` diverges from old behaviour.
+            self.register_solver_region_constraint(
+                constraint.with_spans(cause.span),
+                ty::VisibleForLeakCheck::No,
+            );
         }
 
         let user_result: R =
@@ -255,7 +274,7 @@ impl<'tcx> InferCtxt<'tcx> {
         original_values: &OriginalQueryValues<'tcx>,
         query_response: &Canonical<'tcx, QueryResponse<'tcx, R>>,
         output_query_region_constraints: &mut QueryRegionConstraints<'tcx>,
-    ) -> InferResult<'tcx, R>
+    ) -> InferResult<'tcx, (R, Certainty)>
     where
         R: Debug + TypeFoldable<TyCtxt<'tcx>>,
     {
@@ -275,9 +294,8 @@ impl<'tcx> InferCtxt<'tcx> {
 
         for (index, original_value) in original_values.var_values.iter().enumerate() {
             // ...with the value `v_r` of that variable from the query.
-            let result_value = query_response.instantiate_projected(self.tcx, &result_args, |v| {
-                v.var_values[BoundVar::new(index)]
-            });
+            let result_value = query_response
+                .instantiate_projected(self.tcx, &result_args, |v| v.var_values[index]);
             match (original_value.kind(), result_value.kind()) {
                 (GenericArgKind::Lifetime(re1), GenericArgKind::Lifetime(re2))
                     if re1.is_erased() && re2.is_erased() =>
@@ -298,16 +316,14 @@ impl<'tcx> InferCtxt<'tcx> {
 
                 (GenericArgKind::Type(v1), GenericArgKind::Type(v2)) => {
                     obligations.extend(
-                        self.at(&cause, param_env)
-                            .eq(DefineOpaqueTypes::Yes, v1, v2)?
+                        self.eq_raw(&cause, param_env, DefineOpaqueTypes::Yes, v1, v2)?
                             .into_obligations(),
                     );
                 }
 
                 (GenericArgKind::Const(v1), GenericArgKind::Const(v2)) => {
                     obligations.extend(
-                        self.at(&cause, param_env)
-                            .eq(DefineOpaqueTypes::Yes, v1, v2)?
+                        self.eq_raw(&cause, param_env, DefineOpaqueTypes::Yes, v1, v2)?
                             .into_obligations(),
                     );
                 }
@@ -318,32 +334,41 @@ impl<'tcx> InferCtxt<'tcx> {
             }
         }
 
-        // ...also include the other query region constraints from the query.
-        output_query_region_constraints.constraints.extend(
-            query_response.value.region_constraints.constraints.iter().filter_map(|&r_c| {
-                let r_c = instantiate_value(self.tcx, &result_args, r_c);
+        let QueryResponse {
+            var_values: _,
+            ref region_constraints,
+            certainty,
+            opaque_types: _,
+            ref value,
+        } = query_response.value;
 
-                // Screen out `'a: 'a` or `'a == 'a` cases.
-                if r_c.constraint.is_trivial() { None } else { Some(r_c) }
-            }),
-        );
+        let QueryRegionConstraints { constraints, assumptions, solver_constraints } =
+            region_constraints;
+
+        // ...also include the other query region constraints from the query.
+        output_query_region_constraints.constraints.extend(constraints.iter().filter_map(|&r_c| {
+            let r_c = instantiate_value(self.tcx, &result_args, r_c);
+
+            // Screen out `'a: 'a` or `'a == 'a` cases.
+            if r_c.constraint.is_trivial() { None } else { Some(r_c) }
+        }));
 
         // FIXME(higher_ranked_auto): Optimize this to instantiate all assumptions
         // at once, rather than calling `instantiate_value` repeatedly which may
         // create more universes.
-        output_query_region_constraints.assumptions.extend(
-            query_response
-                .value
-                .region_constraints
-                .assumptions
-                .iter()
-                .map(|&r_c| instantiate_value(self.tcx, &result_args, r_c)),
-        );
+        output_query_region_constraints
+            .assumptions
+            .extend(assumptions.iter().map(|&r_c| instantiate_value(self.tcx, &result_args, r_c)));
 
-        let user_result: R =
-            query_response.instantiate_projected(self.tcx, &result_args, |q_r| q_r.value.clone());
+        if let Some(solver_constraints) = solver_constraints {
+            let constraint =
+                instantiate_value(self.tcx, &result_args, (**solver_constraints).clone());
+            output_query_region_constraints.add_solver_constraints(constraint);
+        }
 
-        Ok(InferOk { value: user_result, obligations })
+        let user_result: R = instantiate_value(self.tcx, &result_args, value.clone());
+
+        Ok(InferOk { value: (user_result, certainty), obligations })
     }
 
     /// Given the original values and the (canonicalized) result from
@@ -428,7 +453,7 @@ impl<'tcx> InferCtxt<'tcx> {
         // the inputs to the query. Therefore, we begin by unifying
         // these values with the original inputs that were
         // canonicalized.
-        let result_values = &query_response.value.var_values;
+        let result_values = query_response.value.var_values;
         assert_eq!(original_values.var_values.len(), result_values.len());
 
         // Quickly try to find initial values for the canonical
@@ -449,7 +474,7 @@ impl<'tcx> InferCtxt<'tcx> {
                     // and only use it for placeholders. We need to handle the
                     // `sub_root` of type inference variables which would make this
                     // more involved. They are also a lot rarer than region variables.
-                    if let ty::Bound(index_kind, b) = *result_value.kind()
+                    if let ty::Bound(index_kind, b) = result_value.kind()
                         && !matches!(
                             query_response.var_kinds[b.var.as_usize()],
                             CanonicalVarKind::Ty { .. }
@@ -482,27 +507,31 @@ impl<'tcx> InferCtxt<'tcx> {
         // a fresh inference variable.
         let tcx = self.tcx;
         let var_kinds = query_response.var_kinds;
-        let var_values = CanonicalVarValues::instantiate(tcx, var_kinds, |var_values, kind| {
-            if kind.universe() != ty::UniverseIndex::ROOT {
-                // A variable from inside a binder of the query. While ideally these shouldn't
-                // exist at all, we have to deal with them for now.
-                self.instantiate_canonical_var(cause.span, kind, &var_values, |u| {
-                    universe_map[u.as_usize()]
-                })
-            } else if kind.is_existential() {
-                match opt_values[BoundVar::new(var_values.len())] {
-                    Some(k) => k,
-                    None => self.instantiate_canonical_var(cause.span, kind, &var_values, |u| {
+        let var_values =
+            CanonicalVarValues::instantiate(tcx, var_kinds, |prev_var_values, kind| {
+                if kind.universe() != ty::UniverseIndex::ROOT {
+                    // A variable from inside a binder of the query. While ideally these shouldn't
+                    // exist at all, we have to deal with them for now.
+                    self.instantiate_canonical_var(cause.span, kind, &prev_var_values, |u| {
                         universe_map[u.as_usize()]
-                    }),
+                    })
+                } else if kind.is_existential() {
+                    match opt_values[BoundVar::new(prev_var_values.len())] {
+                        Some(k) => k,
+                        None => self.instantiate_canonical_var(
+                            cause.span,
+                            kind,
+                            &prev_var_values,
+                            |u| universe_map[u.as_usize()],
+                        ),
+                    }
+                } else {
+                    // For placeholders which were already part of the input, we simply map this
+                    // universal bound variable back the placeholder of the input.
+                    opt_values[BoundVar::new(prev_var_values.len())]
+                        .expect("expected placeholder to be unified with itself during response")
                 }
-            } else {
-                // For placeholders which were already part of the input, we simply map this
-                // universal bound variable back the placeholder of the input.
-                opt_values[BoundVar::new(var_values.len())]
-                    .expect("expected placeholder to be unified with itself during response")
-            }
-        });
+            });
 
         let mut obligations = PredicateObligations::new();
 
@@ -516,13 +545,14 @@ impl<'tcx> InferCtxt<'tcx> {
             // variable that got constrained to the opaque type itself. In that case we want to equate
             // the generic args of the opaque with the generic params of its hidden type version.
             obligations.extend(
-                self.at(cause, param_env)
-                    .eq(
-                        DefineOpaqueTypes::Yes,
-                        Ty::new_opaque(self.tcx, ty::IsRigid::No, a.def_id.to_def_id(), a.args),
-                        b,
-                    )?
-                    .obligations,
+                self.eq_raw(
+                    cause,
+                    param_env,
+                    DefineOpaqueTypes::Yes,
+                    Ty::new_opaque(self.tcx, ty::IsRigid::No, a.def_id.to_def_id(), a.args),
+                    b,
+                )?
+                .obligations,
             );
         }
 
@@ -550,7 +580,7 @@ impl<'tcx> InferCtxt<'tcx> {
         // canonical variable; this is taken from
         // `query_response.var_values` after applying the instantiation
         // by `result_args`.
-        let instantiated_query_response = |index: BoundVar| -> GenericArg<'tcx> {
+        let instantiated_query_response = |index: usize| -> GenericArg<'tcx> {
             query_response.instantiate_projected(self.tcx, result_args, |v| v.var_values[index])
         };
 
@@ -566,17 +596,16 @@ impl<'tcx> InferCtxt<'tcx> {
         cause: &ObligationCause<'tcx>,
         param_env: ty::ParamEnv<'tcx>,
         variables1: &OriginalQueryValues<'tcx>,
-        variables2: impl Fn(BoundVar) -> GenericArg<'tcx>,
+        variables2: impl Fn(usize) -> GenericArg<'tcx>,
     ) -> InferResult<'tcx, ()> {
         let mut obligations = PredicateObligations::new();
         for (index, value1) in variables1.var_values.iter().enumerate() {
-            let value2 = variables2(BoundVar::new(index));
+            let value2 = variables2(index);
 
             match (value1.kind(), value2.kind()) {
                 (GenericArgKind::Type(v1), GenericArgKind::Type(v2)) => {
                     obligations.extend(
-                        self.at(cause, param_env)
-                            .eq(DefineOpaqueTypes::Yes, v1, v2)?
+                        self.eq_raw(cause, param_env, DefineOpaqueTypes::Yes, v1, v2)?
                             .into_obligations(),
                     );
                 }
@@ -594,7 +623,7 @@ impl<'tcx> InferCtxt<'tcx> {
                     );
                 }
                 (GenericArgKind::Const(v1), GenericArgKind::Const(v2)) => {
-                    let ok = self.at(cause, param_env).eq(DefineOpaqueTypes::Yes, v1, v2)?;
+                    let ok = self.eq_raw(cause, param_env, DefineOpaqueTypes::Yes, v1, v2)?;
                     obligations.extend(ok.into_obligations());
                 }
                 _ => {
@@ -606,12 +635,13 @@ impl<'tcx> InferCtxt<'tcx> {
     }
 }
 
-/// Given the region obligations and constraints scraped from the infcx,
+/// Given the type outlives constraints and region constraints scraped from the infcx,
 /// creates query region constraints.
 pub fn make_query_region_constraints<'tcx>(
-    outlives_obligations: Vec<TypeOutlivesConstraint<'tcx>>,
+    type_outlives_constraints: Vec<TypeOutlivesConstraint<'tcx>>,
     region_constraints: &RegionConstraintData<'tcx>,
     assumptions: Vec<ty::ArgOutlivesClause<'tcx>>,
+    solver_constraints: Option<Box<ty::region_constraint::RegionConstraint<TyCtxt<'tcx>>>>,
 ) -> QueryRegionConstraints<'tcx> {
     let RegionConstraintData { constraints, verifys } = region_constraints;
 
@@ -636,7 +666,7 @@ pub fn make_query_region_constraints<'tcx>(
             }
 
             ConstraintKind::VarEqVar | ConstraintKind::VarEqReg | ConstraintKind::RegEqReg => {
-                let constraint = ty::RegionEqPredicate(c.sup, c.sub).into();
+                let constraint = ty::RegionEqPredicate(c.sub, c.sup).into();
                 QueryRegionConstraint {
                     constraint,
                     category: origin.to_constraint_category(),
@@ -644,7 +674,7 @@ pub fn make_query_region_constraints<'tcx>(
                 }
             }
         })
-        .chain(outlives_obligations.into_iter().map(
+        .chain(type_outlives_constraints.into_iter().map(
             |TypeOutlivesConstraint { sub_region, sup_type, origin }| {
                 QueryRegionConstraint {
                     constraint: ty::OutlivesClause(sup_type.into(), sub_region).into(),
@@ -656,5 +686,6 @@ pub fn make_query_region_constraints<'tcx>(
         ))
         .collect();
 
-    QueryRegionConstraints { constraints, assumptions }
+    debug_assert!(solver_constraints.as_ref().is_none_or(|c| !c.is_true()));
+    QueryRegionConstraints { constraints, assumptions, solver_constraints }
 }

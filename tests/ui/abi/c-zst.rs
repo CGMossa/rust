@@ -1,5 +1,6 @@
 //@ add-minicore
-//@ normalize-stderr: "(abi|pref|unadjusted_abi_align): Align\([1-8] bytes\)" -> "$1: $$SOME_ALIGN"
+//@ normalize-stderr: "(align|unadjusted_abi_align): Align\([1-8] bytes\)" -> "$1: $$SOME_ALIGN"
+//@ normalize-stderr: "(randomization_seed): \d+" -> "$1: $$SEED"
 /*!
 C doesn't have zero-sized types... except it does.
 
@@ -10,14 +11,17 @@ e.g. despite being "zero-sized", sometimes C compilers decide ZSTs consume regis
 That means these two function signatures may not be compatible:
 
 ```
-extern "C" fn((), i32, i32);
-extern "C" fn(i32, (), i32);
+#[repr(C)]
+struct Czst;
+
+extern "C" fn(Czst, i32, i32);
+extern "C" fn(i32, Czst, i32);
 ```
 */
 
-/*
- * ZST IN "C" IS ZERO-SIZED
- */
+//
+// ZST IN "C" IS ZERO-SIZED
+//
 
 //@ revisions: aarch64-darwin
 //@[aarch64-darwin] compile-flags: --target aarch64-apple-darwin
@@ -27,10 +31,9 @@ extern "C" fn(i32, (), i32);
 //@[x86_64-linux] compile-flags: --target x86_64-unknown-linux-gnu
 //@[x86_64-linux] needs-llvm-components: x86
 
-
-/*
- * ZST IN "C" IS PASS-BY-POINTER
- */
+//
+// ZST IN "C" IS PASS-BY-POINTER
+//
 
 // according to the SRV4 ABI, an aggregate is always passed in registers,
 // and it so happens the GCC extension for ZSTs considers them as structs.
@@ -42,7 +45,11 @@ extern "C" fn(i32, (), i32);
 //@[s390x-linux] compile-flags: --target s390x-unknown-linux-gnu
 //@[s390x-linux] needs-llvm-components: systemz
 
-//@ revisions: sparc64-linux
+//@ revisions: sparc-none sparc-linux sparc64-linux
+//@[sparc-none] compile-flags: --target sparc-unknown-none-elf
+//@[sparc-none] needs-llvm-components: sparc
+//@[sparc-linux] compile-flags: --target sparc-unknown-linux-gnu
+//@[sparc-linux] needs-llvm-components: sparc
 //@[sparc64-linux] compile-flags: --target sparc64-unknown-linux-gnu
 //@[sparc64-linux] needs-llvm-components: sparc
 
@@ -53,7 +60,6 @@ extern "C" fn(i32, (), i32);
 //@[x86_64-pc-windows-gnu] needs-llvm-components: x86
 //@ ignore-backends: gcc
 
-
 #![feature(no_core, rustc_attrs)]
 #![no_core]
 #![crate_type = "lib"]
@@ -61,5 +67,15 @@ extern "C" fn(i32, (), i32);
 extern crate minicore;
 use minicore::*;
 
+#[repr(C)]
+struct Czst;
+
 #[rustc_abi(debug)]
-extern "C" fn pass_zst(_: ()) {} //~ ERROR: fn_abi
+extern "C" fn pass_zst(_: Czst) -> Czst {
+    //~^ ERROR: fn_abi
+    Czst
+}
+
+#[rustc_dump_layout(debug)]
+type Array = [u8; 0];
+//~^ ERROR: layout_of

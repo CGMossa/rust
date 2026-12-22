@@ -8,10 +8,11 @@ use rustc_errors::DiagCtxtHandle;
 use rustc_hir::def_id::{CrateNum, LOCAL_CRATE};
 use rustc_middle::middle::exported_symbols::{ExportedSymbol, SymbolExportInfo, SymbolExportLevel};
 use rustc_middle::ty::TyCtxt;
-use rustc_session::config::{CrateType, Lto};
+use rustc_session::config::Lto;
+use rustc_structures::CrateType;
 use tracing::info;
 
-use crate::back::symbol_export::{self, allocator_shim_symbols, symbol_name_for_instance_in_crate};
+use crate::back::symbol_export::{self, allocator_shim_symbols};
 use crate::back::write::CodegenContext;
 use crate::base::allocator_kind_for_codegen;
 use crate::diagnostics::{DynamicLinkingWithLTO, LtoDisallowed, LtoDylib, LtoProcMacro};
@@ -103,11 +104,11 @@ pub(crate) fn exported_symbols_for_lto(
         tcx.exported_non_generic_symbols(cnum)
             .iter()
             .chain(tcx.exported_generic_symbols(cnum))
-            .filter_map(|&(s, info): &(ExportedSymbol<'_>, SymbolExportInfo)| {
+            .flat_map(|&(s, info): &(ExportedSymbol<'_>, SymbolExportInfo)| {
                 if info.level.is_below_threshold(export_threshold) || info.used {
-                    Some(symbol_name_for_instance_in_crate(tcx, s, cnum))
+                    symbol_export::symbol_names_for_lto(tcx, s, cnum)
                 } else {
-                    None
+                    vec![]
                 }
             })
             .collect::<Vec<_>>()
@@ -144,17 +145,17 @@ pub(super) fn check_lto_allowed(cgcx: &CodegenContext, dcx: DiagCtxtHandle<'_>) 
     // Make sure we actually can run LTO
     for crate_type in cgcx.crate_types.iter() {
         if !crate_type_allows_lto(*crate_type) {
-            dcx.handle().emit_fatal(LtoDisallowed);
+            dcx.emit_fatal(LtoDisallowed);
         } else if *crate_type == CrateType::Dylib {
             if !cgcx.dylib_lto {
-                dcx.handle().emit_fatal(LtoDylib);
+                dcx.emit_fatal(LtoDylib);
             }
         } else if *crate_type == CrateType::ProcMacro && !cgcx.dylib_lto {
-            dcx.handle().emit_fatal(LtoProcMacro);
+            dcx.emit_fatal(LtoProcMacro);
         }
     }
 
     if cgcx.prefer_dynamic && !cgcx.dylib_lto {
-        dcx.handle().emit_fatal(DynamicLinkingWithLTO);
+        dcx.emit_fatal(DynamicLinkingWithLTO);
     }
 }

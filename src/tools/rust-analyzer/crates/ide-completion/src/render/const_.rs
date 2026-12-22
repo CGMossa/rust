@@ -1,7 +1,7 @@
 //! Renderer for `const` fields.
 
 use hir::{AsAssocItem, HirDisplay};
-use ide_db::SymbolKind;
+use ide_db::{SymbolKind, documentation::HasDocs};
 use syntax::ToSmolStr;
 
 use crate::{item::CompletionItem, render::RenderContext};
@@ -23,17 +23,24 @@ fn render(ctx: RenderContext<'_, '_>, const_: hir::Const) -> Option<CompletionIt
 
     let mut item =
         CompletionItem::new(SymbolKind::Const, ctx.source_range(), name, ctx.completion.edition);
-    item.set_documentation(ctx.docs(const_))
+    item.set_documentation(const_.docs(db))
         .set_deprecated(ctx.is_deprecated(const_, const_.as_assoc_item(db)))
         .detail(detail)
-        .set_relevance(ctx.completion_relevance());
+        .const_value(Some(const_), db, ctx.completion.display_target)
+        .set_relevance(crate::CompletionRelevance {
+            type_match: super::compute_type_match(
+                ctx.completion,
+                &ctx.completion.rebase_ty(&const_.ty(db)),
+            ),
+            ..ctx.completion_relevance()
+        });
 
     if let Some(actm) = const_.as_assoc_item(db)
         && let Some(trt) = actm.container_or_implemented_trait(db)
     {
-        item.trait_name(trt.name(db).display_no_db(ctx.completion.edition).to_smolstr());
+        item.trait_name(trt.name(db).display(db, ctx.completion.edition).to_smolstr());
     }
     item.insert_text(escaped_name);
 
-    Some(item.build(ctx.db()))
+    Some(item.build(db))
 }

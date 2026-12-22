@@ -70,6 +70,10 @@ use crate::{cmp, fmt};
 /// | `&&str`                  | is substring                              |
 /// | `&String`                | is substring                              |
 ///
+/// # Safety
+///
+/// Implementers must uphold the guarantees documented on `into_searcher`.
+///
 /// # Examples
 ///
 /// ```
@@ -96,12 +100,18 @@ use crate::{cmp, fmt};
 /// assert_eq!("abcdef_z".find(|ch| ch > 'd' && ch < 'y'), Some(4));
 /// assert_eq!("abcddd_z".find(|ch| ch > 'd' && ch < 'y'), None);
 /// ```
-pub trait Pattern: Sized {
+pub unsafe trait Pattern: Sized {
     /// Associated searcher for this pattern
     type Searcher<'a>: Searcher<'a>;
 
     /// Constructs the associated searcher from
     /// `self` and the `haystack` to search in.
+    ///
+    /// # Guarantees
+    ///
+    /// - The returned searcher must search the provided `haystack`.
+    ///   In particular, [`Searcher::haystack()`] must return the
+    ///   same string slice passed to this method.
     fn into_searcher(self, haystack: &str) -> Self::Searcher<'_>;
 
     /// Checks whether the pattern matches anywhere in the haystack
@@ -206,12 +216,15 @@ pub enum SearchStep {
 /// It will be implemented by associated `Searcher`
 /// types of the [`Pattern`] trait.
 ///
-/// The trait is marked unsafe because the indices returned by the
-/// [`next()`][Searcher::next] methods are required to lie on valid utf8
-/// boundaries in the haystack. This enables consumers of this trait to
-/// slice the haystack without additional runtime checks.
+/// # Safety
+///
+/// Implementers must ensure that all trait functions abide by the
+/// guarantees documented in the `# Guarantees` sections. The provided
+/// methods automatically satisfy their guarantees.
 pub unsafe trait Searcher<'a> {
     /// Getter for the underlying string to be searched in
+    ///
+    /// # Guarantees
     ///
     /// Will always return the same [`&str`][str].
     fn haystack(&self) -> &'a str;
@@ -225,10 +238,13 @@ pub unsafe trait Searcher<'a> {
     /// - Returns [`Done`][SearchStep::Done] if every byte of the haystack has
     ///   been visited.
     ///
-    /// The stream of [`Match`][SearchStep::Match] and
-    /// [`Reject`][SearchStep::Reject] values up to a [`Done`][SearchStep::Done]
-    /// will contain index ranges that are adjacent, non-overlapping,
-    /// covering the whole haystack, and laying on utf8 boundaries.
+    /// # Guarantees
+    ///
+    /// - The stream of [`Match`][SearchStep::Match] and
+    ///  [`Reject`][SearchStep::Reject] values up to a [`Done`][SearchStep::Done]
+    ///  will contain index ranges that are adjacent, non-overlapping,
+    ///  covering the whole haystack, and lying on utf8 boundaries. This enables
+    ///  consumers of this trait to slice the haystack without additional runtime checks.
     ///
     /// A [`Match`][SearchStep::Match] result needs to contain the whole matched
     /// pattern, however [`Reject`][SearchStep::Reject] results may be split up
@@ -241,8 +257,15 @@ pub unsafe trait Searcher<'a> {
 
     /// Finds the next [`Match`][SearchStep::Match] result. See [`next()`][Searcher::next].
     ///
+    /// # Guarantees
+    ///
+    /// - Every returned `Some((a, b))` must satisfy `a <= b <= self.haystack().len()`,
+    ///   and both endpoints must lie on UTF-8 character boundaries.
+    /// - Matched ranges must be returned in forward order, without revisiting
+    ///   previously consumed portions of the haystack.
+    ///
     /// Unlike [`next()`][Searcher::next], there is no guarantee that the returned ranges
-    /// of this and [`next_reject`][Searcher::next_reject] will overlap. This will return
+    /// of this and [`next_reject`][Searcher::next_reject] will not overlap. This will return
     /// `(start_match, end_match)`, where start_match is the index of where
     /// the match begins, and end_match is the index after the end of the match.
     #[inline]
@@ -258,6 +281,13 @@ pub unsafe trait Searcher<'a> {
 
     /// Finds the next [`Reject`][SearchStep::Reject] result. See [`next()`][Searcher::next]
     /// and [`next_match()`][Searcher::next_match].
+    ///
+    /// # Guarantees
+    ///
+    /// - Every returned `Some((a, b))` must satisfy `a <= b <= self.haystack().len()`,
+    ///   and both endpoints must lie on UTF-8 character boundaries.
+    /// - Matched ranges must be returned in forward order, without revisiting
+    ///   previously consumed portions of the haystack.
     ///
     /// Unlike [`next()`][Searcher::next], there is no guarantee that the returned ranges
     /// of this and [`next_match`][Searcher::next_match] will overlap.
@@ -285,8 +315,11 @@ pub unsafe trait Searcher<'a> {
 /// The index ranges returned by this trait are not required
 /// to exactly match those of the forward search in reverse.
 ///
-/// For the reason why this trait is marked unsafe, see the
-/// parent trait [`Searcher`].
+/// # Safety
+///
+/// Implementers must ensure that all trait functions abide by the
+/// guarantees documented in the `# Guarantees` sections. The provided
+/// methods automatically satisfy their guarantees.
 pub unsafe trait ReverseSearcher<'a>: Searcher<'a> {
     /// Performs the next search step starting from the back.
     ///
@@ -297,10 +330,12 @@ pub unsafe trait ReverseSearcher<'a>: Searcher<'a> {
     /// - Returns [`Done`][SearchStep::Done] if every byte of the haystack
     ///   has been visited
     ///
-    /// The stream of [`Match`][SearchStep::Match] and
-    /// [`Reject`][SearchStep::Reject] values up to a [`Done`][SearchStep::Done]
-    /// will contain index ranges that are adjacent, non-overlapping,
-    /// covering the whole haystack, and laying on utf8 boundaries.
+    /// # Guarantees
+    ///
+    /// - The stream of [`Match`][SearchStep::Match] and
+    ///   [`Reject`][SearchStep::Reject] values up to a [`Done`][SearchStep::Done]
+    ///   will contain index ranges that are adjacent, non-overlapping,
+    ///   covering the whole haystack, and lying on utf8 boundaries.
     ///
     /// A [`Match`][SearchStep::Match] result needs to contain the whole matched
     /// pattern, however [`Reject`][SearchStep::Reject] results may be split up
@@ -311,8 +346,14 @@ pub unsafe trait ReverseSearcher<'a>: Searcher<'a> {
     /// `[Reject(7, 8), Match(4, 7), Reject(1, 4), Reject(0, 1)]`.
     fn next_back(&mut self) -> SearchStep;
 
-    /// Finds the next [`Match`][SearchStep::Match] result.
-    /// See [`next_back()`][ReverseSearcher::next_back].
+    /// Finds the next [`Match`][SearchStep::Match] result. See [`next_back()`][ReverseSearcher::next_back].
+    ///
+    /// # Guarantees
+    ///
+    /// - Every returned `Some((a, b))` must satisfy `a <= b <= self.haystack().len()`,
+    ///   and both endpoints must lie on UTF-8 character boundaries.
+    /// - Matched ranges must be returned in forward order, without revisiting
+    ///   previously consumed portions of the haystack.
     #[inline]
     fn next_match_back(&mut self) -> Option<(usize, usize)> {
         loop {
@@ -324,8 +365,14 @@ pub unsafe trait ReverseSearcher<'a>: Searcher<'a> {
         }
     }
 
-    /// Finds the next [`Reject`][SearchStep::Reject] result.
-    /// See [`next_back()`][ReverseSearcher::next_back].
+    /// Finds the next [`Reject`][SearchStep::Reject] result. See [`next_back()`][ReverseSearcher::next_back].
+    ///
+    /// # Guarantees
+    ///
+    /// - Every returned `Some((a, b))` must satisfy `a <= b <= self.haystack().len()`,
+    ///   and both endpoints must lie on UTF-8 character boundaries.
+    /// - Matched ranges must be returned in forward order, without revisiting
+    ///   previously consumed portions of the haystack.
     #[inline]
     fn next_reject_back(&mut self) -> Option<(usize, usize)> {
         loop {
@@ -559,7 +606,7 @@ impl<'a> DoubleEndedSearcher<'a> for CharSearcher<'a> {}
 /// ```
 /// assert_eq!("Hello world".find('o'), Some(4));
 /// ```
-impl Pattern for char {
+unsafe impl Pattern for char {
     type Searcher<'a> = CharSearcher<'a>;
 
     #[inline]
@@ -672,7 +719,7 @@ struct MultiCharEqSearcher<'a, C: MultiCharEq> {
     char_indices: super::CharIndices<'a>,
 }
 
-impl<C: MultiCharEq> Pattern for MultiCharEqPattern<C> {
+unsafe impl<C: MultiCharEq> Pattern for MultiCharEqPattern<C> {
     type Searcher<'a> = MultiCharEqSearcher<'a, C>;
 
     #[inline]
@@ -827,7 +874,7 @@ pub struct CharArrayRefSearcher<'a, 'b, const N: usize>(
 /// assert_eq!("Hello world".find(['o', 'l']), Some(2));
 /// assert_eq!("Hello world".find(['h', 'w']), Some(6));
 /// ```
-impl<const N: usize> Pattern for [char; N] {
+unsafe impl<const N: usize> Pattern for [char; N] {
     pattern_methods!('a, CharArraySearcher<'a, N>, MultiCharEqPattern, CharArraySearcher);
 }
 
@@ -849,7 +896,7 @@ impl<'a, const N: usize> DoubleEndedSearcher<'a> for CharArraySearcher<'a, N> {}
 /// assert_eq!("Hello world".find(&['o', 'l']), Some(2));
 /// assert_eq!("Hello world".find(&['h', 'w']), Some(6));
 /// ```
-impl<'b, const N: usize> Pattern for &'b [char; N] {
+unsafe impl<'b, const N: usize> Pattern for &'b [char; N] {
     pattern_methods!('a, CharArrayRefSearcher<'a, 'b, N>, MultiCharEqPattern, CharArrayRefSearcher);
 }
 
@@ -891,7 +938,7 @@ impl<'a, 'b> DoubleEndedSearcher<'a> for CharSliceSearcher<'a, 'b> {}
 /// assert_eq!("Hello world".find(&['o', 'l'][..]), Some(2));
 /// assert_eq!("Hello world".find(&['h', 'w'][..]), Some(6));
 /// ```
-impl<'b> Pattern for &'b [char] {
+unsafe impl<'b> Pattern for &'b [char] {
     pattern_methods!('a, CharSliceSearcher<'a, 'b>, MultiCharEqPattern, CharSliceSearcher);
 }
 
@@ -940,7 +987,7 @@ impl<'a, F> DoubleEndedSearcher<'a> for CharPredicateSearcher<'a, F> where F: Fn
 /// assert_eq!("Hello world".find(char::is_uppercase), Some(0));
 /// assert_eq!("Hello world".find(|c| "aeiou".contains(c)), Some(1));
 /// ```
-impl<F> Pattern for F
+unsafe impl<F> Pattern for F
 where
     F: FnMut(char) -> bool,
 {
@@ -952,7 +999,7 @@ where
 /////////////////////////////////////////////////////////////////////////////
 
 /// Delegates to the `&str` impl.
-impl<'b, 'c> Pattern for &'c &'b str {
+unsafe impl<'b, 'c> Pattern for &'c &'b str {
     pattern_methods!('a, StrSearcher<'a, 'b>, |&s| s, |s| s);
 }
 
@@ -970,7 +1017,7 @@ impl<'b, 'c> Pattern for &'c &'b str {
 /// ```
 /// assert_eq!("Hello world".find("world"), Some(6));
 /// ```
-impl<'b> Pattern for &'b str {
+unsafe impl<'b> Pattern for &'b str {
     type Searcher<'a> = StrSearcher<'a, 'b>;
 
     #[inline]
@@ -987,7 +1034,7 @@ impl<'b> Pattern for &'b str {
     /// Checks whether the pattern matches anywhere in the haystack
     #[inline]
     fn is_contained_in(self, haystack: &str) -> bool {
-        if self.len() == 0 {
+        if self.is_empty() {
             return true;
         }
 
@@ -1019,7 +1066,7 @@ impl<'b> Pattern for &'b str {
     fn strip_prefix_of(self, haystack: &str) -> Option<&str> {
         if self.is_prefix_of(haystack) {
             // SAFETY: prefix was just verified to exist.
-            unsafe { Some(haystack.get_unchecked(self.as_bytes().len()..)) }
+            unsafe { Some(haystack.get_unchecked(self.len()..)) }
         } else {
             None
         }
@@ -1041,7 +1088,7 @@ impl<'b> Pattern for &'b str {
         Self::Searcher<'a>: ReverseSearcher<'a>,
     {
         if self.is_suffix_of(haystack) {
-            let i = haystack.len() - self.as_bytes().len();
+            let i = haystack.len() - self.len();
             // SAFETY: suffix was just verified to exist.
             unsafe { Some(haystack.get_unchecked(..i)) }
         } else {
@@ -1051,7 +1098,7 @@ impl<'b> Pattern for &'b str {
 
     #[inline]
     fn as_utf8_pattern(&self) -> Option<Utf8Pattern<'_>> {
-        Some(Utf8Pattern::StringPattern(*self))
+        Some(Utf8Pattern::StringPattern(self))
     }
 }
 
@@ -1071,6 +1118,7 @@ pub struct StrSearcher<'a, 'b> {
 #[derive(Clone, Debug)]
 enum StrSearcherImpl {
     Empty(EmptyNeedle),
+    Byte(ByteNeedle),
     TwoWay(TwoWaySearcher),
 }
 
@@ -1082,6 +1130,16 @@ struct EmptyNeedle {
     is_match_bw: bool,
     // Needed in case of an empty haystack, see #85462
     is_finished: bool,
+}
+
+/// Fast searcher for a single-byte needle using `memchr`/`memrchr`.
+#[derive(Clone, Debug)]
+struct ByteNeedle {
+    b: u8,
+    /// Forward cursor: `haystack[..position]` has already been reported.
+    position: usize,
+    /// Backward cursor: `haystack[end..]` has already been reported.
+    end: usize,
 }
 
 impl<'a, 'b> StrSearcher<'a, 'b> {
@@ -1097,6 +1155,12 @@ impl<'a, 'b> StrSearcher<'a, 'b> {
                     is_match_bw: true,
                     is_finished: false,
                 }),
+            }
+        } else if let &[b] = needle.as_bytes() {
+            StrSearcher {
+                haystack,
+                needle,
+                searcher: StrSearcherImpl::Byte(ByteNeedle { b, position: 0, end: haystack.len() }),
             }
         } else {
             StrSearcher {
@@ -1140,6 +1204,23 @@ unsafe impl<'a, 'b> Searcher<'a> for StrSearcher<'a, 'b> {
                     }
                 }
             }
+            StrSearcherImpl::Byte(ref mut searcher) => {
+                let bytes = self.haystack.as_bytes();
+                let pos = searcher.position;
+                if pos >= bytes.len() {
+                    return SearchStep::Done;
+                }
+                if bytes[pos] == searcher.b {
+                    searcher.position = pos + 1;
+                    SearchStep::Match(pos, pos + 1)
+                } else {
+                    // `pos` is always on a char boundary, so this rejects
+                    // exactly the char starting at `pos`.
+                    let end = self.haystack.ceil_char_boundary(pos + 1);
+                    searcher.position = end;
+                    SearchStep::Reject(pos, end)
+                }
+            }
             StrSearcherImpl::TwoWay(ref mut searcher) => {
                 // TwoWaySearcher produces valid *Match* indices that split at char boundaries
                 // as long as it does correct matching and that haystack and needle are
@@ -1155,11 +1236,9 @@ unsafe impl<'a, 'b> Searcher<'a> for StrSearcher<'a, 'b> {
                     self.needle.as_bytes(),
                     is_long,
                 ) {
-                    SearchStep::Reject(a, mut b) => {
+                    SearchStep::Reject(a, b) => {
                         // skip to next char boundary
-                        while !self.haystack.is_char_boundary(b) {
-                            b += 1;
-                        }
+                        let b = self.haystack.ceil_char_boundary(b);
                         searcher.position = cmp::max(b, searcher.position);
                         SearchStep::Reject(a, b)
                     }
@@ -1179,6 +1258,23 @@ unsafe impl<'a, 'b> Searcher<'a> for StrSearcher<'a, 'b> {
                     SearchStep::Reject(..) => {}
                 }
             },
+            StrSearcherImpl::Byte(ref mut searcher) => {
+                let bytes = self.haystack.as_bytes();
+                if searcher.position >= bytes.len() {
+                    return None;
+                }
+                match memchr::memchr(searcher.b, &bytes[searcher.position..]) {
+                    Some(i) => {
+                        let pos = searcher.position + i;
+                        searcher.position = pos + 1;
+                        Some((pos, pos + 1))
+                    }
+                    None => {
+                        searcher.position = bytes.len();
+                        None
+                    }
+                }
+            }
             StrSearcherImpl::TwoWay(ref mut searcher) => {
                 let is_long = searcher.memory == usize::MAX;
                 // write out `true` and `false` cases to encourage the compiler
@@ -1224,6 +1320,21 @@ unsafe impl<'a, 'b> ReverseSearcher<'a> for StrSearcher<'a, 'b> {
                     }
                 }
             }
+            StrSearcherImpl::Byte(ref mut searcher) => {
+                let end = searcher.end;
+                if end == 0 {
+                    return SearchStep::Done;
+                }
+                let bytes = self.haystack.as_bytes();
+                if bytes[end - 1] == searcher.b {
+                    searcher.end = end - 1;
+                    SearchStep::Match(end - 1, end)
+                } else {
+                    let start = self.haystack.floor_char_boundary(end - 1);
+                    searcher.end = start;
+                    SearchStep::Reject(start, end)
+                }
+            }
             StrSearcherImpl::TwoWay(ref mut searcher) => {
                 if searcher.end == 0 {
                     return SearchStep::Done;
@@ -1234,11 +1345,9 @@ unsafe impl<'a, 'b> ReverseSearcher<'a> for StrSearcher<'a, 'b> {
                     self.needle.as_bytes(),
                     is_long,
                 ) {
-                    SearchStep::Reject(mut a, b) => {
-                        // skip to next char boundary
-                        while !self.haystack.is_char_boundary(a) {
-                            a -= 1;
-                        }
+                    SearchStep::Reject(a, b) => {
+                        // skip to previous char boundary
+                        let a = self.haystack.floor_char_boundary(a);
                         searcher.end = cmp::min(a, searcher.end);
                         SearchStep::Reject(a, b)
                     }
@@ -1258,6 +1367,22 @@ unsafe impl<'a, 'b> ReverseSearcher<'a> for StrSearcher<'a, 'b> {
                     SearchStep::Reject(..) => {}
                 }
             },
+            StrSearcherImpl::Byte(ref mut searcher) => {
+                if searcher.end == 0 {
+                    return None;
+                }
+                let bytes = self.haystack.as_bytes();
+                match memchr::memrchr(searcher.b, &bytes[..searcher.end]) {
+                    Some(i) => {
+                        searcher.end = i;
+                        Some((i, i + 1))
+                    }
+                    None => {
+                        searcher.end = 0;
+                        None
+                    }
+                }
+            }
             StrSearcherImpl::TwoWay(ref mut searcher) => {
                 let is_long = searcher.memory == usize::MAX;
                 // write out `true` and `false`, like `next_match`
@@ -1891,9 +2016,7 @@ fn simd_contains(needle: &str, haystack: &str) -> Option<bool> {
         let eq_first: Mask = a.simd_eq(first_probe);
         let eq_last: Mask = b.simd_eq(second_probe);
         let both = eq_first.bitand(eq_last);
-        let mask = both.to_bitmask() as u16;
-
-        mask
+        both.to_bitmask() as u16
     };
 
     let mut i = 0;

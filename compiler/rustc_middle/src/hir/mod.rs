@@ -6,17 +6,19 @@ pub mod map;
 pub mod nested_filter;
 pub mod place;
 
+use rustc_attr_ir::Attribute;
+use rustc_attr_ir::lang_items::LangItem;
 use rustc_data_structures::fingerprint::Fingerprint;
 use rustc_data_structures::sorted_map::SortedMap;
 use rustc_data_structures::stable_hash::{StableHash, StableHasher};
 use rustc_data_structures::steal::Steal;
 use rustc_data_structures::sync::{DynSend, DynSync, try_par_for_each_in};
 use rustc_hir::def::{DefKind, Res};
-use rustc_hir::def_id::{DefId, LocalDefId, LocalDefIdMap, LocalModId};
+use rustc_hir::def_id::{DefId, LocalDefId, LocalDefIdMap, LocalModId, ModId};
 use rustc_hir::lints::DelayedLints;
 use rustc_hir::*;
 use rustc_macros::{Decodable, Encodable, StableHash};
-use rustc_span::{ErrorGuaranteed, ExpnId, Span};
+use rustc_span::{ErrorGuaranteed, ExpnId, Span, bug, span_bug};
 
 use crate::query::Providers;
 use crate::ty::TyCtxt;
@@ -78,6 +80,10 @@ impl ModuleItems {
         self.foreign_items.iter().copied()
     }
 
+    pub fn body_owners(&self) -> impl Iterator<Item = LocalDefId> {
+        self.body_owners.iter().copied()
+    }
+
     pub fn owners(&self) -> impl Iterator<Item = OwnerId> {
         self.add_root
             .then_some(CRATE_OWNER_ID)
@@ -106,42 +112,42 @@ impl ModuleItems {
         &self,
         f: impl Fn(LocalDefId) -> Result<(), ErrorGuaranteed> + DynSend + DynSync,
     ) -> Result<(), ErrorGuaranteed> {
-        try_par_for_each_in(&self.nested_bodies[..], |&&id| f(id))
+        try_par_for_each_in(&self.nested_bodies[..], |&id| f(id))
     }
 
     pub fn par_items(
         &self,
         f: impl Fn(ItemId) -> Result<(), ErrorGuaranteed> + DynSend + DynSync,
     ) -> Result<(), ErrorGuaranteed> {
-        try_par_for_each_in(&self.free_items[..], |&&id| f(id))
+        try_par_for_each_in(&self.free_items[..], |&id| f(id))
     }
 
     pub fn par_trait_items(
         &self,
         f: impl Fn(TraitItemId) -> Result<(), ErrorGuaranteed> + DynSend + DynSync,
     ) -> Result<(), ErrorGuaranteed> {
-        try_par_for_each_in(&self.trait_items[..], |&&id| f(id))
+        try_par_for_each_in(&self.trait_items[..], |&id| f(id))
     }
 
     pub fn par_impl_items(
         &self,
         f: impl Fn(ImplItemId) -> Result<(), ErrorGuaranteed> + DynSend + DynSync,
     ) -> Result<(), ErrorGuaranteed> {
-        try_par_for_each_in(&self.impl_items[..], |&&id| f(id))
+        try_par_for_each_in(&self.impl_items[..], |&id| f(id))
     }
 
     pub fn par_foreign_items(
         &self,
         f: impl Fn(ForeignItemId) -> Result<(), ErrorGuaranteed> + DynSend + DynSync,
     ) -> Result<(), ErrorGuaranteed> {
-        try_par_for_each_in(&self.foreign_items[..], |&&id| f(id))
+        try_par_for_each_in(&self.foreign_items[..], |&id| f(id))
     }
 
     pub fn par_opaques(
         &self,
         f: impl Fn(LocalDefId) -> Result<(), ErrorGuaranteed> + DynSend + DynSync,
     ) -> Result<(), ErrorGuaranteed> {
-        try_par_for_each_in(&self.opaques[..], |&&id| f(id))
+        try_par_for_each_in(&self.opaques[..], |&id| f(id))
     }
 }
 
@@ -162,6 +168,16 @@ impl<'tcx> TyCtxt<'tcx> {
             }
         }
         LocalModId::new_unchecked(id)
+    }
+
+    pub fn parent_module_from_def_id_non_local(self, mut id: DefId) -> ModId {
+        while let Some(parent) = self.opt_parent(id) {
+            id = parent;
+            if self.def_kind(id) == DefKind::Mod {
+                break;
+            }
+        }
+        ModId::new_unchecked(id)
     }
 
     /// Returns `true` if this is a foreign item (i.e., linked via `extern { ... }`).
@@ -242,7 +258,7 @@ impl<'tcx> TyCtxt<'tcx> {
                     // Addr-of, field projections, and LHS of assignment don't constitute reads.
                     // Assignment does call `drop_glue`, though, but its safety requirements are
                     // not the same.
-                    ExprKind::AddrOf(..) | ExprKind::Field(..) => false,
+                    ExprKind::AddrOf(..) | ExprKind::Field(..) | ExprKind::RawHandle(..) => false,
 
                     // Place-preserving expressions only constitute reads if their
                     // parent expression constitutes a read.
@@ -297,6 +313,9 @@ impl<'tcx> TyCtxt<'tcx> {
                     | ExprKind::Continue(_)
                     | ExprKind::OffsetOf(_, _)
                     | ExprKind::Err(_) => unreachable!("no sub-expr expected for {:?}", expr.kind),
+
+                    // FIXME(scrabsha):
+                    ExprKind::ViewProjection(..) => unimplemented!(),
                 }
             }
 
@@ -317,7 +336,8 @@ impl<'tcx> TyCtxt<'tcx> {
             | Node::Stmt(_)
             | Node::Item(Item { kind: ItemKind::Const(..) | ItemKind::Static(..), .. })
             | Node::TraitItem(TraitItem { kind: TraitItemKind::Const(..), .. })
-            | Node::ImplItem(ImplItem { kind: ImplItemKind::Const(..), .. }) => true,
+            | Node::ImplItem(ImplItem { kind: ImplItemKind::Const(..), .. })
+            | Node::Pat(Pat { kind: PatKind::Guard(..), .. }) => true,
 
             Node::TyPat(_) | Node::Pat(_) => {
                 self.dcx().span_delayed_bug(expr.span, "place expr not allowed in pattern");
@@ -342,6 +362,7 @@ impl<'tcx> TyCtxt<'tcx> {
             | Node::Synthetic
             | Node::Err(_)
             | Node::Ctor(_)
+            | Node::NestedUseTree(_)
             | Node::Lifetime(_)
             | Node::GenericParam(_)
             | Node::Crate(_)
@@ -349,7 +370,8 @@ impl<'tcx> TyCtxt<'tcx> {
             | Node::WherePredicate(_)
             | Node::PreciseCapturingNonLifetimeArg(_)
             | Node::ConstArgExprField(_)
-            | Node::OpaqueTy(_) => {
+            | Node::OpaqueTy(_)
+            | Node::TestBinderBoundTypeConstraint(_) => {
                 unreachable!("no sub-expr expected for {parent_node:?}")
             }
         }
@@ -473,16 +495,16 @@ pub fn provide(providers: &mut Providers) {
         let node = tcx.hir_node_by_def_id(def_id);
         if let Some(body_id) = node.body_id() {
             tcx.arena.alloc_from_iter(tcx.hir_body_param_idents(body_id))
-        } else if let Node::TraitItem(&TraitItem {
-            kind: TraitItemKind::Fn(_, TraitFn::Required(idents)),
+        } else if let Node::ForeignItem(&ForeignItem {
+            kind: ForeignItemKind::Fn(_, params, _),
             ..
         })
-        | Node::ForeignItem(&ForeignItem {
-            kind: ForeignItemKind::Fn(_, idents, _),
+        | Node::TraitItem(&TraitItem {
+            kind: TraitItemKind::Fn(_, TraitFn::Required(params)),
             ..
         }) = node
         {
-            idents
+            tcx.arena.alloc_from_iter(tcx.param_idents(params))
         } else {
             span_bug!(
                 tcx.hir_span(tcx.local_def_id_to_hir_id(def_id)),

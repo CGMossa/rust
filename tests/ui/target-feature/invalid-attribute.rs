@@ -66,12 +66,6 @@ type Uwu = ();
 //~^ ERROR attribute cannot be used on
 trait Baz {}
 
-#[inline(always)]
-//~^ ERROR: cannot use `#[inline(always)]`
-//~| NOTE: See this issue for full discussion: https://github.com/rust-lang/rust/issues/145574
-#[target_feature(enable = "sse2")]
-unsafe fn test() {}
-
 #[target_feature(enable = "sse2")]
 //~^ ERROR attribute cannot be used on
 static A: () = ();
@@ -128,3 +122,7 @@ unsafe fn typo_sse() {}
 //~^ ERROR `avx512` is not valid for this target
 //~| NOTE `avx512` is not valid for this target
 unsafe fn typo_avx512() {}
+
+//@ reference: attributes.codegen.target_feature.allowed-positions
+//@ reference: attributes.codegen.target_feature.arch
+//@ reference: attributes.codegen.target_feature.intro

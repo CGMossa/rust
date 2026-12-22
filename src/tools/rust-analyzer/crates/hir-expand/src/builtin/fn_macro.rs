@@ -137,8 +137,8 @@ register_builtin! {
     (option_env, OptionEnv) => option_env_expand,
 }
 
-fn mk_pound(span: Span) -> tt::Leaf {
-    crate::tt::Leaf::Punct(crate::tt::Punct { char: '#', spacing: crate::tt::Spacing::Alone, span })
+fn mk_forced_kw(span: Span, sym: Symbol) -> tt::Leaf {
+    crate::tt::Leaf::Ident(tt::Ident { sym, span, kind: tt::IdentKind::ForcedKeyword })
 }
 
 fn module_path_expand(
@@ -263,11 +263,11 @@ fn format_args_expand(
     tt: &tt::TopSubtree,
     span: Span,
 ) -> ExpandResult<tt::TopSubtree> {
-    let pound = mk_pound(span);
+    let kw = mk_forced_kw(span, sym::format_args);
     let mut tt = tt.clone();
     tt.set_top_subtree_delimiter_kind(tt::DelimiterKind::Parenthesis);
     ExpandResult::ok(quote! {span =>
-        builtin #pound format_args #tt
+        #kw #tt
     })
 }
 
@@ -277,7 +277,7 @@ fn format_args_nl_expand(
     tt: &tt::TopSubtree,
     span: Span,
 ) -> ExpandResult<tt::TopSubtree> {
-    let pound = mk_pound(span);
+    let kw = mk_forced_kw(span, sym::format_args);
     let mut tt = tt.clone();
     tt.set_top_subtree_delimiter_kind(tt::DelimiterKind::Parenthesis);
     let lit = tt.as_token_trees().iter_flat_tokens().nth(1);
@@ -290,7 +290,7 @@ fn format_args_nl_expand(
         tt.set_token(1, lit.into());
     }
     ExpandResult::ok(quote! {span =>
-        builtin #pound format_args #tt
+        #kw #tt
     })
 }
 
@@ -302,9 +302,9 @@ fn asm_expand(
 ) -> ExpandResult<tt::TopSubtree> {
     let mut tt = tt.clone();
     tt.set_top_subtree_delimiter_kind(tt::DelimiterKind::Parenthesis);
-    let pound = mk_pound(span);
+    let kw = mk_forced_kw(span, sym::asm);
     let expanded = quote! {span =>
-        builtin #pound asm #tt
+        #kw #tt
     };
     ExpandResult::ok(expanded)
 }
@@ -317,9 +317,9 @@ fn global_asm_expand(
 ) -> ExpandResult<tt::TopSubtree> {
     let mut tt = tt.clone();
     tt.set_top_subtree_delimiter_kind(tt::DelimiterKind::Parenthesis);
-    let pound = mk_pound(span);
+    let kw = mk_forced_kw(span, sym::global_asm);
     let expanded = quote! {span =>
-        builtin #pound global_asm #tt
+        #kw #tt
     };
     ExpandResult::ok(expanded)
 }
@@ -332,9 +332,9 @@ fn naked_asm_expand(
 ) -> ExpandResult<tt::TopSubtree> {
     let mut tt = tt.clone();
     tt.set_top_subtree_delimiter_kind(tt::DelimiterKind::Parenthesis);
-    let pound = mk_pound(span);
+    let kw = mk_forced_kw(span, sym::naked_asm);
     let expanded = quote! {span =>
-        builtin #pound naked_asm #tt
+        #kw #tt
     };
     ExpandResult::ok(expanded)
 }
@@ -429,15 +429,17 @@ fn cfg_select_expand(
 }
 
 fn cfg_expand(
-    db: &dyn SourceDatabase,
-    id: MacroCallId,
+    _db: &dyn SourceDatabase,
+    _id: MacroCallId,
     tt: &tt::TopSubtree,
     span: Span,
 ) -> ExpandResult<tt::TopSubtree> {
-    let loc = id.loc(db);
-    let expr = CfgExpr::parse(tt);
-    let enabled = loc.krate.cfg_options(db).check(&expr) != Some(false);
-    let expanded = if enabled { quote!(span=>true) } else { quote!(span=>false) };
+    let kw = mk_forced_kw(span, sym::cfg);
+    // Support ide features, like completion and hover
+    // This implementation should not be used for 'cfg_select' because 'cfg_select' expands any token.
+    let expanded = quote! {span =>
+        #kw #tt
+    };
     ExpandResult::ok(expanded)
 }
 
@@ -766,8 +768,32 @@ fn relative_file(
     }
 }
 
-fn parse_string(tt: &tt::TopSubtree) -> Result<(Symbol, Span), ExpandError> {
-    let mut tt = TtElement::Subtree(tt.top_subtree(), tt.iter());
+fn parse_string(tt: &tt::TopSubtree, allow_rest_args: bool) -> Result<(Symbol, Span), ExpandError> {
+    let expect_literal = |span| ExpandError::other(span, "expected string literal");
+    let mut tt = {
+        let mut tt_iter = tt.iter();
+        let extracted =
+            tt_iter.next().ok_or_else(|| expect_literal(tt.top_subtree().delimiter.close))?;
+
+        match tt_iter.next() {
+            None => {}
+            Some(TtElement::Leaf(tt::Leaf::Punct(it))) if it.char == ',' => {
+                // Tail comma
+                // FIXME: Ignored like env!("NAME", "compile_error message")
+                if let Some(tt) = tt_iter.next()
+                    && !allow_rest_args
+                {
+                    return Err(ExpandError::other(tt.first_span(), "unexpected input"));
+                }
+            }
+            Some(tt) => {
+                return Err(ExpandError::other(tt.first_span(), "unexpected input"));
+            }
+        }
+
+        extracted
+    };
+
     (|| {
         // FIXME: We wrap expression fragments in parentheses which can break this expectation
         // here
@@ -795,7 +821,7 @@ fn parse_string(tt: &tt::TopSubtree) -> Result<(Symbol, Span), ExpandError> {
             TtElement::Subtree(tt, _) => Err(tt.delimiter.open.cover(tt.delimiter.close)),
         }
     })()
-    .map_err(|span| ExpandError::other(span, "expected string literal"))
+    .map_err(expect_literal)
 }
 
 fn include_expand(
@@ -827,7 +853,7 @@ pub fn include_input_to_file_id(
     arg_id: MacroCallId,
     arg: &tt::TopSubtree,
 ) -> Result<EditionedFileId, ExpandError> {
-    let (s, span) = parse_string(arg)?;
+    let (s, span) = parse_string(arg, false)?;
     relative_file(db, arg_id, s.as_str(), false, span)
 }
 
@@ -838,9 +864,9 @@ fn include_bytes_expand(
     span: Span,
 ) -> ExpandResult<tt::TopSubtree> {
     // FIXME: actually read the file here if the user asked for macro expansion
-    let pound = mk_pound(span);
+    let kw = mk_forced_kw(span, sym::include_bytes);
     let res = quote! {span =>
-        builtin #pound include_bytes
+        #kw
     };
     ExpandResult::ok(res)
 }
@@ -851,7 +877,7 @@ fn include_str_expand(
     tt: &tt::TopSubtree,
     call_site: Span,
 ) -> ExpandResult<tt::TopSubtree> {
-    let (path, input_span) = match parse_string(tt) {
+    let (path, input_span) = match parse_string(tt, false) {
         Ok(it) => it,
         Err(e) => {
             return ExpandResult::new(
@@ -889,7 +915,7 @@ fn env_expand(
     tt: &tt::TopSubtree,
     span: Span,
 ) -> ExpandResult<tt::TopSubtree> {
-    let (key, span) = match parse_string(tt) {
+    let (key, span) = match parse_string(tt, true) {
         Ok(it) => it,
         Err(e) => {
             return ExpandResult::new(
@@ -927,7 +953,7 @@ fn option_env_expand(
     tt: &tt::TopSubtree,
     call_site: Span,
 ) -> ExpandResult<tt::TopSubtree> {
-    let (key, span) = match parse_string(tt) {
+    let (key, span) = match parse_string(tt, false) {
         Ok(it) => it,
         Err(e) => {
             return ExpandResult::new(
@@ -982,6 +1008,6 @@ fn pattern_type_expand(
 ) -> ExpandResult<tt::TopSubtree> {
     let mut tt = tt.clone();
     tt.set_top_subtree_delimiter_kind(tt::DelimiterKind::Invisible);
-    let pound = mk_pound(call_site);
-    ExpandResult::ok(quote! {call_site => builtin #pound pattern_type ( #tt ) })
+    let kw = mk_forced_kw(call_site, sym::pattern_type);
+    ExpandResult::ok(quote! {call_site => #kw ( #tt ) })
 }

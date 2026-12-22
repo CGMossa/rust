@@ -27,6 +27,7 @@ pub const unwinder_private_data_size: usize = cfg_select! {
     all(target_arch = "arm", target_vendor = "apple") => 5,
     all(target_arch = "aarch64", target_pointer_width = "64", not(target_os = "windows")) => 2,
     all(target_arch = "aarch64", target_pointer_width = "64", target_os = "windows") => 6,
+    all(target_arch = "arm64ec", target_pointer_width = "64", target_os = "windows") => 6,
     all(target_arch = "aarch64", target_pointer_width = "32") => 5,
     target_arch = "m68k" => 2,
     any(target_arch = "mips", target_arch = "mips32r6") => 2,
@@ -36,13 +37,18 @@ pub const unwinder_private_data_size: usize = cfg_select! {
     target_arch = "s390x" => 2,
     any(target_arch = "sparc", target_arch = "sparc64") => 2,
     any(target_arch = "riscv64", target_arch = "riscv32") => 2,
-    all(target_family = "wasm", target_os = "emscripten") => 20,
     target_family = "wasm" => 2,
     target_arch = "hexagon" => 5,
     any(target_arch = "loongarch32", target_arch = "loongarch64") => 2,
 };
 
 #[repr(C)]
+// The Itanium C++ ABI requires this type to have "double-word" alignment,
+// which libunwind and libgcc interpret as the maximum alignment of any
+// scalar type on the current target.
+#[cfg_attr(target_pointer_width = "16", repr(align(4)))]
+#[cfg_attr(target_pointer_width = "32", repr(align(8)))]
+#[cfg_attr(target_pointer_width = "64", repr(align(16)))]
 pub struct _Unwind_Exception {
     pub exception_class: _Unwind_Exception_Class,
     pub exception_cleanup: _Unwind_Exception_Cleanup_Fn,
@@ -50,7 +56,7 @@ pub struct _Unwind_Exception {
 }
 
 // Check the size of _Unwind_Exception against the source of truth when using the unwinding crate.
-#[cfg(target_os = "xous")]
+#[cfg(any(target_os = "xous", target_os = "qtee"))]
 const _: () = {
     assert!(size_of::<unwinding::abi::UnwindException>() == size_of::<_Unwind_Exception>());
 };

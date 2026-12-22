@@ -3,7 +3,7 @@
 #![allow(unused_mut)]
 #![allow(unused_variables)]
 
-#![feature(box_patterns)]
+#![feature(deref_patterns)]
 
 enum E {
     StructVar { boxed: Box<i32> }
@@ -13,18 +13,6 @@ fn main() {
 
     // Test matching each shorthand notation for field patterns.
     let mut a = E::StructVar { boxed: Box::new(3) };
-    match a {
-        E::StructVar { box boxed } => { }
-    }
-    match a {
-        E::StructVar { box ref boxed } => { }
-    }
-    match a {
-        E::StructVar { box mut boxed } => { }
-    }
-    match a {
-        E::StructVar { box ref mut boxed } => { }
-    }
     match a {
         E::StructVar { ref boxed } => { }
     }
@@ -39,10 +27,10 @@ fn main() {
     // moved `boxed`
     let mut a = E::StructVar { boxed: Box::new(3) };
     match a {
-        E::StructVar { boxed: box ref mut num } => { }
-    }
-    match a {
         E::StructVar { boxed: ref mut num } => { }
     }
 
 }
+
+//@ reference: patterns.destructure.named-field-shorthand
+//@ reference: patterns.struct.binding-shorthand

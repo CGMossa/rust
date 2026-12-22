@@ -1,5 +1,5 @@
 use proc_macro2::Ident;
-use quote::quote;
+use quote::{ToTokens, quote};
 
 struct Attributes {
     ignore: bool,
@@ -96,9 +96,41 @@ fn stable_hash_derive_with_mode(
 
 fn stable_hash_discriminant(s: &mut synstructure::Structure<'_>) -> proc_macro2::TokenStream {
     match s.ast().data {
-        syn::Data::Enum(_) => quote! {
-            ::std::mem::discriminant(self).stable_hash(__hcx, __hasher);
-        },
+        syn::Data::Enum(_) => {
+            // For stable hashing, use a fake discriminant based on the syntactic
+            // ordering of enum variants, not the actual runtime discriminant.
+            // This helps to keep stable hashes consistent between stage1 and stage2.
+            let n_variants = s.variants().len();
+
+            // If this enum has no variants (and is therefore uninhabited),
+            // matching on `self` will cause the compiler to realise that all
+            // subsequent code is unreachable, triggering unhelpful warnings.
+
+            let discr_ty = match n_variants {
+                0 => return quote! {},
+                ..=256 => "u8",
+                ..=65536 => "u16",
+                _ => panic!(
+                    "deriving StableHash for an enum with more than 65536 variants is unsupported (was: {n_variants})"
+                ),
+            };
+
+            let discr_ty = proc_macro2::Ident::new(discr_ty, proc_macro2::Span::mixed_site());
+
+            let mut match_arms = proc_macro2::TokenStream::new();
+            for (discriminant, variant) in s.variants().iter().enumerate() {
+                let discriminant = proc_macro2::Literal::usize_unsuffixed(discriminant);
+                let pat = variant.pat();
+                quote! { #pat => #discriminant, }.to_tokens(&mut match_arms);
+            }
+
+            quote! {{
+                let discr: #discr_ty = match *self {
+                    #match_arms
+                };
+                discr.stable_hash(__hcx, __hasher)
+            }}
+        }
         syn::Data::Struct(_) => quote! {},
         syn::Data::Union(_) => panic!("cannot derive on union"),
     }

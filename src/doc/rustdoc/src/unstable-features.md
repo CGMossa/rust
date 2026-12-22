@@ -75,8 +75,21 @@ on them: `#[doc(notable_trait)]`. This means that you can apply this attribute
 to your own trait to include it in the "Notable traits" dialog in documentation.
 
 In addition to the "Notable traits" dialog, every type that implements a
-`#[doc(notable_trait)]` trait renders a colored badge for that trait at the top
+`#[doc(notable_trait)]` trait renders a badge for that trait at the top
 of its page, making the relationship easy to spot when browsing the type.
+To set a color for the badge, write `#[doc(notable_trait(color="red"))]` or
+one of the other colors in the list (from the [ANSI 3 bit terminal palette][]):
+
+[ANSI 3 bit terminal palette]: https://en.wikipedia.org/wiki/ANSI_escape_code#3-bit_and_4-bit
+
+- grey
+- red
+- green
+- yellow
+- blue
+- magenta
+- cyan
+- transparent
 
 The `#[doc(notable_trait)]` attribute currently requires the `#![feature(doc_notable_trait)]`
 feature gate. For more information, see [its chapter in the Unstable Book][unstable-notable_trait]
@@ -130,7 +143,7 @@ To do so, the `#[doc(keyword = "...")]` attribute is used. Example:
 
 /// Some documentation about the keyword.
 #[doc(keyword = "break")]
-mod empty_mod {}
+const _: () = ();
 ```
 
 ### Document builtin attributes
@@ -147,7 +160,7 @@ To do so, the `#[doc(attribute = "...")]` attribute is used. Example:
 
 /// Some documentation about the attribute.
 #[doc(attribute = "repr")]
-mod empty_mod {}
+const _: () = ();
 ```
 
 ### Use the Rust logo as the crate logo
@@ -210,17 +223,15 @@ This is very easy to use in scripts that manually invoke rustdoc, but it's also 
 performs O(crates) work on every crate, meaning it performs O(crates<sup>2</sup>) work. When
 `--write-doc-meta-dir` and/or `--read-doc-meta-dir` are supplied, this is turned off.
 
-When `--write-doc-meta-dir` is supplied, rustdoc will write the crate's metadata to that directory.
-If this parameter is supplied but `--read-doc-meta-dir` isn't, it runs in *intermediate mode*:
-some pages may be written to the output dir, but there is a lot of functionality that won't work
-until rustdoc is run in *finalize mode*.
+When `--write-doc-meta-dir` is supplied, rustdoc will write the crate's shared metadata to
+that directory. This is an *intermediate mode* where it may write some files to the doc output
+directory, but some features won't work until it is finalized.
 
-When `--read-doc-meta-dir` is supplied, rustdoc runs in *finalize mode*. It will read the data from
-the supplied directory, and will write it to the doc output directory in the form that the web
-frontend will use.
+When `--read-doc-meta-dir` is supplied, rustdoc runs in *finalize mode*. No crate source code is
+passed to rustdoc when it runs in this mode. Multiple `--read-doc-meta-dir` can be passed to
+rustdoc, so your build system can split the state between multiple directories if that helps.
 
-If both `--write-doc-meta-dir` and `--read-doc-meta-dir` are specified, the crate metadata will be
-written to both the HTML `--out-dir` and to the supplied `--write-doc-meta-dir`.
+`--write-doc-meta-dir` and `--read-doc-meta-dir` cannot both be passed to the same rustdoc invocation.
 
 ```console
 $ rustdoc crate1.rs --out-dir=doc
@@ -234,11 +245,30 @@ rd_("fcrate1fcrate2")
 To delay shared-data merging until the end of a build, so that you only have to perform O(crates)
 work, use `--write-doc-meta-dir` on every crate, and the last will use `--read-doc-meta-dir`.
 
+You can use separate metadata directories:
+
 ```console
-$ rustdoc +nightly crate1.rs --write-doc-meta=crate1.d -Zunstable-options
+$ rustdoc +nightly crate1.rs --write-doc-meta-dir=crate1.d -Zunstable-options
 $ cat doc/search.index/crateNames/*
 cat: 'doc/search.index/crateNames/*': No such file or directory
-$ rustdoc +nightly crate2.rs --read-doc-meta=crate1.d -Zunstable-options
+$ rustdoc +nightly crate2.rs --write-doc-meta-dir=crate2.d -Zunstable-options
+$ cat doc/search.index/crateNames/*
+cat: 'doc/search.index/crateNames/*': No such file or directory
+$ rustdoc +nightly --read-doc-meta-dir=crate1.d --read-doc-meta-dir=crate2.d -Zunstable-options
+$ cat doc/search.index/crateNames/*
+rd_("fcrate1fcrate2")
+```
+
+Or you can use a single metadata directory for all of the crates:
+
+```console
+$ rustdoc +nightly crate1.rs --write-doc-meta-dir=meta.d -Zunstable-options
+$ cat doc/search.index/crateNames/*
+cat: 'doc/search.index/crateNames/*': No such file or directory
+$ rustdoc +nightly crate2.rs --write-doc-meta-dir=meta.d -Zunstable-options
+$ cat doc/search.index/crateNames/*
+cat: 'doc/search.index/crateNames/*': No such file or directory
+$ rustdoc +nightly --read-doc-meta-dir=meta.d -Zunstable-options
 $ cat doc/search.index/crateNames/*
 rd_("fcrate1fcrate2")
 ```
@@ -455,14 +485,14 @@ This flag allows you to keep doctest executables around after they're compiled o
 Usually, rustdoc will immediately discard a compiled doctest after it's been tested, but
 with this option, you can keep those binaries around for farther testing.
 
-## `--show-coverage`: calculate the percentage of items with documentation
+## `--coverage`: calculate the percentage of items with documentation
 
  * Tracking issue: [#58154](https://github.com/rust-lang/rust/issues/58154)
 
 Using this flag looks like this:
 
 ```bash
-$ rustdoc src/lib.rs -Z unstable-options --show-coverage
+$ rustdoc src/lib.rs -Z unstable-options --coverage
 ```
 
 It generates something like this:
@@ -509,7 +539,7 @@ Calculating code examples follows these rules:
 If you use the `-o` option with it, it will generate the file into the given older name. For example:
 
 ```shell
-rustdoc foo.rs --show-coverage -o doc
+rustdoc foo.rs --coverage -o doc
 ```
 
 Will generate a `foo.txt` into the `doc` folder. If the `-o` option isn't passed, it will display
@@ -556,8 +586,8 @@ rustup component add --toolchain nightly rust-docs-json
 Then the json files will be present in the `share/doc/rust/json/` directory
 of the rustup toolchain directory.
 
-It can also be used with `--show-coverage`. Take a look at its
-[documentation](#--show-coverage-calculate-the-percentage-of-items-with-documentation) for more
+It can also be used with `--coverage`. Take a look at its
+[documentation](#--coverage-calculate-the-percentage-of-items-with-documentation) for more
 information.
 
 ### doctest
@@ -783,20 +813,6 @@ pass `--doctest-build-arg ARG` for each argument `ARG`.
 ## `--generate-macro-expansion`: Generate macros expansion toggles in source code
 
 This flag enables the generation of toggles to expand macros in the HTML source code pages.
-
-## `--remap-path-scope`: Scopes to which the source remapping should be done
-
-This flag is the equivalent flag from `rustc` `--remap-path-scope`.
-
-Defines which scopes of paths should be remapped by --remap-path-prefix.
-
-### `documentation` scope
-
-`rustdoc` (and by extension `rustc`) have a special `documentation` remapping scope, it
-permits remapping source paths that ends up in the generated documentation.
-
-Currently the scope can only be specified from `rustc`, due to the lack of an equivalent
-`--remap-path-scope` flag in `rustc`.
 
 ## `#[doc(cfg)]` and `#[doc(auto_cfg)]`
 

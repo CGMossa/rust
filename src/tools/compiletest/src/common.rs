@@ -60,6 +60,7 @@ impl TestMode {
 string_enum! {
     #[derive(Clone, Copy, PartialEq, Debug)]
     pub(crate) enum TestSuite {
+        AssemblyGcc => "assembly-gcc",
         AssemblyLlvm => "assembly-llvm",
         CodegenLlvm => "codegen-llvm",
         CodegenUnits => "codegen-units",
@@ -172,7 +173,6 @@ string_enum! {
     pub(crate) enum CompareMode {
         Polonius => "polonius",
         NextSolver => "next-solver",
-        NextSolverCoherence => "next-solver-coherence",
         SplitDwarf => "split-dwarf",
         SplitDwarfSingle => "split-dwarf-single",
     }
@@ -329,6 +329,15 @@ pub(crate) struct Config {
     /// bootstrap option `build.compiletest-allow-stage0=true` and specifying `--stage=0`.
     pub(crate) rustc_path: Utf8PathBuf,
 
+    /// Path to the `compiletest-lint-driver` binary.
+    pub(crate) rustc_lint_driver_path: Option<Utf8PathBuf>,
+
+    /// Path to the libdir for the `compiletest-lint-driver` binary.
+    pub(crate) rustc_lint_driver_lib_path: Option<Utf8PathBuf>,
+
+    /// Path to the sysroot for the `compiletest-lint-driver` binary.
+    pub(crate) rustc_lint_driver_sysroot: Option<Utf8PathBuf>,
+
     /// Path to a *staged* **host** platform cargo executable (unless stage 0 is forced). This
     /// staged `cargo` is only used within `run-make` test recipes during recipe run time (and is
     /// *not* used to compile the test recipes), and so must be staged as there may be differences
@@ -347,6 +356,12 @@ pub(crate) struct Config {
     /// - `/home/ferris/rust/build/x86_64-unknown-linux-gnu/stage0/bin/rustc`
     pub(crate) stage0_rustc_path: Option<Utf8PathBuf>,
 
+    /// Path to the run-make-support .rlib file, used to build `run-make` recipes.
+    pub(crate) run_make_support_rlib: Option<Utf8PathBuf>,
+
+    /// Path to the run-make-support .rmeta file, used to build `run-make` recipes.
+    pub(crate) run_make_support_rmeta: Option<Utf8PathBuf>,
+
     /// Path to the stage 1 or higher `rustc` used to obtain target information via
     /// `--print=all-target-specs-json` and similar queries.
     ///
@@ -355,6 +370,11 @@ pub(crate) struct Config {
     /// compiler, whereas target specs must be obtained from a stage 1+ compiler
     /// (in case the JSON format has changed since the last bootstrap bump).
     pub(crate) query_rustc_path: Option<Utf8PathBuf>,
+
+    /// Path to the libraries needed to run the compiler at [`Self::query_rustc_path`].
+    ///
+    /// If unset, [`Self::host_compile_lib_path`] will be used instead.
+    pub(crate) query_rustc_lib_path: Option<Utf8PathBuf>,
 
     /// Path to the `rustdoc`-under-test. Like [`Self::rustc_path`], this `rustdoc` is *staged*.
     pub(crate) rustdoc_path: Option<Utf8PathBuf>,
@@ -542,6 +562,11 @@ pub(crate) struct Config {
     /// *only* applied to the [`PassFailMode::RunPass`] test crate and not its auxiliaries.
     pub(crate) optimize_tests: bool,
 
+    /// Whether rustdoc should disable CSS/JS minification when generating docs for tests.
+    ///
+    /// Forwarded from bootstrap's `build.docs-minification = false`.
+    pub(crate) disable_minification: bool,
+
     /// Target platform tuple.
     pub(crate) target: String,
 
@@ -598,38 +623,6 @@ pub(crate) struct Config {
     /// Is LLVM a system LLVM.
     pub(crate) system_llvm: bool,
 
-    /// Path to the android tools.
-    ///
-    /// Note: this is only used for android gdb debugger script in the debuginfo test suite.
-    ///
-    /// FIXME: take a look at this; this is piggy-backing off of gdb code paths but only for
-    /// `arm-linux-androideabi` target.
-    pub(crate) android_cross_path: Option<Utf8PathBuf>,
-
-    /// Extra parameter to run adb on `arm-linux-androideabi`.
-    ///
-    /// FIXME: is this *only* `arm-linux-androideabi`, or is it also for other Tier 2/3 android
-    /// targets?
-    ///
-    /// FIXME: take a look at this; this is piggy-backing off of gdb code paths but only for
-    /// `arm-linux-androideabi` target.
-    pub(crate) adb_path: Option<Utf8PathBuf>,
-
-    /// Extra parameter to run test suite on `arm-linux-androideabi`.
-    ///
-    /// FIXME: is this *only* `arm-linux-androideabi`, or is it also for other Tier 2/3 android
-    /// targets?
-    ///
-    /// FIXME: take a look at this; this is piggy-backing off of gdb code paths but only for
-    /// `arm-linux-androideabi` target.
-    pub(crate) adb_test_dir: Option<Utf8PathBuf>,
-
-    /// Status whether android device available or not. When unavailable, this will cause tests to
-    /// panic when the test binary is attempted to be run.
-    ///
-    /// FIXME: take a look at this; this also influences adb in gdb code paths in a strange way.
-    pub(crate) adb_device_status: bool,
-
     /// Verbose dump a lot of info.
     ///
     /// FIXME: this is *way* too coarse; the user can't select *which* info to verbosely dump.
@@ -655,6 +648,9 @@ pub(crate) struct Config {
     /// model, different trait solver, different debugger, etc.).
     pub(crate) compare_mode: Option<CompareMode>,
 
+    /// UI tests whose output checks are disabled, keyed by test path and revision.
+    pub(crate) ignore_compare_mode_output: HashMap<Utf8PathBuf, HashSet<String>>,
+
     /// If true, this will generate a coverage file with UI test files that run `MachineApplicable`
     /// diagnostics but are missing `run-rustfix` annotations. The generated coverage file is
     /// created in `$test_suite_build_root/rustfix_missing_coverage.txt`
@@ -665,6 +661,9 @@ pub(crate) struct Config {
 
     /// Whether to run `offload` autodiff tests.
     pub(crate) has_offload: bool,
+
+    /// Whether to run tests with the `tpde` LLVM backend
+    pub(crate) has_tpde: bool,
 
     /// The current Rust channel info.
     ///
@@ -763,11 +762,19 @@ pub(crate) struct Config {
     pub(crate) parallel_frontend_threads: u32,
     /// Number of times to execute each test.
     pub(crate) iteration_count: u32,
+
+    pub(crate) wasm_proc_macros: bool,
 }
 
 impl Config {
     pub(crate) const DEFAULT_PARALLEL_FRONTEND_THREADS: u32 = 1;
     pub(crate) const DEFAULT_ITERATION_COUNT: u32 = 1;
+
+    pub(crate) fn skip_output_checks(&self, file: &Utf8Path, revision: Option<&str>) -> bool {
+        self.ignore_compare_mode_output
+            .get(file)
+            .is_some_and(|revisions| revisions.contains(revision.unwrap_or_default()))
+    }
 
     /// FIXME: this run scheme is... confusing.
     pub(crate) fn run_enabled(&self) -> bool {
@@ -839,6 +846,10 @@ impl Config {
         // name, such as `wasm32-wasip1-threads`.
         if self.target.starts_with("wasm") {
             return self.target.contains("threads");
+        }
+        // UEFI targets don't have threads.
+        if self.target.contains("uefi") {
+            return false;
         }
         true
     }
@@ -1183,7 +1194,10 @@ pub(crate) fn query_rustc_output(
     let query_rustc_path = config.query_rustc_path.as_deref().unwrap_or(&config.rustc_path);
 
     let mut command = Command::new(query_rustc_path);
-    add_dylib_path(&mut command, iter::once(&config.host_compile_lib_path));
+    add_dylib_path(
+        &mut command,
+        iter::once(config.query_rustc_lib_path.as_deref().unwrap_or(&config.host_compile_lib_path)),
+    );
     command.args(&config.target_rustcflags).args(args);
     command.env("RUSTC_BOOTSTRAP", "1");
     command.envs(envs);
@@ -1196,7 +1210,8 @@ pub(crate) fn query_rustc_output(
     };
     if !output.status.success() {
         fatal!(
-            "failed to run {command:?}\n--- stdout\n{}\n--- stderr\n{}",
+            "failed to run {command:?}\n{}\n--- stdout\n{}\n--- stderr\n{}",
+            output.status,
             String::from_utf8(output.stdout).unwrap(),
             String::from_utf8(output.stderr).unwrap(),
         );
@@ -1256,7 +1271,6 @@ pub(crate) fn expected_output_path(
 pub(crate) const UI_EXTENSIONS: &[&str] = &[
     UI_STDERR,
     UI_SVG,
-    UI_WINDOWS_SVG,
     UI_STDOUT,
     UI_FIXED,
     UI_RUN_STDERR,
@@ -1269,7 +1283,6 @@ pub(crate) const UI_EXTENSIONS: &[&str] = &[
 ];
 pub(crate) const UI_STDERR: &str = "stderr";
 pub(crate) const UI_SVG: &str = "svg";
-pub(crate) const UI_WINDOWS_SVG: &str = "windows.svg";
 pub(crate) const UI_STDOUT: &str = "stdout";
 pub(crate) const UI_FIXED: &str = "fixed";
 pub(crate) const UI_RUN_STDERR: &str = "run.stderr";

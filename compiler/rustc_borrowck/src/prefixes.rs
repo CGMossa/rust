@@ -62,8 +62,12 @@ impl<'tcx> Iterator for Prefixes<'tcx> {
                         | ProjectionElem::Subslice { .. }
                         | ProjectionElem::OpaqueCast { .. }
                         | ProjectionElem::ConstantIndex { .. }
-                        | ProjectionElem::Index(_) => {
+                        | ProjectionElem::Index(_)
+                        | ProjectionElem::Wrap(_) => {
                             cursor = cursor_base;
+                        }
+                        ProjectionElem::PhantomDeref => {
+                            unreachable!("PhantomDeref should not be present in prefixes")
                         }
                         ProjectionElem::Deref => {
                             match self.kind {
@@ -82,6 +86,9 @@ impl<'tcx> Iterator for Prefixes<'tcx> {
                                 }
                             }
                         }
+
+                        // FIXME(scrabsha):
+                        ProjectionElem::View(_) => unimplemented!(),
                     }
                 }
             }

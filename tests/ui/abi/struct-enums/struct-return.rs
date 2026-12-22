@@ -1,5 +1,4 @@
 //@ run-pass
-//@ ignore-backends: gcc
 
 #![allow(dead_code)]
 
@@ -121,3 +120,5 @@ pub fn main() {
     test3();
     test4();
 }
+
+//@ reference: layout.repr.c.struct.size-field-offset

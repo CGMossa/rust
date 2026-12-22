@@ -1,23 +1,21 @@
 use std::{cmp, fmt};
 
-use rustc_abi as abi;
 use rustc_abi::{
-    AddressSpace, Align, ExternAbi, FieldIdx, FieldsShape, HasDataLayout, LayoutData, PointeeInfo,
-    PointerKind, Primitive, ReprFlags, ReprOptions, Scalar, Size, TagEncoding, TargetDataLayout,
-    TyAbiInterface, VariantIdx, Variants,
+    self as abi, AddressSpace, Align, ExternAbi, FieldIdx, FieldsShape, HasDataLayout, LayoutData,
+    PointeeInfo, PointerKind, Primitive, ReprFlags, ReprOptions, Scalar, Signedness, Size,
+    TagEncoding, TargetDataLayout, TyAbiInterface, VariantIdx, Variants,
 };
-use rustc_data_structures::Limit;
-use rustc_errors::{
-    Diag, DiagArgValue, DiagCtxtHandle, Diagnostic, EmissionGuarantee, IntoDiagArg, Level,
-};
+use rustc_attr_ir::lang_items::LangItem;
+use rustc_errors::{Diag, DiagArgValue, DiagCtxtHandle, Diagnostic, IntoDiagArg, Level};
 use rustc_hir as hir;
-use rustc_hir::LangItem;
 use rustc_hir::def_id::DefId;
 use rustc_macros::{StableHash, TyDecodable, TyEncodable, extension};
 use rustc_session::config::OptLevel;
-use rustc_span::{DUMMY_SP, ErrorGuaranteed, Span, Symbol, sym};
+use rustc_span::{DUMMY_SP, ErrorGuaranteed, Span, Spanned, Symbol, bug, span_bug, sym};
+use rustc_structures::Limit;
 use rustc_target::callconv::FnAbi;
 use rustc_target::spec::{HasTargetSpec, HasX86AbiOpt, Target, X86Abi};
+use rustc_type_ir::Const;
 use tracing::debug;
 
 use crate::middle::codegen_fn_attrs::CodegenFnAttrFlags;
@@ -29,19 +27,19 @@ use crate::ty::{self, CoroutineArgsExt, Ty, TyCtxt, TypeVisitableExt, Unnormaliz
 #[extension(pub trait IntegerExt)]
 impl abi::Integer {
     #[inline]
-    fn to_ty<'tcx>(&self, tcx: TyCtxt<'tcx>, signed: bool) -> Ty<'tcx> {
+    fn to_ty<'tcx>(&self, tcx: TyCtxt<'tcx>, signedness: Signedness) -> Ty<'tcx> {
         use abi::Integer::{I8, I16, I32, I64, I128};
-        match (*self, signed) {
-            (I8, false) => tcx.types.u8,
-            (I16, false) => tcx.types.u16,
-            (I32, false) => tcx.types.u32,
-            (I64, false) => tcx.types.u64,
-            (I128, false) => tcx.types.u128,
-            (I8, true) => tcx.types.i8,
-            (I16, true) => tcx.types.i16,
-            (I32, true) => tcx.types.i32,
-            (I64, true) => tcx.types.i64,
-            (I128, true) => tcx.types.i128,
+        match (*self, signedness) {
+            (I8, Signedness::Unsigned) => tcx.types.u8,
+            (I16, Signedness::Unsigned) => tcx.types.u16,
+            (I32, Signedness::Unsigned) => tcx.types.u32,
+            (I64, Signedness::Unsigned) => tcx.types.u64,
+            (I128, Signedness::Unsigned) => tcx.types.u128,
+            (I8, Signedness::Signed) => tcx.types.i8,
+            (I16, Signedness::Signed) => tcx.types.i16,
+            (I32, Signedness::Signed) => tcx.types.i32,
+            (I64, Signedness::Signed) => tcx.types.i64,
+            (I128, Signedness::Signed) => tcx.types.i128,
         }
     }
 
@@ -83,7 +81,7 @@ impl abi::Integer {
         repr: &ReprOptions,
         min_negative: i128,
         max_positive: u128,
-    ) -> (abi::Integer, bool) {
+    ) -> (abi::Integer, Signedness) {
         assert!(
             min_negative >= 0 || max_positive <= i128::MAX.cast_unsigned(),
             "No type can represent the full range of {min_negative}..={max_positive}",
@@ -102,15 +100,18 @@ impl abi::Integer {
 
         if let Some(ity) = repr.int {
             let discr = abi::Integer::from_attr(&tcx, ity);
-            let fit = if ity.is_signed() { signed_fit } else { unsigned_fit };
+            let fit = match ity.signedness() {
+                Signedness::Signed => signed_fit,
+                Signedness::Unsigned => unsigned_fit,
+            };
             if discr < fit {
                 bug!(
-                    "Integer::repr_discr: `#[repr]` hint too small for \
+                    "Integer::discr_range_of_repr: `#[repr]` hint too small for \
                       discriminant range of enum `{}`",
                     ty
                 )
             }
-            return (discr, ity.is_signed());
+            return (discr, ity.signedness());
         }
 
         let at_least = if repr.c() {
@@ -125,9 +126,9 @@ impl abi::Integer {
         // Pick the smallest fit. Prefer unsigned; that matches clang in cases where this makes a
         // difference (https://godbolt.org/z/h4xEasW1d) so it is crucial for repr(C).
         if unsigned_fit <= signed_fit {
-            (cmp::max(unsigned_fit, at_least), false)
+            (cmp::max(unsigned_fit, at_least), Signedness::Unsigned)
         } else {
-            (cmp::max(signed_fit, at_least), true)
+            (cmp::max(signed_fit, at_least), Signedness::Signed)
         }
     }
 }
@@ -139,9 +140,24 @@ impl abi::Float {
         use abi::Float::*;
         match *self {
             F16 => tcx.types.f16,
+            F16B => Ty::new_adt(
+                tcx,
+                tcx.adt_def(tcx.require_lang_item(LangItem::F16B, DUMMY_SP)),
+                ty::GenericArgs::empty(),
+            ),
             F32 => tcx.types.f32,
             F64 => tcx.types.f64,
+            X87F80 => Ty::new_adt(
+                tcx,
+                tcx.adt_def(tcx.require_lang_item(LangItem::X87F80Raw, DUMMY_SP)),
+                ty::GenericArgs::empty(),
+            ),
             F128 => tcx.types.f128,
+            PpcF128 => Ty::new_adt(
+                tcx,
+                tcx.adt_def(tcx.require_lang_item(LangItem::PpcF128, DUMMY_SP)),
+                ty::GenericArgs::empty(),
+            ),
         }
     }
 
@@ -161,7 +177,8 @@ impl Primitive {
     #[inline]
     fn to_ty<'tcx>(&self, tcx: TyCtxt<'tcx>) -> Ty<'tcx> {
         match *self {
-            Primitive::Int(i, signed) => i.to_ty(tcx, signed),
+            Primitive::Bool => tcx.types.u8,
+            Primitive::Int(i, signedness) => i.to_ty(tcx, signedness),
             Primitive::Float(f) => f.to_ty(tcx),
             // FIXME(erikdesjardins): handle non-default addrspace ptr sizes
             Primitive::Pointer(_) => Ty::new_mut_ptr(tcx, tcx.types.unit),
@@ -173,11 +190,11 @@ impl Primitive {
     #[inline]
     fn to_int_ty<'tcx>(&self, tcx: TyCtxt<'tcx>) -> Ty<'tcx> {
         match *self {
-            Primitive::Int(i, signed) => i.to_ty(tcx, signed),
+            Primitive::Bool => tcx.types.u8,
+            Primitive::Int(i, signedness) => i.to_ty(tcx, signedness),
             // FIXME(erikdesjardins): handle non-default addrspace ptr sizes
             Primitive::Pointer(_) => {
-                let signed = false;
-                tcx.data_layout().ptr_sized_integer().to_ty(tcx, signed)
+                tcx.data_layout().ptr_sized_integer().to_ty(tcx, Signedness::Unsigned)
             }
             Primitive::Float(_) => bug!("floats do not have an int type"),
         }
@@ -210,7 +227,7 @@ pub enum ValidityRequirement {
 }
 
 impl ValidityRequirement {
-    pub fn from_intrinsic(intrinsic: Symbol) -> Option<Self> {
+    pub fn from_rustc_intrinsic(intrinsic: Symbol) -> Option<Self> {
         match intrinsic {
             sym::assert_inhabited => Some(Self::Inhabited),
             sym::assert_zero_valid => Some(Self::Zero),
@@ -299,8 +316,8 @@ impl<'tcx> fmt::Display for LayoutError<'tcx> {
 }
 
 impl<'tcx> IntoDiagArg for LayoutError<'tcx> {
-    fn into_diag_arg(self, _: &mut Option<std::path::PathBuf>) -> DiagArgValue {
-        self.to_string().into_diag_arg(&mut None)
+    fn full_string(self) -> DiagArgValue {
+        self.to_string().full_string()
     }
 }
 
@@ -320,11 +337,20 @@ impl<'tcx> LayoutCx<'tcx> {
 /// While this is conservative, (aside from constant sizes, only pointers,
 /// newtypes thereof and null pointer optimized enums are allowed), it is
 /// enough to statically check common use cases of transmute.
-#[derive(Copy, Clone, Debug)]
+#[derive(Clone, Debug)]
 pub enum SizeSkeleton<'tcx> {
     /// Any statically computable Layout.
     /// Alignment can be `None` if unknown.
     Known(Size, Option<Align>),
+
+    /// An array with unevaluated const lengths.
+    Array {
+        /// The base size, including the element size and all known array
+        /// lengths accumulated.
+        base: Size,
+        align: Option<Align>,
+        const_lens: Vec<Const<TyCtxt<'tcx>>>,
+    },
 
     /// A potentially-wide pointer.
     Pointer {
@@ -366,11 +392,12 @@ impl<'tcx> SizeSkeleton<'tcx> {
                 Limit(0) => Limit(2),
                 limit => limit * 2,
             };
-            let reported = tcx.dcx().emit_err(crate::error::RecursionLimitReachedSizeSkeleton {
-                span,
-                ty,
-                suggested_limit,
-            });
+            let reported =
+                tcx.dcx().emit_err(crate::diagnostics::RecursionLimitReachedSizeSkeleton {
+                    span,
+                    ty,
+                    suggested_limit,
+                });
             return Err(tcx.arena.alloc(LayoutError::ReferencesError(reported)));
         }
 
@@ -378,7 +405,7 @@ impl<'tcx> SizeSkeleton<'tcx> {
         let err = match tcx.layout_of(typing_env.as_query_input(ty)) {
             Ok(layout) => {
                 if layout.is_sized() {
-                    return Ok(SizeSkeleton::Known(layout.size, Some(layout.align.abi)));
+                    return Ok(SizeSkeleton::Known(layout.size, Some(layout.align)));
                 } else {
                     // Just to be safe, don't claim a known layout for unsized types.
                     return Err(tcx.arena.alloc(LayoutError::Unknown(ty)));
@@ -395,7 +422,7 @@ impl<'tcx> SizeSkeleton<'tcx> {
             ) => return Err(e),
         };
 
-        match *ty.kind() {
+        match ty.kind() {
             ty::Ref(_, pointee, _) | ty::RawPtr(pointee, _) => {
                 let non_zero = !ty.is_raw_ptr();
 
@@ -433,7 +460,7 @@ impl<'tcx> SizeSkeleton<'tcx> {
                     }
                     ty::Error(guar) => {
                         // Fixes ICE #124031
-                        return Err(tcx.arena.alloc(LayoutError::ReferencesError(*guar)));
+                        return Err(tcx.arena.alloc(LayoutError::ReferencesError(guar)));
                     }
                     _ => bug!(
                         "SizeSkeleton::compute({ty}): layout errored ({err:?}), yet \
@@ -457,9 +484,25 @@ impl<'tcx> SizeSkeleton<'tcx> {
                                 .checked_mul(c)
                                 .ok_or_else(|| &*tcx.arena.alloc(LayoutError::SizeOverflow(ty)))?;
                             // Alignment is unchanged by arrays.
-                            return Ok(SizeSkeleton::Known(Size::from_bytes(size), a));
+                            Ok(SizeSkeleton::Known(Size::from_bytes(size), a))
+                        } else if s.bytes() == 0 {
+                            Ok(SizeSkeleton::Known(s, a))
+                        } else {
+                            Ok(SizeSkeleton::Array { base: s, align: a, const_lens: vec![len] })
                         }
-                        Err(err)
+                    }
+                    SizeSkeleton::Array { mut base, align, mut const_lens } => {
+                        match len_eval {
+                            Some(c) => {
+                                base = Size::from_bytes(base.bytes().checked_mul(c).ok_or_else(
+                                    || &*tcx.arena.alloc(LayoutError::SizeOverflow(ty)),
+                                )?);
+                            }
+                            None => {
+                                const_lens.push(len);
+                            }
+                        }
+                        Ok(SizeSkeleton::Array { base, align, const_lens })
                     }
                     SizeSkeleton::Pointer { .. } => Err(err),
                 }
@@ -523,6 +566,9 @@ impl<'tcx> SizeSkeleton<'tcx> {
                                     return Err(err);
                                 }
                             }
+                            SizeSkeleton::Array { .. } => {
+                                return Err(err);
+                            }
                             SizeSkeleton::Pointer { .. } => {
                                 if ptr.is_some() {
                                     return Err(err);
@@ -576,7 +622,8 @@ impl<'tcx> SizeSkeleton<'tcx> {
                     // But in the case of `!null` patterns we need to note that in the
                     // raw pointer.
                     ty::PatternKind::NotNull => match base? {
-                        SizeSkeleton::Known(..) => base,
+                        known @ SizeSkeleton::Known(..) => Ok(known),
+                        array @ SizeSkeleton::Array { .. } => Ok(array),
                         SizeSkeleton::Pointer { non_zero: _, tail } => {
                             Ok(SizeSkeleton::Pointer { non_zero: true, tail })
                         }
@@ -588,12 +635,16 @@ impl<'tcx> SizeSkeleton<'tcx> {
         }
     }
 
-    pub fn same_size(self, other: SizeSkeleton<'tcx>) -> bool {
+    pub fn same_size(&self, other: &SizeSkeleton<'tcx>) -> bool {
         match (self, other) {
             (SizeSkeleton::Known(a, _), SizeSkeleton::Known(b, _)) => a == b,
             (SizeSkeleton::Pointer { tail: a, .. }, SizeSkeleton::Pointer { tail: b, .. }) => {
                 a == b
             }
+            (
+                SizeSkeleton::Array { base: a, const_lens: al, .. },
+                SizeSkeleton::Array { base: b, const_lens: bl, .. },
+            ) => a == b && al == bl,
             _ => false,
         }
     }
@@ -822,7 +873,7 @@ where
                     ty::Adt(def, _) => def.variant(variant_index).fields.len(),
                     _ => bug!("`ty_and_layout_for_variant` on unexpected type {}", this.ty),
                 };
-                tcx.mk_layout(LayoutData::uninhabited_variant(cx, variant_index, fields))
+                tcx.mk_layout(LayoutData::uninhabited_variant(variant_index, fields))
             }
 
             Variants::Multiple { .. } => {
@@ -854,7 +905,7 @@ where
                 }
             };
 
-            match *this.ty.kind() {
+            match this.ty.kind() {
                 ty::Bool
                 | ty::Char
                 | ty::Int(_)
@@ -997,10 +1048,12 @@ where
                 ty::Tuple(tys) => TyMaybeWithLayout::Ty(tys[i]),
 
                 // ADTs.
-                ty::Adt(def, args) => {
+                ty::Adt(def, args) | ty::View(def, args, _) => {
                     match this.variants {
                         Variants::Single { index } => {
                             let field = &def.variant(index).fields[FieldIdx::from_usize(i)];
+                            // Below we call `layout_of` which performs normalization, so we do not
+                            // need it here.
                             TyMaybeWithLayout::Ty(field.ty(tcx, args).skip_norm_wip())
                         }
                         Variants::Empty => panic!("there is no field in Variants::Empty types"),
@@ -1050,25 +1103,46 @@ where
         // attributes in LLVM have compile-time cost even in unoptimized builds).
         let optimize = tcx.sess.opts.optimize != OptLevel::No;
 
-        let pointee_info = match *this.ty.kind() {
+        let pointee_info = match this.ty.kind() {
             ty::RawPtr(_, _) | ty::FnPtr(..) if offset.bytes() == 0 => {
                 Some(PointeeInfo { safe: None, size: Size::ZERO, align: Align::ONE })
             }
             ty::Ref(_, ty, mt) if offset.bytes() == 0 => {
                 tcx.layout_of(typing_env.as_query_input(ty)).ok().map(|layout| {
-                    let kind = match mt {
+                    let kind;
+                    let size;
+
+                    match mt {
                         hir::Mutability::Not => {
                             let frozen = optimize && ty.is_freeze(tcx, typing_env);
-                            PointerKind::SharedRef { frozen }
+                            kind = PointerKind::SharedRef { frozen };
+
+                            // Set the `size` to zero for non-frozen shared references.
+                            //
+                            // `PointeeInfo::size` is defined to allow adding spurious reads.
+                            // Adding spurious reads is only valid for `&Freeze` and `&mut Unpin`
+                            // references, as otherwise the spurious read can invalidate aliasing
+                            // references.
+                            //
+                            // See discussions in
+                            // - https://github.com/rust-lang/unsafe-code-guidelines/issues/381
+                            // - https://github.com/llvm/llvm-project/pull/218413
+                            // - https://discourse.llvm.org/t/interaction-of-noalias-and-dereferenceable/66979
+                            size = layout.size * frozen as _;
                         }
                         hir::Mutability::Mut => {
                             let unpin = optimize
                                 && ty.is_unpin(tcx, typing_env)
                                 && ty.is_unsafe_unpin(tcx, typing_env);
-                            PointerKind::MutableRef { unpin }
+                            kind = PointerKind::MutableRef { unpin };
+
+                            // Set the `size` to zero for non-unpin unique references.
+                            // See the above comment for reasons to do this.
+                            size = layout.size * unpin as _;
                         }
                     };
-                    PointeeInfo { safe: Some(kind), size: layout.size, align: layout.align.abi }
+
+                    PointeeInfo { safe: Some(kind), size, align: layout.align }
                 })
             }
 
@@ -1076,29 +1150,17 @@ where
                 if offset.bytes() == 0
                     && let Some(pointee) = this.ty.boxed_ty() =>
             {
-                tcx.layout_of(typing_env.as_query_input(pointee)).ok().map(|layout| PointeeInfo {
-                    safe: Some(PointerKind::Box {
-                        // Same logic as for mutable references above.
-                        unpin: optimize
-                            && pointee.is_unpin(tcx, typing_env)
-                            && pointee.is_unsafe_unpin(tcx, typing_env),
-                        global: this.ty.is_box_global(tcx),
-                    }),
-                    size: layout.size,
-                    align: layout.align.abi,
-                })
-            }
+                tcx.layout_of(typing_env.as_query_input(pointee)).ok().map(|layout| {
+                    // Same logic as for mutable references above.
+                    let unpin = optimize
+                        && pointee.is_unpin(tcx, typing_env)
+                        && pointee.is_unsafe_unpin(tcx, typing_env);
+                    let size = layout.size * unpin as _;
 
-            ty::Adt(adt_def, ..) if adt_def.is_maybe_dangling() => {
-                Self::ty_and_layout_pointee_info_at(this.field(cx, 0), cx, offset).map(|info| {
                     PointeeInfo {
-                        // Mark the pointer as raw
-                        // (thus removing noalias/readonly/etc in case of the llvm backend)
-                        safe: None,
-                        // Make sure we don't assert dereferenceability of the pointer.
-                        size: Size::ZERO,
-                        // Preserve the alignment assertion! That is required even inside `MaybeDangling`.
-                        align: info.align,
+                        safe: Some(PointerKind::Box { unpin, global: this.ty.is_box_global(tcx) }),
+                        size,
+                        align: layout.align,
                     }
                 })
             }
@@ -1178,6 +1240,21 @@ where
                     }
                 }
 
+                // Patch result if we are a MaybeDangling-like type.
+                if this.ty.is_like_maybe_dangling()
+                    && let Some(info) = result
+                {
+                    result = Some(PointeeInfo {
+                        // Mark the pointer as raw
+                        // (thus removing noalias/readonly/etc in case of the llvm backend)
+                        safe: None,
+                        // Make sure we don't assert dereferenceability of the pointer.
+                        size: Size::ZERO,
+                        // Preserve the alignment assertion! That is required even inside `MaybeDangling`.
+                        align: info.align,
+                    });
+                }
+
                 result
             }
         };
@@ -1196,6 +1273,10 @@ where
         matches!(this.ty.kind(), ty::Adt(..))
     }
 
+    fn is_enum(this: TyAndLayout<'tcx>) -> bool {
+        matches!(this.ty.kind(), ty::Adt(def, _) if def.is_enum())
+    }
+
     fn is_never(this: TyAndLayout<'tcx>) -> bool {
         matches!(this.ty.kind(), ty::Never)
     }
@@ -1210,6 +1291,18 @@ where
 
     fn is_transparent(this: TyAndLayout<'tcx>) -> bool {
         matches!(this.ty.kind(), ty::Adt(def, _) if def.repr().transparent())
+    }
+
+    /// Is this type `core::num::Complex<T>`?
+    fn is_complex_number_lang_item(this: TyAndLayout<'tcx>, cx: &C) -> bool {
+        let Some(def) = this.ty.ty_adt_def() else { return false };
+        cx.tcx().is_lang_item(def.did(), LangItem::Complex)
+    }
+
+    /// Is this type `core::arch::{x86, x86_64}::x87_f80`?
+    fn is_x87_f80_lang_item(this: TyAndLayout<'tcx>, cx: &C) -> bool {
+        let Some(def) = this.ty.ty_adt_def() else { return false };
+        cx.tcx().is_lang_item(def.did(), LangItem::X87F80)
     }
 
     fn is_scalable_vector(this: TyAndLayout<'tcx>) -> bool {
@@ -1322,7 +1415,7 @@ pub fn fn_can_unwind(tcx: TyCtxt<'_>, fn_def_id: Option<DefId>, abi: ExternAbi) 
         | RiscvInterruptS
         | RustInvalid
         | Swift
-        | Unadjusted => false,
+        | LlvmIntrinsic => false,
         Rust | RustCall | RustCold | RustPreserveNone | RustTail => {
             tcx.sess.panic_strategy().unwinds()
         }
@@ -1336,8 +1429,8 @@ pub enum FnAbiError<'tcx> {
     Layout(LayoutError<'tcx>),
 }
 
-impl<'a, 'b, G: EmissionGuarantee> Diagnostic<'a, G> for FnAbiError<'b> {
-    fn into_diag(self, dcx: DiagCtxtHandle<'a>, level: Level) -> Diag<'a, G> {
+impl<'a, 'b> Diagnostic<'a> for FnAbiError<'b> {
+    fn into_diag(self, dcx: DiagCtxtHandle<'a>, level: Level) -> Diag<'a> {
         match self {
             Self::Layout(e) => Diag::new(dcx, level, e.to_string()),
         }
@@ -1366,12 +1459,37 @@ pub trait FnAbiOfHelpers<'tcx>: LayoutOfHelpers<'tcx> {
     /// but this hook allows e.g. codegen to return only `&FnAbi` from its
     /// `cx.fn_abi_of_*(...)`, without any `Result<...>` around it to deal with
     /// (and any `FnAbiError`s are turned into fatal errors or ICEs).
+    ///
+    /// Codegen backends should use [`codegen_handle_fn_abi_err`] as implementation.
     fn handle_fn_abi_err(
         &self,
         err: FnAbiError<'tcx>,
         span: Span,
         fn_abi_request: FnAbiRequest<'tcx>,
     ) -> <Self::FnAbiOfResult as MaybeResult<&'tcx FnAbi<'tcx, Ty<'tcx>>>>::Error;
+}
+
+/// Implementation of [`FnAbiOfHelpers::handle_fn_abi_err`] for codegen backends.
+pub fn codegen_handle_fn_abi_err<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    err: FnAbiError<'tcx>,
+    span: Span,
+    fn_abi_request: FnAbiRequest<'tcx>,
+) -> ErrorGuaranteed {
+    match err {
+        FnAbiError::Layout(LayoutError::ReferencesError(guar)) => guar,
+        FnAbiError::Layout(LayoutError::SizeOverflow(_) | LayoutError::InvalidSimd { .. }) => {
+            tcx.dcx().emit_err(Spanned { span, node: err })
+        }
+        _ => match fn_abi_request {
+            FnAbiRequest::OfFnPtr { sig, extra_args } => {
+                span_bug!(span, "`fn_abi_of_fn_ptr({sig}, {extra_args:?})` failed: {err:?}",);
+            }
+            FnAbiRequest::OfInstance { instance, extra_args } => {
+                span_bug!(span, "`fn_abi_of_instance({instance}, {extra_args:?})` failed: {err:?}",);
+            }
+        },
+    }
 }
 
 /// Blanket extension trait for contexts that can compute `FnAbi`s.

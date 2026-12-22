@@ -12,6 +12,38 @@ See also [the Rust Language Design Team's procedures][lang-propose] for proposin
 [a different process]: ./stability.md
 [lang-propose]: https://lang-team.rust-lang.org/how_to/propose.html
 
+## New features
+
+Rust has strong backwards-compatibility guarantees.
+Thus, new features can't just be implemented directly in stable Rust.
+Instead, we have 3 release channels: stable, beta, and nightly.
+See [The Rust Book] for more details on Rust’s train release model.
+
+- **Stable**: this is the latest stable release for general usage.
+- **Beta**: this is the next release (will be stable within 6 weeks).
+- **Nightly**: follows the `main` branch of the repo.
+  This is the only channel where unstable features are intended to be used,
+  which happens via opt-in feature gates.
+
+[The Rust Book]: https://doc.rust-lang.org/book/appendix-07-nightly-rust.html
+
+### Breaking changes
+
+Breaking changes have a [dedicated section][Breaking Changes] in the dev-guide.
+
+### Major changes
+
+See ["What proposal approval do I need?"](https://forge.rust-lang.org/compiler/proposals-and-stabilization.html#what-proposalapproval-do-i-need)
+For a definition of the terms there, see
+["Proposals"](https://forge.rust-lang.org/compiler/proposals-and-stabilization.html#proposals).
+
+**When in doubt, ask [on Zulip].
+It would be a shame to put a lot of work into a PR that ends up not getting merged!**
+
+[on Zulip]: https://rust-lang.zulipchat.com/#narrow/stream/131828-t-compiler
+
+[Breaking Changes]: bug-fix-procedure.md
+
 ## The @rfcbot FCP process
 
 When the change is small, uncontroversial, non-breaking,
@@ -190,7 +222,7 @@ The below steps needs to be followed in order to implement a new unstable featur
     If the feature gate is not set,
     you should either maintain the pre-feature behavior or raise an error,
     depending on what makes sense.
-    Errors should generally use [`rustc_session::errors::feature_err`].
+    Errors should generally use [`rustc_session::diagnostics::feature_err`].
     For an example of adding an error, see [#81015].
 
    For features introducing new syntax, pre-expansion gating should be used instead.
@@ -220,13 +252,12 @@ The below steps needs to be followed in order to implement a new unstable featur
 
 [`GatedSpans`]: https://doc.rust-lang.org/nightly/nightly-rustc/rustc_session/parse/struct.GatedSpans.html
 [#81015]: https://github.com/rust-lang/rust/pull/81015
-[`rustc_session::errors::feature_err`]: https://doc.rust-lang.org/nightly/nightly-rustc/rustc_session/errors/fn.feature_err.html
+[`rustc_session::diagnostics::feature_err`]: https://doc.rust-lang.org/nightly/nightly-rustc/rustc_session/diagnostics/fn.feature_err.html
 [`rustc_ast_passes::feature_gate::check_crate`]: https://doc.rust-lang.org/nightly/nightly-rustc/rustc_ast_passes/feature_gate/fn.check_crate.html
 [value the stability of Rust]: https://github.com/rust-lang/rfcs/blob/master/text/1122-language-semver.md
 [stability in code]: #stability-in-code
 [here]: ./stabilization-guide.md
 [tracking issue]: #tracking-issues
-[add-feature-gate]: ./feature-gates.md#adding-a-feature-gate
 [guidance for compiler flags]: https://forge.rust-lang.org/compiler/proposals-and-stabilization.html?highlight=unstable%20flag#compiler-flags
 [`UnstableOptions`]: https://doc.rust-lang.org/nightly/nightly-rustc/rustc_session/options/struct.UnstableOptions.html
 

@@ -33,7 +33,7 @@ pub(crate) struct HrefContext<'a, 'tcx> {
     pub(crate) file_span: Span,
     /// This field is used to know "how far" from the top of the directory we are to link to either
     /// documentation pages or other source pages.
-    pub(crate) root_path: &'a str,
+    pub(crate) jump_to_def_path_depth: usize,
     /// This field is used to calculate precise local URLs.
     pub(crate) current_href: String,
 }
@@ -58,10 +58,15 @@ pub(crate) fn render_example_with_highlighting(
     tooltip: Option<&Tooltip>,
     playground_button: Option<&str>,
     extra_classes: &[String],
+    edition: Edition,
 ) -> impl Display {
     fmt::from_fn(move |f| {
         write_header("rust-example-rendered", tooltip, extra_classes).fmt(f)?;
-        write_code(f, src, None, None, None);
+        let edition = match tooltip {
+            Some(Tooltip::Edition(edition)) => *edition,
+            _ => edition,
+        };
+        write_code(f, src, None, None, edition, None);
         write_footer(playground_button).fmt(f)
     })
 }
@@ -553,6 +558,7 @@ pub(super) fn write_code(
     src: &str,
     href_context: Option<HrefContext<'_, '_>>,
     decoration_info: Option<&DecorationInfo>,
+    edition: Edition,
     line_info: Option<LineInfo>,
 ) {
     // This replace allows to fix how the code source with DOS backline characters is displayed.
@@ -594,7 +600,7 @@ pub(super) fn write_code(
     }
 
     let (expanded_codes, file_span) = match token_handler.href_context.as_ref().and_then(|c| {
-        let expanded_codes = c.context.shared.expanded_codes.get(&c.file_span.lo())?;
+        let expanded_codes = c.context.expanded_codes.get(&c.file_span.lo())?;
         Some((expanded_codes, c.file_span))
     }) {
         Some((expanded_codes, file_span)) => (expanded_codes.as_slice(), file_span),
@@ -606,6 +612,7 @@ pub(super) fn write_code(
         &src,
         token_handler.href_context.as_ref().map_or(DUMMY_SP, |c| c.file_span),
         decoration_info,
+        edition,
         &mut |span, highlight| match highlight {
             Highlight::Token { text, class } => {
                 token_handler.push_token(class, Cow::Borrowed(text));
@@ -790,9 +797,6 @@ impl<'a> Iterator for TokenIter<'a> {
     }
 }
 
-/// Used to know if a keyword followed by a `!` should never be treated as a macro.
-const NON_MACRO_KEYWORDS: &[&str] = &["if", "while", "match", "break", "return", "impl"];
-
 /// This iterator comes from the same idea than "Peekable" except that it allows to "peek" more than
 /// just the next item by using `peek_next`. The `peek` method always returns the next item after
 /// the current one whereas `peek_next` will return the next item after the last one peeked.
@@ -892,6 +896,7 @@ fn classify<'src>(
     src: &'src str,
     file_span: Span,
     decoration_info: Option<&DecorationInfo>,
+    edition: Edition,
     sink: &mut dyn FnMut(Span, Highlight<'src>),
 ) {
     let offset = rustc_lexer::strip_shebang(src);
@@ -901,7 +906,7 @@ fn classify<'src>(
     }
 
     let mut classifier =
-        Classifier::new(src, offset.unwrap_or_default(), file_span, decoration_info);
+        Classifier::new(src, offset.unwrap_or_default(), file_span, decoration_info, edition);
 
     loop {
         if let Some(decs) = classifier.decorations.as_mut() {
@@ -946,6 +951,7 @@ struct Classifier<'src> {
     file_span: Span,
     src: &'src str,
     decorations: Option<Decorations>,
+    edition: Edition,
 }
 
 impl<'src> Classifier<'src> {
@@ -956,6 +962,7 @@ impl<'src> Classifier<'src> {
         byte_pos: usize,
         file_span: Span,
         decoration_info: Option<&DecorationInfo>,
+        edition: Edition,
     ) -> Self {
         Classifier {
             tokens: PeekIter::new(TokenIter::new(&src[byte_pos..])),
@@ -966,6 +973,7 @@ impl<'src> Classifier<'src> {
             file_span,
             src,
             decorations: decoration_info.map(Decorations::new),
+            edition,
         }
     }
 
@@ -996,7 +1004,7 @@ impl<'src> Classifier<'src> {
             if let Some((TokenKind::Ident, text)) =
                 self.tokens.peek_next_if(|(token, _)| token == TokenKind::Ident)
                 && let symbol = Symbol::intern(text)
-                && (symbol.is_path_segment_keyword() || !is_keyword(symbol))
+                && (symbol.is_path_segment_keyword() || !self.is_keyword(symbol))
             {
                 has_ident = true;
                 nb_items += 1;
@@ -1264,28 +1272,20 @@ impl<'src> Classifier<'src> {
                     "self" | "Self" => Class::Self_(span()),
                     "Option" | "Result" => Class::PreludeTy(span()),
                     "Some" | "None" | "Ok" | "Err" => Class::PreludeVal(span()),
-                    _ if self.is_weak_keyword(text) || is_keyword(Symbol::intern(text)) => {
-                        // So if it's not a keyword which can be followed by a value (like `if` or
-                        // `return`) and the next non-whitespace token is a `!`, then we consider
-                        // it's a macro.
-                        if !NON_MACRO_KEYWORDS.contains(&text) && self.check_if_macro_call(text) {
-                            self.new_macro_span(text, sink, before, file_span);
-                            return;
-                        }
-                        Class::KeyWord
-                    }
-                    // If it's not a keyword and the next non whitespace token is a `!`, then
-                    // we consider it's a macro.
+                    _ if self.is_keyword(Symbol::intern(text)) => Class::KeyWord,
                     _ if self.check_if_macro_call(text) => {
                         self.new_macro_span(text, sink, before, file_span);
                         return;
                     }
+                    // Only treat weak keywords as keywords if they're not a macro
+                    _ if self.is_weak_keyword(text) => Class::KeyWord,
                     _ => Class::Ident(span()),
                 }
             }
             TokenKind::RawIdent | TokenKind::UnknownPrefix | TokenKind::InvalidIdent => {
                 Class::Ident(new_span(before, text, file_span))
             }
+            TokenKind::ForcedKeywordIdent => Class::KeyWord,
             TokenKind::Lifetime { .. }
             | TokenKind::RawLifetime
             | TokenKind::UnknownPrefixLifetime => Class::Lifetime,
@@ -1319,6 +1319,10 @@ impl<'src> Classifier<'src> {
         matches!(self.peek_non_trivia(), Some((TokenKind::Ident, text)) if matches(text))
     }
 
+    fn is_keyword(&self, symbol: Symbol) -> bool {
+        symbol.is_reserved(|| self.edition)
+    }
+
     fn peek(&mut self) -> Option<TokenKind> {
         self.tokens.peek().map(|(kind, _)| kind)
     }
@@ -1340,8 +1344,6 @@ impl<'src> Classifier<'src> {
 
     fn check_if_macro_call(&mut self, ident: &str) -> bool {
         let mut has_bang = false;
-        let is_macro_rule_ident = ident == "macro_rules";
-
         while let Some((kind, _)) = self.tokens.peek_next() {
             if let TokenKind::Whitespace
             | TokenKind::LineComment { doc_style: None }
@@ -1357,7 +1359,7 @@ impl<'src> Classifier<'src> {
                 continue;
             }
             self.tokens.stop_peeking();
-            if is_macro_rule_ident {
+            if ident == "macro_rules" {
                 return matches!(kind, TokenKind::Ident | TokenKind::RawIdent);
             }
             return matches!(
@@ -1370,11 +1372,6 @@ impl<'src> Classifier<'src> {
     }
 }
 
-fn is_keyword(symbol: Symbol) -> bool {
-    // FIXME(#148221): Don't hard-code the edition. The classifier should take it as an argument.
-    symbol.is_reserved(|| Edition::Edition2024)
-}
-
 fn generate_link_to_def(
     out: &mut impl Write,
     text_s: &str,
@@ -1385,7 +1382,7 @@ fn generate_link_to_def(
 ) -> bool {
     if let Some(href_context) = href_context
         && let Some(href) =
-            href_context.context.shared.span_correspondence_map.get(&def_span).and_then(|href| {
+            href_context.context.span_correspondence_map.get(&def_span).and_then(|href| {
                 let context = href_context.context;
                 // FIXME: later on, it'd be nice to provide two links (if possible) for all items:
                 // one to the documentation page and one to the source definition.
@@ -1396,23 +1393,30 @@ fn generate_link_to_def(
                     LinkFromSrc::Local(span) => {
                         context.href_from_span_relative(*span, &href_context.current_href)
                     }
-                    LinkFromSrc::External(def_id) => {
-                        format::href_with_root_path(*def_id, context, Some(href_context.root_path))
-                            .ok()
-                            .map(|HrefInfo { url, .. }| url)
-                    }
-                    LinkFromSrc::Primitive(prim) => format::href_with_root_path(
-                        PrimitiveType::primitive_locations(context.tcx())[prim],
+                    LinkFromSrc::External(def_id) => format::href_with_jump_to_def_path_depth(
+                        *def_id,
                         context,
-                        Some(href_context.root_path),
+                        Some(href_context.jump_to_def_path_depth),
+                        None,
                     )
                     .ok()
                     .map(|HrefInfo { url, .. }| url),
-                    LinkFromSrc::Doc(def_id) => {
-                        format::href_with_root_path(*def_id, context, Some(href_context.root_path))
-                            .ok()
-                            .map(|HrefInfo { url, .. }| url)
-                    }
+                    LinkFromSrc::Primitive(prim) => format::href_with_jump_to_def_path_depth(
+                        PrimitiveType::primitive_locations(context.tcx)[prim],
+                        context,
+                        Some(href_context.jump_to_def_path_depth),
+                        None,
+                    )
+                    .ok()
+                    .map(|HrefInfo { url, .. }| url),
+                    LinkFromSrc::Doc(def_id) => format::href_with_jump_to_def_path_depth(
+                        *def_id,
+                        context,
+                        Some(href_context.jump_to_def_path_depth),
+                        None,
+                    )
+                    .ok()
+                    .map(|HrefInfo { url, .. }| url),
                 }
             })
     {

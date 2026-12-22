@@ -5,9 +5,9 @@
 //! Section 8.1.4 & 8.1.5 of the Xtensa ISA reference manual, as well as snippets from
 //! Section 2.3 from the Xtensa programmers guide.
 
-use rustc_abi::{BackendRepr, HasDataLayout, Size, TyAbiInterface};
+use rustc_abi::{BackendRepr, CanonAbi, HasDataLayout, Size, TyAbiInterface};
 
-use crate::callconv::{ArgAbi, FnAbi, Reg, Uniform};
+use crate::callconv::{ArgAbi, ComputeCallConv, IndirectMode, Reg, Uniform};
 use crate::spec::HasTargetSpec;
 
 const NUM_ARG_GPRS: u64 = 6;
@@ -29,9 +29,10 @@ where
     classify_arg_ty(cx, arg, &mut arg_gprs_left, true);
     // Ret args cannot be passed via stack, we lower to indirect and let the backend handle the invisible reference
     match arg.mode {
-        super::PassMode::Indirect { attrs: _, meta_attrs: _, ref mut on_stack } => {
-            *on_stack = false;
+        super::PassMode::Indirect { attrs: _, address_space: _, ref mut mode } => {
+            *mode = IndirectMode::Pointer;
         }
+        super::PassMode::IndirectUnsized { .. } => panic!("unsized returns are not supported"),
         _ => {}
     }
 }
@@ -107,22 +108,25 @@ fn classify_arg_ty<'a, Ty, C>(
     }
 }
 
-pub(crate) fn compute_abi_info<'a, Ty, C>(cx: &C, fn_abi: &mut FnAbi<'a, Ty>)
+pub(crate) struct XtensaCallConv {
+    arg_gprs_left: u64,
+}
+
+impl<'a, Ty, C> ComputeCallConv<'a, Ty, C> for XtensaCallConv
 where
     Ty: TyAbiInterface<'a, C> + Copy,
     C: HasDataLayout + HasTargetSpec,
 {
-    if !fn_abi.ret.is_ignore() {
-        classify_ret_ty(cx, &mut fn_abi.ret);
+    fn new(_cx: &C, _conv: CanonAbi, _c_variadic: bool) -> Self {
+        Self { arg_gprs_left: NUM_ARG_GPRS }
     }
 
-    let mut arg_gprs_left = NUM_ARG_GPRS;
+    fn compute_ret_abi(&mut self, cx: &C, ret: &mut ArgAbi<'a, Ty>) {
+        classify_ret_ty(cx, ret);
+    }
 
-    for arg in fn_abi.args.iter_mut() {
-        if arg.is_ignore() {
-            continue;
-        }
-        classify_arg_ty(cx, arg, &mut arg_gprs_left, false);
+    fn compute_arg_abi(&mut self, cx: &C, arg: &mut ArgAbi<'a, Ty>, _is_vararg: bool) {
+        classify_arg_ty(cx, arg, &mut self.arg_gprs_left, false);
     }
 }
 

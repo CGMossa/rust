@@ -7,14 +7,14 @@ use std::{fmt, iter::successors};
 
 use itertools::Itertools;
 use parser::SyntaxKind;
-use rowan::{GreenNodeData, GreenTokenData};
+use rowan::{GreenNodeData, GreenTokenData, TextSize};
 use smallvec::{SmallVec, smallvec};
 
 use crate::{
     NodeOrToken, SmolStr, SyntaxElement, SyntaxElementChildren, SyntaxToken, T,
     ast::{
-        self, AstNode, AstToken, HasAttrs, HasGenericArgs, HasGenericParams, HasName,
-        HasTypeBounds, SyntaxNode, support,
+        self, AnyComment, AstNode, AstToken, CommentShape, HasAttrs, HasGenericArgs,
+        HasGenericParams, HasName, HasTypeBounds, SyntaxNode, support,
     },
     syntax_editor::SyntaxEditor,
 };
@@ -271,6 +271,55 @@ impl ast::Attr {
     }
 }
 
+impl ast::DocComment {
+    // `///` or `/**` or `//!` or `/*!`, all are 3 chars.
+    pub const PREFIX_LEN: TextSize = TextSize::new(3);
+
+    pub fn kind(&self) -> AttrKind {
+        match self.inner_doc_comment_token() {
+            Some(_) => AttrKind::Inner,
+            None => AttrKind::Outer,
+        }
+    }
+
+    pub fn token(&self) -> AnyComment {
+        self.syntax
+            .first_token()
+            .and_then(ast::AnyComment::cast)
+            .expect("`ast::DocComment` must have a comment token")
+    }
+
+    pub fn shape(&self) -> CommentShape {
+        CommentShape::from_text(self.text_with_markers())
+    }
+
+    /// Returns the text with the `/**...*/` or `/*!...*/` or `///...` or `//!...` markers.
+    pub fn text_with_markers(&self) -> &str {
+        text_of_first_token(&self.syntax)
+    }
+
+    /// Returns the textual content of a doc comment node as a single string with prefix and suffix removed.
+    pub fn text(&self) -> &str {
+        let shape = self.shape();
+        let text = &self.text_with_markers()[Self::PREFIX_LEN.into()..];
+        if shape == CommentShape::Block {
+            // The `*/` may not exist because of recovery.
+            text.strip_suffix("*/").unwrap_or(text)
+        } else {
+            text
+        }
+    }
+}
+
+impl ast::AnyAttr {
+    pub fn kind(&self) -> AttrKind {
+        match self {
+            ast::AnyAttr::Attr(it) => it.kind(),
+            ast::AnyAttr::DocComment(it) => it.kind(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PathSegmentKind {
     Name(ast::NameRef),
@@ -315,14 +364,7 @@ impl ast::PathSegment {
                 _ => PathSegmentKind::Name(name_ref),
             }
         } else {
-            let anchor = self.type_anchor()?;
-            // FIXME: Move this over to `ast::TypeAnchor`
-            // <T> or <T as Trait>
-            // T is any TypeRef, Trait has to be a PathType
-            let mut type_refs =
-                anchor.syntax().children().filter(|node| ast::Type::can_cast(node.kind()));
-            let type_ref = type_refs.next().and_then(ast::Type::cast);
-            let trait_ref = type_refs.next().and_then(ast::PathType::cast);
+            let (type_ref, trait_ref) = self.type_anchor()?.target();
             PathSegmentKind::Type { type_ref, trait_ref }
         };
         Some(res)
@@ -506,12 +548,28 @@ impl ast::Impl {
     }
 }
 
-// [#15778](https://github.com/rust-lang/rust-analyzer/issues/15778)
-impl ast::PathSegment {
-    pub fn qualifying_trait(&self) -> Option<ast::PathType> {
-        let mut path_types = support::children(self.type_anchor()?.syntax());
-        let first = path_types.next()?;
-        path_types.next().or(Some(first))
+impl ast::TypeAnchor {
+    pub fn self_ty(&self) -> Option<ast::Type> {
+        self.target().0
+    }
+
+    pub fn trait_(&self) -> Option<ast::PathType> {
+        self.target().1
+    }
+
+    fn target(&self) -> (Option<ast::Type>, Option<ast::PathType>) {
+        let mut types = support::children(self.syntax()).peekable();
+        let as_kw = self.as_token();
+        let self_ty = types.next_if(|self_ty: &ast::Type| {
+            as_kw.is_none_or(|as_kw| {
+                self_ty.syntax().text_range().start() < as_kw.text_range().start()
+            })
+        });
+        let trait_ = types.next().and_then(|it| match it {
+            ast::Type::PathType(it) => Some(it),
+            _ => None,
+        });
+        (self_ty, trait_)
     }
 }
 
@@ -1129,8 +1187,6 @@ impl ast::HasLoopBody for ast::WhileExpr {
     }
 }
 
-impl ast::HasAttrs for ast::AnyHasDocComments {}
-
 impl From<ast::Adt> for ast::Item {
     fn from(it: ast::Adt) -> Self {
         match it {
@@ -1166,15 +1222,6 @@ impl From<ast::Item> for ast::AnyHasAttrs {
 impl From<ast::AssocItem> for ast::AnyHasAttrs {
     fn from(node: ast::AssocItem) -> Self {
         Self::new(node)
-    }
-}
-
-impl ast::FormatArgsArgName {
-    /// This is not a [`ast::Name`], because the name may be a keyword.
-    pub fn name(&self) -> SyntaxToken {
-        let name = self.syntax.first_token().unwrap();
-        assert!(name.kind().is_any_identifier());
-        name
     }
 }
 

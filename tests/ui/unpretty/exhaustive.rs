@@ -9,27 +9,26 @@
 // errors that only occur once we get past the AST.
 
 #![feature(auto_traits)]
-#![feature(box_patterns)]
-#![feature(builtin_syntax)]
+#![feature(internal_syntax)]
 #![feature(const_trait_impl)]
 #![feature(coroutines)]
 #![feature(decl_macro)]
 #![feature(deref_patterns)]
 #![feature(explicit_tail_calls)]
+#![feature(forced_keywords)]
 #![feature(gen_blocks)]
 #![feature(more_qualified_paths)]
 #![feature(never_patterns)]
-#![feature(never_type)]
 #![feature(pattern_types)]
-#![feature(pattern_type_macro)]
 #![feature(prelude_import)]
 #![feature(specialization)]
+#![feature(temporary_rescoping)]
 #![feature(trace_macros)]
 #![feature(trait_alias)]
 #![feature(try_blocks)]
 #![feature(try_blocks_heterogeneous)]
 #![feature(yeet_expr)]
-#![allow(incomplete_features)]
+#![allow(incomplete_features, unused_attributes)]
 
 mod prelude {
     pub use std::prelude::rust_2024::*;
@@ -146,7 +145,7 @@ mod expressions {
     /// ExprKind::Type
     fn expr_type() {
         let expr;
-        builtin # type_ascribe(expr, T);
+        k#type_ascribe(expr, T);
     }
 
     /// ExprKind::Let
@@ -417,6 +416,16 @@ mod expressions {
         format_args!("");
         format_args!("{}", expr);
     }
+
+    /// ExprKind::Rescope
+    fn expr_rescope() {
+        use std::temporary_rescoping::{scope, extend};
+        'a: {
+            let expr;
+            scope!('a => expr);  //[hir]~ ERROR FIXME: rescoping operators are not implemented
+            extend!('a => expr); //[hir]~ ERROR FIXME: rescoping operators are not implemented
+        }
+    }
 }
 
 mod items {
@@ -637,11 +646,6 @@ mod patterns {
         let (true, false);
     }
 
-    /// PatKind::Box
-    fn pat_box() {
-        let box pat;
-    }
-
     /// PatKind::Deref
     fn pat_deref() {
         let deref!(pat);
@@ -852,7 +856,7 @@ mod types {
 
     /// TyKind::Pat
     fn ty_pat() {
-        let _: core::pattern_type!(u32 is 1..);
+        let _: pattern_type!(u32 is 1..);
     }
 }
 

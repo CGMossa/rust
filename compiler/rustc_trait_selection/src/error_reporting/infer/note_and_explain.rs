@@ -1,7 +1,9 @@
+use rustc_attr_ir::find_attr;
+use rustc_attr_ir::lang_items::LangItem;
 use rustc_errors::Applicability::{MachineApplicable, MaybeIncorrect};
 use rustc_errors::{Diag, MultiSpan, pluralize};
+use rustc_hir as hir;
 use rustc_hir::def::DefKind;
-use rustc_hir::{self as hir, LangItem, find_attr};
 use rustc_middle::traits::{ObligationCause, ObligationCauseCode};
 use rustc_middle::ty::error::{ExpectedFound, TypeError};
 use rustc_middle::ty::fast_reject::DeepRejectCtxt;
@@ -31,7 +33,7 @@ impl<'tcx> TypeErrCtxt<'_, 'tcx> {
 
         match err {
             TypeError::ArgumentSorts(values, _) | TypeError::Sorts(values) => {
-                match (*values.expected.kind(), *values.found.kind()) {
+                match (values.expected.kind(), values.found.kind()) {
                     (ty::Closure(..), ty::Closure(..)) => {
                         diag.note("no two closures, even if identical, have the same type");
                         diag.help("consider boxing your closure and/or using it as a trait object");
@@ -126,7 +128,7 @@ impl<'tcx> TypeErrCtxt<'_, 'tcx> {
                         if !sp.contains(p_span) {
                             diag.span_label(p_span, format!("{expected}this type parameter"));
                         }
-                        let param_def_id = match *proj.self_ty().kind() {
+                        let param_def_id = match proj.self_ty().kind() {
                             ty::Param(param) => generics.type_param(param, tcx).def_id,
                             _ => p_def_id,
                         };
@@ -385,8 +387,7 @@ impl<T> Trait<T> for X {
                             .iter()
                             .any(|(pred, _span)| match pred.kind().skip_binder() {
                                 ty::ClauseKind::Trait(trait_predicate)
-                                    if trait_predicate.polarity
-                                        == ty::PredicatePolarity::Positive =>
+                                    if trait_predicate.polarity == ty::ClausePolarity::Positive =>
                                 {
                                     trait_predicate.def_id() == def_id
                                 }
@@ -401,13 +402,17 @@ impl<T> Trait<T> for X {
                     }
                     (ty::Dynamic(t, _), _) if let Some(def_id) = t.principal_def_id() => {
                         let mut has_matching_impl = false;
-                        tcx.for_each_relevant_impl(def_id, values.found, |did| {
-                            if DeepRejectCtxt::relate_rigid_infer(tcx)
-                                .types_may_unify(values.found, tcx.type_of(did).skip_binder())
-                            {
-                                has_matching_impl = true;
-                            }
-                        });
+                        tcx.for_each_impl_reject_via_simplified_self_ty(
+                            def_id,
+                            values.found,
+                            |did| {
+                                if DeepRejectCtxt::relate_rigid_infer(tcx)
+                                    .types_may_unify(values.found, tcx.type_of(did).skip_binder())
+                                {
+                                    has_matching_impl = true;
+                                }
+                            },
+                        );
                         if has_matching_impl {
                             let trait_name = tcx.item_name(def_id);
                             diag.help(format!(
@@ -420,13 +425,18 @@ impl<T> Trait<T> for X {
                     }
                     (_, ty::Dynamic(t, _)) if let Some(def_id) = t.principal_def_id() => {
                         let mut has_matching_impl = false;
-                        tcx.for_each_relevant_impl(def_id, values.expected, |did| {
-                            if DeepRejectCtxt::relate_rigid_infer(tcx)
-                                .types_may_unify(values.expected, tcx.type_of(did).skip_binder())
-                            {
-                                has_matching_impl = true;
-                            }
-                        });
+                        tcx.for_each_impl_reject_via_simplified_self_ty(
+                            def_id,
+                            values.expected,
+                            |did| {
+                                if DeepRejectCtxt::relate_rigid_infer(tcx).types_may_unify(
+                                    values.expected,
+                                    tcx.type_of(did).skip_binder(),
+                                ) {
+                                    has_matching_impl = true;
+                                }
+                            },
+                        );
                         if has_matching_impl {
                             let trait_name = tcx.item_name(def_id);
                             diag.help(format!(
@@ -444,9 +454,9 @@ impl<T> Trait<T> for X {
                                 tcx.def_kind(body_owner_def_id),
                                 DefKind::Fn
                                     | DefKind::Static { .. }
-                                    | DefKind::Const { .. }
+                                    | DefKind::Const
                                     | DefKind::AssocFn
-                                    | DefKind::AssocConst { .. }
+                                    | DefKind::AssocConst
                             )
                             && matches!(
                                 tcx.opaque_ty_origin(def_id),
@@ -523,14 +533,16 @@ impl<T> Trait<T> for X {
                             else {
                                 continue;
                             };
-                            if trait_predicate.polarity != ty::PredicatePolarity::Positive {
+                            if trait_predicate.polarity != ty::ClausePolarity::Positive {
                                 continue;
                             }
                             let def_id = trait_predicate.def_id();
                             let mut impl_def_ids = vec![];
-                            tcx.for_each_relevant_impl(def_id, expected, |did| {
-                                impl_def_ids.push(did)
-                            });
+                            tcx.for_each_impl_reject_via_simplified_self_ty(
+                                def_id,
+                                expected,
+                                |did| impl_def_ids.push(did),
+                            );
                             if let [_] = &impl_def_ids[..] {
                                 let trait_name = tcx.item_name(def_id);
                                 diag.multipart_suggestion(
@@ -574,10 +586,11 @@ impl<T> Trait<T> for X {
                             && let ty::Dynamic(t, _) = boxed_ty.kind()
                             && let Some(def_id) = t.principal_def_id()
                             && let mut impl_def_ids = vec![]
-                            && let _ =
-                                tcx.for_each_relevant_impl(def_id, values.expected, |did| {
-                                    impl_def_ids.push(did)
-                                })
+                            && let _ = tcx.for_each_impl_reject_via_simplified_self_ty(
+                                def_id,
+                                values.expected,
+                                |did| impl_def_ids.push(did),
+                            )
                             && let [_] = &impl_def_ids[..] =>
                     {
                         // We have divergent if/else arms where the expected value is a type that
@@ -655,7 +668,7 @@ impl<T> Trait<T> for X {
         };
         // Get the `DefId` for the type parameter corresponding to `A` in `<A as T>::Foo`.
         // This will also work for `impl Trait`.
-        let ty::Param(param_ty) = *alias_ty.self_ty().kind() else {
+        let ty::Param(param_ty) = alias_ty.self_ty().kind() else {
             return false;
         };
         let generics = tcx.generics_of(body_owner_def_id);
@@ -838,7 +851,7 @@ fn foo(&self) -> Self::T { String::new() }
 
         let assoc = tcx.associated_item(def_id);
         if let ty::Alias(_, ty::AliasTy { kind: ty::Opaque { def_id }, .. }) =
-            *proj_ty.self_ty().kind()
+            proj_ty.self_ty().kind()
         {
             let opaque_local_def_id = def_id.as_local();
             let opaque_hir_ty = if let Some(opaque_local_def_id) = opaque_local_def_id {
@@ -887,7 +900,7 @@ fn foo(&self) -> Self::T { String::new() }
             })
             .filter_map(|item| {
                 let method = tcx.fn_sig(item.def_id).instantiate_identity().skip_norm_wip();
-                match *method.output().skip_binder().kind() {
+                match method.output().skip_binder().kind() {
                     ty::Alias(
                         _,
                         ty::AliasTy { kind: ty::Projection { def_id: item_def_id }, .. },
@@ -956,13 +969,14 @@ fn foo(&self) -> Self::T { String::new() }
                 {
                     let msg = match assoc_item.container {
                         ty::AssocContainer::Trait => {
-                            "associated type defaults can't be assumed inside the \
-                                            trait defining them"
+                            "associated type defaults can't be assumed inside the trait defining \
+                             them"
                         }
                         ty::AssocContainer::InherentImpl | ty::AssocContainer::TraitImpl(_) => {
                             "associated type is `default` and may be overridden"
                         }
                     };
+                    diag.span_context(tcx.def_span(tcx.parent(assoc_item.def_id)));
                     diag.span_label(tcx.def_span(assoc_item.def_id), msg);
                     return true;
                 }
@@ -990,7 +1004,7 @@ fn foo(&self) -> Self::T { String::new() }
         msg: impl Fn() -> String,
         is_bound_surely_present: bool,
     ) -> bool {
-        // FIXME: we would want to call `resolve_vars_if_possible` on `ty` before suggesting.
+        // FIXME: we would want to call `deeply_resolve_ignoring_regions` on `ty` before suggesting.
 
         let trait_bounds = bounds.iter().filter_map(|bound| match bound {
             hir::GenericBound::Trait(ptr) if ptr.modifiers == hir::TraitBoundModifiers::NONE => {
@@ -1048,7 +1062,7 @@ fn foo(&self) -> Self::T { String::new() }
 
     pub fn format_generic_args(&self, args: &[ty::GenericArg<'tcx>]) -> String {
         FmtPrinter::print_string(self.tcx, hir::def::Namespace::TypeNS, |p| {
-            p.print_path_with_generic_args(|_| Ok(()), args)
+            p.print_path_with_generic_args(|_| Ok(()), self.tcx.mk_args(args))
         })
         .expect("could not write to `String`.")
     }

@@ -1,4 +1,4 @@
-//@ check-pass
+//! Test that reference shared coercing does not allow changing lifetime relations.
 
 #![feature(reborrow)]
 
@@ -26,7 +26,7 @@ struct AliasRef<'a> {
     value: AliasRefField<'a>,
 }
 
-impl<'a> CoerceShared<AliasRef<'a>> for AliasMut<'a> {}
+impl<'a: 'b, 'b> CoerceShared<AliasRef<'b>> for AliasMut<'a> {}
 
 struct InnerLifetimeMut<'a> {
     value: &'a mut &'static (),
@@ -39,6 +39,20 @@ struct InnerLifetimeRef<'a> {
     value: &'a &'a (),
 }
 
-impl<'a> CoerceShared<InnerLifetimeRef<'a>> for InnerLifetimeMut<'a> {}
+impl<'a: 'b, 'b> CoerceShared<InnerLifetimeRef<'b>> for InnerLifetimeMut<'a> {}
+
+struct RejectedInnerLifetimeMut<'a> {
+    value: &'a mut &'a (),
+}
+
+impl Reborrow for RejectedInnerLifetimeMut<'_> {}
+
+#[derive(Copy, Clone)]
+struct RejectedInnerLifetimeRef<'a> {
+    value: &'a &'static (),
+    //~^ ERROR
+}
+
+impl<'a: 'b, 'b> CoerceShared<RejectedInnerLifetimeRef<'b>> for RejectedInnerLifetimeMut<'a> {}
 
 fn main() {}

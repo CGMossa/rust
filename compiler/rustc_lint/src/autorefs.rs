@@ -1,11 +1,12 @@
 use rustc_ast::{BorrowKind, UnOp};
-use rustc_hir::{Expr, ExprKind, Mutability, find_attr};
+use rustc_attr_ir::find_attr;
+use rustc_hir::{Expr, ExprKind, Mutability};
+use rustc_lint_defs::{declare_lint, declare_lint_pass};
 use rustc_middle::ty::adjustment::{
     Adjust, Adjustment, AutoBorrow, DerefAdjustKind, OverloadedDeref,
 };
-use rustc_session::{declare_lint, declare_lint_pass};
 
-use crate::lints::{
+use crate::diagnostics::{
     ImplicitUnsafeAutorefsDiag, ImplicitUnsafeAutorefsMethodNote, ImplicitUnsafeAutorefsOrigin,
     ImplicitUnsafeAutorefsSuggestion,
 };
@@ -54,7 +55,7 @@ declare_lint! {
     pub DANGEROUS_IMPLICIT_AUTOREFS,
     Deny,
     "implicit reference to a dereference of a raw pointer",
-    report_in_external_macro
+    report_in_external_macro,
 }
 
 declare_lint_pass!(ImplicitAutorefs => [DANGEROUS_IMPLICIT_AUTOREFS]);
@@ -107,7 +108,7 @@ impl<'tcx> LateLintPass<'tcx> for ImplicitAutorefs {
                 ExprKind::MethodCall(..) => cx.typeck_results().type_dependent_def_id(expr.hir_id),
                 _ => None,
             }
-            && method_did.map(|did| find_attr!(cx.tcx, did, RustcNoImplicitAutorefs)).unwrap_or(true)
+            && method_did.map(|did| find_attr!(cx.tcx, did, LintNoImplicitAutorefs)).unwrap_or(true)
         {
             cx.emit_span_lint(
                 DANGEROUS_IMPLICIT_AUTOREFS,

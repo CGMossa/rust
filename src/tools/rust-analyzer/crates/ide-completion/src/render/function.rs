@@ -1,7 +1,7 @@
 //! Renderer for function calls.
 
 use hir::{AsAssocItem, HirDisplay, db::HirDatabase};
-use ide_db::{SnippetCap, SymbolKind};
+use ide_db::{SnippetCap, SymbolKind, documentation::HasDocs};
 use itertools::Itertools;
 use stdx::{format_to, to_lower_snake_case};
 use syntax::{AstNode, SmolStr, ToSmolStr, format_smolstr};
@@ -101,9 +101,9 @@ fn render(
         }
         _ => (false, false, None),
     };
-    let complete_call_parens = cap
-        .filter(|_| !has_call_parens)
-        .and_then(|cap| Some((cap, params(ctx.completion, func, &func_kind, has_dot_receiver)?)));
+    let complete_call_parens = cap.filter(|_| !has_call_parens).and_then(|cap| {
+        Some((cap, params(ctx.completion, func, &func_kind, has_dot_receiver, &ret_type)?))
+    });
 
     let function = assoc_item
         .and_then(|assoc_item| assoc_item.implementing_ty(db))
@@ -121,7 +121,7 @@ fn render(
         } else {
             compute_type_match(completion, &ctx.completion.rebase_ty(&func.ty(db)))
         },
-        exact_name_match: compute_exact_name_match(completion, &call),
+        exact_name_match: compute_exact_name_match(completion, name.as_str()),
         function,
         trait_: trait_info,
         is_skipping_completion: matches!(func_kind, FuncKind::Method(_, Some(_))),
@@ -147,7 +147,7 @@ fn render(
     } else {
         detail(ctx.completion, func)
     };
-    item.set_documentation(ctx.docs(func))
+    item.set_documentation(func.docs(db))
         .set_deprecated(ctx.is_deprecated(func, func.as_assoc_item(db)))
         .detail(detail)
         .lookup_by(name.as_str().to_smolstr());
@@ -162,6 +162,7 @@ fn render(
             self_param,
             params,
             &ret_type,
+            func,
         );
     }
 
@@ -173,7 +174,7 @@ fn render(
             if let Some(actm) = assoc_item
                 && let Some(trt) = actm.container_or_implemented_trait(db)
             {
-                item.trait_name(trt.name(db).display_no_db(ctx.completion.edition).to_smolstr());
+                item.trait_name(trt.name(db).display(db, ctx.completion.edition).to_smolstr());
             }
         }
     }
@@ -218,11 +219,23 @@ pub(super) fn add_call_parens<'b>(
     self_param: Option<hir::SelfParam>,
     params: Vec<hir::Param<'_>>,
     ret_type: &hir::Type<'_>,
+    func: hir::Function,
 ) -> &'b mut Builder {
     cov_mark::hit!(inserts_parens_for_function_calls);
 
     let (mut snippet, label_suffix) = if self_param.is_none() && params.is_empty() {
-        (format!("{escaped_name}()$0"), "()")
+        let snippet = if ctx.config.enable_turbofish
+            && let gen_params = hir::GenericDef::Function(func).type_or_const_params(ctx.db)
+            && gen_params.iter().any(|it| it.as_type_param(ctx.db).is_some())
+            && !ret_type.contains_unknown()
+        {
+            // Return type not contained any generic param, so can't infer param
+            // `fn size_of<T>() -> usize` -> `size_of::<$1>()$0`
+            format!("{escaped_name}::<$1>()$0")
+        } else {
+            format!("{escaped_name}()$0")
+        };
+        (snippet, "()")
     } else {
         builder.trigger_call_info();
         let snippet = if let Some(CallableSnippets::FillArguments) = ctx.config.callable {
@@ -231,10 +244,13 @@ pub(super) fn add_call_parens<'b>(
                 params.iter().enumerate().format_with(", ", |(index, param), f| {
                     match param.name(ctx.db) {
                         Some(n) => {
-                            let smol_str = n.display_no_db(ctx.edition).to_smolstr();
+                            let smol_str = n.display(ctx.db, ctx.edition).to_smolstr();
                             let text = smol_str.as_str().trim_start_matches('_');
-                            let ref_ =
-                                ref_of_param(ctx, text, &param.ty().instantiate_with_errors());
+                            let ref_ = ref_of_param(
+                                ctx,
+                                text,
+                                &param.ty().instantiate_with_errors(ctx.db),
+                            );
                             f(&format_args!("${{{}:{ref_}{text}}}", index + offset))
                         }
                         None => {
@@ -336,7 +352,7 @@ fn detail_full(ctx: &CompletionContext<'_, '_>, func: hir::Function) -> String {
     let mut detail = String::with_capacity(signature.len());
 
     for segment in signature.split_whitespace() {
-        if !detail.is_empty() {
+        if !detail.is_empty() && !detail.ends_with('(') && !segment.starts_with(')') {
             detail.push(' ');
         }
 
@@ -376,16 +392,28 @@ fn params<'db>(
     func: hir::Function,
     func_kind: &FuncKind<'_>,
     has_dot_receiver: bool,
+    ret_type: &hir::Type<'_>,
 ) -> Option<(Option<hir::SelfParam>, Vec<hir::Param<'db>>)> {
     ctx.config.callable.as_ref()?;
 
     // Don't add parentheses if the expected type is a function reference with the same signature.
-    if let Some(expected) = ctx.expected_type.as_ref().filter(|e| e.is_fn())
+    if let Some(expected) = ctx.expected.ty.as_ref().filter(|e| e.is_fn())
         && let Some(expected) = expected.as_callable(ctx.db)
         && let Some(completed) = func.ty(ctx.db).as_callable(ctx.db)
         && expected.sig() == completed.sig()
     {
         cov_mark::hit!(no_call_parens_if_fn_ptr_needed);
+        return None;
+    }
+    // Handle generic signature, do not use FnSig::eq
+    if ctx.expected.ty.as_ref().is_none_or(|it| it.is_unknown()) // only process generic expected
+        && let Some(expected) = &ctx.expected.func
+        && let Some(completed) = func.ty(ctx.db).as_callable(ctx.db)
+        && expected.n_params() == completed.n_params()
+        && ctx.rebase_ty(&expected.return_type(ctx.db)).could_unify_with(ctx.db, ret_type)
+        && !completed.return_type(ctx.db).impls_fnonce(ctx.db)
+    {
+        cov_mark::hit!(no_call_parens_if_ty_with_fn_bounds);
         return None;
     }
 
@@ -989,6 +1017,120 @@ fn bar() {
 fn foo() {}
 fn bar() {
     match foo()$0 {}
+}
+"#,
+        );
+    }
+
+    #[test]
+    fn turbofish() {
+        check_edit(
+            "size_of",
+            r#"
+//- minicore: size_of
+fn main() {
+    si$0
+}
+"#,
+            r#"
+fn main() {
+    size_of::<$1>()$0
+}
+"#,
+        );
+        check_edit_with_config(
+            CompletionConfig { enable_turbofish: false, ..TEST_CONFIG },
+            "size_of",
+            r#"
+//- minicore: size_of
+fn main() {
+    si$0
+}
+"#,
+            r#"
+fn main() {
+    size_of()$0
+}
+"#,
+        );
+        check_edit(
+            "new",
+            r#"
+struct Layout;
+impl Layout {
+    pub const fn new<T>() -> Self {
+        Self
+    }
+}
+fn main() {
+    Layout::$0
+}
+"#,
+            r#"
+struct Layout;
+impl Layout {
+    pub const fn new<T>() -> Self {
+        Self
+    }
+}
+fn main() {
+    Layout::new::<$1>()$0
+}
+"#,
+        );
+        check_edit(
+            "handle",
+            r#"
+//- minicore: result
+struct State;
+enum E { E }
+impl State {
+    fn handle<T>(&mut self) -> Result<(), E> {
+    }
+}
+fn main() {
+    State.$0
+}
+"#,
+            r#"
+struct State;
+enum E { E }
+impl State {
+    fn handle<T>(&mut self) -> Result<(), E> {
+    }
+}
+fn main() {
+    State.handle::<$1>()$0
+}
+"#,
+        );
+    }
+
+    #[test]
+    fn no_turbofish() {
+        check_edit(
+            "handle",
+            r#"
+//- minicore: result
+struct State;
+enum E { E }
+impl State {
+    fn handle<T>(&mut self) -> Result<T, E> {
+    }
+}
+fn main() {
+    State.$0
+}
+"#,
+            r#"
+struct State;
+enum E { E }
+impl State {
+    fn handle<T>(&mut self) -> Result<T, E> {
+    }
+}
+fn main() {
+    State.handle()$0
 }
 "#,
         );

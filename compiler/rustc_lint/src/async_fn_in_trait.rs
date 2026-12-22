@@ -1,8 +1,8 @@
 use rustc_hir as hir;
-use rustc_session::{declare_lint, declare_lint_pass};
+use rustc_lint_defs::{declare_lint, declare_lint_pass};
 use rustc_trait_selection::error_reporting::traits::suggestions::suggest_desugaring_async_fn_to_impl_future_in_trait;
 
-use crate::lints::AsyncFnInTraitDiag;
+use crate::diagnostics::AsyncFnInTraitDiag;
 use crate::{LateContext, LateLintPass};
 
 declare_lint! {
@@ -80,7 +80,7 @@ declare_lint! {
     /// [auto traits]: https://doc.rust-lang.org/reference/special-types-and-traits.html#auto-traits
     pub ASYNC_FN_IN_TRAIT,
     Warn,
-    "use of `async fn` in definition of a publicly-reachable trait"
+    "use of `async fn` in definition of a publicly-reachable trait",
 }
 
 declare_lint_pass!(

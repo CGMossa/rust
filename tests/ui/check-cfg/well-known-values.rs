@@ -9,6 +9,7 @@
 //@ compile-flags: --check-cfg=cfg()
 //@ compile-flags: -Zcheck-cfg-all-expected
 
+#![feature(cfg_c_types)]
 #![feature(cfg_overflow_checks)]
 #![feature(cfg_relocation_model)]
 #![feature(cfg_sanitize)]
@@ -47,6 +48,8 @@
     //~^ WARN unexpected `cfg` condition value
     relocation_model = "_UNEXPECTED_VALUE",
     //~^ WARN unexpected `cfg` condition value
+    rust_analyzer = "_UNEXPECTED_VALUE",
+    //~^ WARN unexpected `cfg` condition value
     rustfmt = "_UNEXPECTED_VALUE",
     //~^ WARN unexpected `cfg` condition value
     sanitize = "_UNEXPECTED_VALUE",
@@ -54,6 +57,20 @@
     target_abi = "_UNEXPECTED_VALUE",
     //~^ WARN unexpected `cfg` condition value
     target_arch = "_UNEXPECTED_VALUE",
+    //~^ WARN unexpected `cfg` condition value
+    target_c_char = "_UNEXPECTED_VALUE",
+    //~^ WARN unexpected `cfg` condition value
+    target_c_double = "_UNEXPECTED_VALUE",
+    //~^ WARN unexpected `cfg` condition value
+    target_c_float = "_UNEXPECTED_VALUE",
+    //~^ WARN unexpected `cfg` condition value
+    target_c_int = "_UNEXPECTED_VALUE",
+    //~^ WARN unexpected `cfg` condition value
+    target_c_long = "_UNEXPECTED_VALUE",
+    //~^ WARN unexpected `cfg` condition value
+    target_c_longlong = "_UNEXPECTED_VALUE",
+    //~^ WARN unexpected `cfg` condition value
+    target_c_short = "_UNEXPECTED_VALUE",
     //~^ WARN unexpected `cfg` condition value
     target_endian = "_UNEXPECTED_VALUE",
     //~^ WARN unexpected `cfg` condition value
@@ -116,6 +133,9 @@ fn target_has_atomic() {}
 
 #[cfg(unix)]
 fn unix() {}
+
+#[cfg(target_c_int = "i32")]
+fn target_c_int_i32() {}
 
 #[cfg(doc)]
 fn doc() {}

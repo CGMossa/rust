@@ -52,7 +52,7 @@ impl From<vector_bool_long> for m64x2 {
 }
 
 #[allow(improper_ctypes)]
-unsafe extern "unadjusted" {
+unsafe extern "llvm-intrinsic" {
     #[link_name = "llvm.ppc.altivec.vperm"]
     fn vperm(
         a: vector_signed_int,
@@ -176,7 +176,6 @@ mod sealed {
 /// Vector permute.
 #[inline]
 #[target_feature(enable = "vsx")]
-//#[rustc_legacy_const_generics(2)]
 #[unstable(feature = "stdarch_powerpc", issue = "111145")]
 pub unsafe fn vec_xxpermdi<T, const DM: i32>(a: T, b: T) -> T
 where

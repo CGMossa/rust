@@ -6,8 +6,8 @@ use rustc_data_structures::fingerprint::Fingerprint;
 use rustc_data_structures::fx::FxHashMap;
 use rustc_data_structures::stable_hash::{StableHash, StableHasher};
 use rustc_macros::StableHash;
-use rustc_middle::bug;
 use rustc_middle::ty::{self, ExistentialTraitRef, Ty, TyCtxt};
+use rustc_span::bug;
 
 use super::{DefinitionLocation, SmallVec, UNKNOWN_LINE_NUMBER, unknown_file_metadata};
 use crate::common::CodegenCx;
@@ -321,8 +321,7 @@ pub(super) fn build_type_with_children<'ll, 'tcx>(
 
     debug_context(cx).type_map.insert(stub_info.unique_type_id, stub_info.metadata);
 
-    let members: SmallVec<_> =
-        members(cx, stub_info.metadata).into_iter().map(|node| Some(node)).collect();
+    let members: SmallVec<_> = members(cx, stub_info.metadata).into_iter().map(Some).collect();
     let generics = generics(cx);
 
     if !(members.is_empty() && generics.is_empty()) {

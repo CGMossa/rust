@@ -1,6 +1,6 @@
 use clippy_utils::res::MaybeQPath;
-use clippy_utils::{get_builtin_attr, higher, sym};
-use itertools::Itertools;
+use clippy_utils::{higher, sym};
+use itertools::Itertools as _;
 use rustc_ast::LitIntType;
 use rustc_ast::ast::{LitFloatType, LitKind};
 use rustc_data_structures::fx::FxHashMap;
@@ -9,9 +9,8 @@ use rustc_hir::{
     self as hir, BindingMode, Body, CaptureBy, Closure, ClosureKind, ConstArg, ConstArgKind, CoroutineKind, ExprKind,
     FnRetTy, HirId, Lit, PatExprKind, PatKind, QPath, StmtKind, StructTailExpr,
 };
-use rustc_lint::{LateContext, LateLintPass};
+use rustc_lint::{LateContext, LateLintPass, declare_lint_pass};
 use rustc_middle::ty::{FloatTy, IntTy, TypeckResults, UintTy};
-use rustc_session::declare_lint_pass;
 use rustc_span::symbol::{Ident, Symbol};
 use std::cell::Cell;
 use std::fmt::{Display, Formatter};
@@ -643,6 +642,11 @@ impl<'a, 'tcx> PrintVisitor<'a, 'tcx> {
                 self.ident(field_name);
                 self.expr(object);
             },
+            ExprKind::ViewProjection(base, fields) => {
+                bind!(self, base);
+                kind!("ViewProjection({base}, {fields:?})");
+                self.expr(base);
+            },
             ExprKind::Index(object, index, _) => {
                 bind!(self, object, index);
                 kind!("Index({object}, {index})");
@@ -708,6 +712,7 @@ impl<'a, 'tcx> PrintVisitor<'a, 'tcx> {
                 self.expr(value);
                 self.const_arg(length);
             },
+            ExprKind::RawHandle(_) => kind!("RawHandle(_)"),
             ExprKind::Err(_) => kind!("Err(_)"),
             ExprKind::DropTemps(expr) => {
                 bind!(self, expr);
@@ -805,11 +810,6 @@ impl<'a, 'tcx> PrintVisitor<'a, 'tcx> {
                 kind!("Tuple({fields}, {skip_pos:?})");
                 self.slice(fields, |field| self.pat(field));
             },
-            PatKind::Box(pat) => {
-                bind!(self, pat);
-                kind!("Box({pat})");
-                self.pat(pat);
-            },
             PatKind::Deref(pat) => {
                 bind!(self, pat);
                 kind!("Deref({pat})");
@@ -880,6 +880,8 @@ impl<'a, 'tcx> PrintVisitor<'a, 'tcx> {
 }
 
 fn has_attr(cx: &LateContext<'_>, hir_id: HirId) -> bool {
-    let attrs = cx.tcx.hir_attrs(hir_id);
-    get_builtin_attr(attrs, sym::author).count() > 0
+    cx.tcx
+        .hir_tool_attrs(hir_id, &[sym::clippy, sym::author])
+        .next()
+        .is_some()
 }

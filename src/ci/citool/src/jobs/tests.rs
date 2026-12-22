@@ -1,9 +1,6 @@
 use std::collections::BTreeMap;
-use std::path::Path;
 
-use super::Job;
 use crate::jobs::{JobDatabase, load_job_db};
-use crate::{DOCKER_DIRECTORY, JOBS_YML_PATH, utils};
 
 #[test]
 fn lookup_job_pattern() {
@@ -81,73 +78,6 @@ fn check_pattern(db: &JobDatabase, pattern: &str, expected: &[&str]) {
     assert_eq!(jobs, expected);
 }
 
-/// Validate that CodeBuild jobs use Docker images from ghcr.io registry.
-/// This is needed because otherwise from CodeBuild we get rate limited by Docker Hub.
-fn validate_codebuild_image(job: &Job) -> anyhow::Result<()> {
-    let is_job_on_codebuild = job.codebuild.unwrap_or(false);
-    if !is_job_on_codebuild {
-        // Jobs in GitHub Actions don't get rate limited by Docker Hub.
-        return Ok(());
-    }
-
-    let image_name = job.image();
-    // we hardcode host-x86_64 here, because in codebuild we only run jobs for this architecture.
-    let dockerfile_path =
-        Path::new(DOCKER_DIRECTORY).join("host-x86_64").join(&image_name).join("Dockerfile");
-
-    if !dockerfile_path.exists() {
-        return Err(anyhow::anyhow!(
-            "Dockerfile not found for CodeBuild job '{}' at path: {}",
-            job.name,
-            dockerfile_path.display()
-        ));
-    }
-
-    let dockerfile_content = utils::read_to_string(&dockerfile_path)?;
-
-    // Check if all FROM statement uses ghcr.io registry
-    let has_ghcr_from = dockerfile_content
-        .lines()
-        .filter(|line| line.trim_start().to_lowercase().starts_with("from "))
-        .all(|line| line.contains("ghcr.io"));
-
-    if !has_ghcr_from {
-        return Err(anyhow::anyhow!(
-            "CodeBuild job '{}' must use ghcr.io registry in its Dockerfile FROM statement. \
-                Dockerfile path: {dockerfile_path:?}",
-            job.name,
-        ));
-    }
-
-    Ok(())
-}
-
-#[test]
-fn validate_jobs() {
-    let db = {
-        let default_jobs_file = Path::new(JOBS_YML_PATH);
-        let db_str = utils::read_to_string(default_jobs_file).unwrap();
-        load_job_db(&db_str).expect("Failed to load job database")
-    };
-
-    let all_jobs = db
-        .pr_jobs
-        .iter()
-        .chain(db.try_jobs.iter())
-        .chain(db.auto_jobs.iter())
-        .chain(db.optional_jobs.iter())
-        .collect::<Vec<_>>();
-
-    let errors: Vec<anyhow::Error> =
-        all_jobs.into_iter().filter_map(|job| validate_codebuild_image(job).err()).collect();
-
-    if !errors.is_empty() {
-        let error_messages =
-            errors.into_iter().map(|e| format!("- {e}")).collect::<Vec<_>>().join("\n");
-        panic!("Job validation failed:\n{error_messages}");
-    }
-}
-
 #[test]
 fn pr_job_implies_auto_job() {
     let db = load_job_db(
@@ -159,7 +89,7 @@ envs:
   optional:
 
 pr:
-    - name: pr-ci-a
+    - name: test-pr-ci-a
       os: ubuntu
       env: {}
 try:
@@ -169,7 +99,10 @@ optional:
     )
     .unwrap();
 
-    assert_eq!(db.auto_jobs.iter().map(|j| j.name.as_str()).collect::<Vec<_>>(), vec!["pr-ci-a"])
+    assert_eq!(
+        db.auto_jobs.iter().map(|j| j.name.as_str()).collect::<Vec<_>>(),
+        vec!["test-pr-ci-a"]
+    )
 }
 
 #[test]
@@ -183,7 +116,7 @@ envs:
   optional:
 
 pr:
-    - name: tidy
+    - name: test-tidy
       env:
         DEPLOY_TOOLSTATES_JSON: toolstates-linux.json
       continue_on_error: true
@@ -195,7 +128,7 @@ optional:
     )
     .unwrap();
 
-    assert_eq!(db.auto_jobs.iter().map(|j| j.name.as_str()).collect::<Vec<_>>(), vec!["tidy"]);
+    assert_eq!(db.auto_jobs.iter().map(|j| j.name.as_str()).collect::<Vec<_>>(), vec!["test-tidy"]);
     assert_eq!(db.auto_jobs[0].continue_on_error, Some(false));
     assert_eq!(
         db.auto_jobs[0].env,
@@ -218,10 +151,10 @@ envs:
 
 
 pr:
-    - name: pr-ci-a
+    - name: test-pr-ci-a
       os: ubuntu
       env: {}
-    - name: pr-ci-a
+    - name: test-pr-ci-a
       os: ubuntu
       env: {}
 try:
@@ -243,12 +176,12 @@ envs:
   optional:
 
 pr:
-    - name: tidy
+    - name: test-tidy
       os: ubuntu
       env: {}
 try:
 auto:
-    - name: tidy
+    - name: test-tidy
       env:
         DEPLOY_TOOLSTATES_JSON: toolstates-linux.json
       continue_on_error: false
@@ -258,7 +191,7 @@ optional:
     )
     .unwrap();
 
-    assert_eq!(db.auto_jobs.iter().map(|j| j.name.as_str()).collect::<Vec<_>>(), vec!["tidy"]);
+    assert_eq!(db.auto_jobs.iter().map(|j| j.name.as_str()).collect::<Vec<_>>(), vec!["test-tidy"]);
     assert_eq!(db.auto_jobs[0].continue_on_error, Some(false));
     assert_eq!(
         db.auto_jobs[0].env,
@@ -280,14 +213,14 @@ envs:
   optional:
 
 pr:
-    - name: tidy
+    - name: test-tidy
       continue_on_error: true
       env:
         ENV_ALLOWED_TO_DIFFER: "hello world"
       os: ubuntu
 try:
 auto:
-    - name: tidy
+    - name: test-tidy
       continue_on_error: false
       env:
         ENV_ALLOWED_TO_DIFFER: "goodbye world"
@@ -300,7 +233,7 @@ optional:
     // `continue_on_error` and `env` are carve-outs *allowed* to diverge between PR and Auto job of
     // the same name. Should load successfully.
 
-    assert_eq!(db.auto_jobs.iter().map(|j| j.name.as_str()).collect::<Vec<_>>(), vec!["tidy"]);
+    assert_eq!(db.auto_jobs.iter().map(|j| j.name.as_str()).collect::<Vec<_>>(), vec!["test-tidy"]);
     assert_eq!(db.auto_jobs[0].continue_on_error, Some(false));
     assert_eq!(
         db.auto_jobs[0].env,
@@ -324,14 +257,14 @@ envs:
   optional:
 
 pr:
-    - name: tidy
+    - name: test-tidy
       continue_on_error: true
       env:
         ENV_ALLOWED_TO_DIFFER: "hello world"
       os: ubuntu
 try:
 auto:
-    - name: tidy
+    - name: test-tidy
       continue_on_error: false
       env:
         ENV_ALLOWED_TO_DIFFER: "goodbye world"
@@ -357,8 +290,31 @@ envs:
 pr:
 try:
 auto:
-    - name: tidy
+    - name: test-tidy
       continue_on_error: true
+      os: windows
+      env: {}
+optional:
+"#,
+    )
+    .unwrap();
+}
+
+#[test]
+#[should_panic = "must start with test-"]
+fn missing_test_job_prefix() {
+    let _ = load_job_db(
+        r#"
+envs:
+  pr:
+  try:
+  auto:
+  optional:
+
+pr:
+try:
+auto:
+    - name: tidy
       os: windows
       env: {}
 optional:

@@ -1,13 +1,15 @@
 use rustc_ast::LitKind;
+use rustc_attr_ir::{DeprecatedSince, Deprecation, RustcVersion, VERSION_PLACEHOLDER};
 use rustc_feature::AttributeStability;
-use rustc_hir::VERSION_PLACEHOLDER;
-use rustc_hir::attrs::{DeprecatedSince, Deprecation, RustcVersion};
+use rustc_lint_defs::builtin::UNUSED_ATTRIBUTES;
 
 use super::prelude::*;
 use super::util::parse_version;
-use crate::session_diagnostics::{
-    DeprecatedItemSuggestion, InvalidSince, MissingNote, MissingSince,
+use crate::diagnostics::{
+    DeprecatedAnnotationHasNoEffect, DeprecatedItemSuggestion, InvalidSince, MissingNote,
+    MissingSince,
 };
+use crate::target_checking::Policy::AllowSilent;
 
 fn get(
     cx: &mut AcceptContext<'_, '_>,
@@ -32,31 +34,56 @@ fn get(
 pub(crate) struct DeprecatedParser;
 impl SingleAttributeParser for DeprecatedParser {
     const PATH: &[Symbol] = &[sym::deprecated];
-    const ALLOWED_TARGETS: AllowedTargets<'_> = AllowedTargets::AllowListWarnRest(&[
-        Allow(Target::Fn),
-        Allow(Target::Mod),
-        Allow(Target::Struct),
-        Allow(Target::Enum),
-        Allow(Target::Union),
+    const ALLOWED_TARGETS: AllowedTargets<'_> = AllowedTargets::AllowList(&[
+        // tidy-alphabetical-start
+        Allow(Target::AssocConst(AssocCtxt::Impl { of_trait: false })),
+        Allow(Target::AssocConst(AssocCtxt::Trait)),
+        Allow(Target::AssocTy(AssocCtxt::Impl { of_trait: false })),
+        Allow(Target::AssocTy(AssocCtxt::Trait)),
         Allow(Target::Const),
-        Allow(Target::Static),
+        Allow(Target::Crate),
+        Allow(Target::Delegation { mac: false }),
+        Allow(Target::Enum),
+        Allow(Target::Field),
+        Allow(Target::Fn),
+        Allow(Target::ForeignFn),
+        Allow(Target::ForeignStatic),
+        Allow(Target::ForeignTy),
+        Allow(Target::Impl { of_trait: false }),
         Allow(Target::MacroDef),
         Allow(Target::Method(MethodKind::Inherent)),
         Allow(Target::Method(MethodKind::Trait { body: false })),
         Allow(Target::Method(MethodKind::Trait { body: true })),
-        Allow(Target::TyAlias),
-        Allow(Target::Use),
-        Allow(Target::ForeignFn),
-        Allow(Target::ForeignStatic),
-        Allow(Target::ForeignTy),
-        Allow(Target::Field),
+        Allow(Target::Mod),
+        Allow(Target::Static),
+        Allow(Target::Struct),
         Allow(Target::Trait),
-        Allow(Target::AssocTy),
-        Allow(Target::AssocConst),
+        Allow(Target::TyAlias),
+        Allow(Target::Union),
+        Allow(Target::Use),
         Allow(Target::Variant),
-        Allow(Target::Impl { of_trait: false }),
-        Allow(Target::Crate),
-        Error(Target::WherePredicate),
+        AllowSilent(Target::AssocConst(AssocCtxt::Impl { of_trait: true })), // linted below
+        AllowSilent(Target::AssocTy(AssocCtxt::Impl { of_trait: true })),    // linted below
+        Warn(Target::Arm),
+        Warn(Target::Break),
+        Warn(Target::Closure),
+        Warn(Target::ConstParam),
+        Warn(Target::ExprField),
+        Warn(Target::Expression),
+        Warn(Target::ExternCrate),
+        Warn(Target::ForLoop),
+        Warn(Target::ForeignMod),
+        Warn(Target::GlobalAsm),
+        Warn(Target::Impl { of_trait: true }),
+        Warn(Target::LifetimeParam),
+        Warn(Target::Loop),
+        Warn(Target::MacroCall), // #158816: ~100 regressions from `raw-cpuid`, `gtk`, `trust-dns-resolver`
+        Warn(Target::Method(MethodKind::TraitImpl)),
+        Warn(Target::PatField),
+        Warn(Target::Statement),
+        Warn(Target::TypeParam),
+        Warn(Target::While),
+        // tidy-alphabetical-end
     ]);
     const TEMPLATE: AttributeTemplate = template!(
         Word,
@@ -185,9 +212,26 @@ impl SingleAttributeParser for DeprecatedParser {
             return None;
         }
 
+        // `#[deprecated]` on trait-impl associated items has no effect (deprecation comes from the
+        // trait definition). Methods also get `useless_deprecated` from target checking.
+        if matches!(
+            cx.target,
+            Target::Method(MethodKind::TraitImpl)
+                | Target::AssocConst(AssocCtxt::Impl { of_trait: true })
+                | Target::AssocTy(AssocCtxt::Impl { of_trait: true })
+        ) {
+            let attr_span = cx.attr_span;
+            cx.emit_lint(
+                UNUSED_ATTRIBUTES,
+                DeprecatedAnnotationHasNoEffect { span: attr_span },
+                attr_span,
+            );
+        }
+
         Some(AttributeKind::Deprecated {
             deprecation: Deprecation { since, note, suggestion },
             span: cx.attr_span,
+            is_inner: matches!(cx.attr_style, rustc_ast::AttrStyle::Inner),
         })
     }
 }

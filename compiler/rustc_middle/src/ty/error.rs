@@ -4,14 +4,14 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{Read, Write};
 use std::path::PathBuf;
 
-use rustc_data_structures::Limit;
 use rustc_errors::pluralize;
 use rustc_hir as hir;
 use rustc_hir::def::{CtorOf, DefKind};
 use rustc_macros::extension;
+use rustc_structures::Limit;
 pub use rustc_type_ir::error::ExpectedFound;
 
-use crate::ty::print::{FmtPrinter, Print, with_forced_trimmed_paths};
+use crate::ty::print::{FmtPrinter, PrettyPrinter, Print, with_forced_trimmed_paths};
 use crate::ty::{self, Ty, TyCtxt};
 
 pub type TypeError<'tcx> = rustc_type_ir::error::TypeError<TyCtxt<'tcx>>;
@@ -37,7 +37,7 @@ impl<'tcx> TypeError<'tcx> {
         match self {
             TypeError::CyclicTy(_) => "recursive type with infinite-size name".into(),
             TypeError::CyclicConst(_) => "encountered a self-referencing constant".into(),
-            TypeError::Mismatch => "types differ".into(),
+            TypeError::Misc => "types differ".into(),
             TypeError::PolarityMismatch(values) => {
                 format!("expected {} polarity, found {} polarity", values.expected, values.found)
                     .into()
@@ -110,7 +110,7 @@ impl<'tcx> TypeError<'tcx> {
                 }
             )
             .into(),
-            TypeError::ProjectionMismatched(ref values) => format!(
+            TypeError::ProjectionMismatch(ref values) => format!(
                 "expected `{}`, found `{}`",
                 tcx.alias_term_kind_def_path_str(values.expected),
                 tcx.alias_term_kind_def_path_str(values.found)
@@ -122,7 +122,16 @@ impl<'tcx> TypeError<'tcx> {
             )
             .into(),
             TypeError::ConstMismatch(ref values) => {
-                format!("expected `{}`, found `{}`", values.expected, values.found).into()
+                let (expected, found) = (values.expected.to_string(), values.found.to_string());
+                let (expected, found) = if expected == found {
+                    (
+                        tcx.const_to_string_with_ty(values.expected),
+                        tcx.const_to_string_with_ty(values.found),
+                    )
+                } else {
+                    (expected, found)
+                };
+                format!("expected `{expected}`, found `{found}`").into()
             }
             TypeError::ForceInlineCast => {
                 "cannot coerce functions which must be inlined to function pointers".into()
@@ -138,7 +147,7 @@ impl<'tcx> TypeError<'tcx> {
 
 impl<'tcx> Ty<'tcx> {
     pub fn sort_string(self, tcx: TyCtxt<'tcx>) -> Cow<'static, str> {
-        match *self.kind() {
+        match self.kind() {
             ty::Foreign(def_id) => format!("extern type `{}`", tcx.def_path_str(def_id)).into(),
             ty::FnDef(def_id, ..) => match tcx.def_kind(def_id) {
                 DefKind::Ctor(CtorOf::Struct, _) => "struct constructor".into(),
@@ -184,7 +193,7 @@ impl<'tcx> Ty<'tcx> {
     }
 
     pub fn prefix_string(self, tcx: TyCtxt<'_>) -> Cow<'static, str> {
-        match *self.kind() {
+        match self.kind() {
             ty::Infer(_)
             | ty::Error(_)
             | ty::Bool
@@ -228,6 +237,9 @@ impl<'tcx> Ty<'tcx> {
             ty::Alias(_, ty::AliasTy { kind: ty::Free { .. }, .. }) => "type alias".into(),
             ty::Param(_) => "type parameter".into(),
             ty::Alias(_, ty::AliasTy { kind: ty::Opaque { .. }, .. }) => "opaque type".into(),
+
+            // FIXME(scrabsha)
+            ty::View(..) => unimplemented!(),
         }
     }
 }
@@ -325,6 +337,14 @@ impl<'tcx> TyCtxt<'tcx> {
         }
     }
 
+    /// Prints a const with type suffixes on its leaf values (e.g. `[1_u16]`).
+    pub fn const_to_string_with_ty(self, ct: ty::Const<'tcx>) -> String {
+        FmtPrinter::print_string(self, hir::def::Namespace::ValueNS, |p| {
+            p.pretty_print_const(ct, true)
+        })
+        .expect("could not write to `String`")
+    }
+
     pub fn alias_term_kind_def_path_str(self, alias: ty::AliasTermKind<'tcx>) -> String {
         match alias {
             ty::AliasTermKind::ProjectionTy { def_id }
@@ -334,7 +354,8 @@ impl<'tcx> TyCtxt<'tcx> {
             | ty::AliasTermKind::AnonConst { def_id }
             | ty::AliasTermKind::ProjectionConst { def_id }
             | ty::AliasTermKind::FreeConst { def_id }
-            | ty::AliasTermKind::InherentConst { def_id } => self.def_path_str(def_id),
+            | ty::AliasTermKind::InherentConstSelf { def_id }
+            | ty::AliasTermKind::InherentConstImpl { def_id } => self.def_path_str(def_id),
         }
     }
 }

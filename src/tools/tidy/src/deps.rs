@@ -1,34 +1,16 @@
 //! Checks the licenses of third-party dependencies.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::fmt::{Display, Formatter};
-use std::fs::{self, read_dir};
-use std::io;
+use std::fs::{self, File, read_dir};
+use std::io::{BufRead, BufReader};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::{io, thread};
 
 use cargo_metadata::semver::Version;
 use cargo_metadata::{Metadata, Package, PackageId};
 
 use crate::diagnostics::{RunningCheck, TidyCtx};
-
-#[derive(Clone, Copy)]
-struct ListLocation {
-    path: &'static str,
-    line: u32,
-}
-
-impl Display for ListLocation {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}:{}", self.path, self.line)
-    }
-}
-
-/// Creates a [`ListLocation`] for the current location (with an additional offset to the actual list start);
-macro_rules! location {
-    (+ $offset:literal) => {
-        ListLocation { path: file!(), line: line!() + $offset }
-    };
-}
 
 /// These are licenses that are allowed for all crates, including the runtime,
 /// rustc, tools, etc.
@@ -91,77 +73,85 @@ type ExceptionList = &'static [(&'static str, &'static str)];
 
 #[derive(Clone, Copy)]
 pub(crate) struct WorkspaceInfo<'a> {
+    /// Human-readable name for this workspace.
+    pub(crate) name: &'a str,
     /// Path to the directory containing the workspace root Cargo.toml file.
     pub(crate) path: &'a str,
     /// The list of license exceptions.
     pub(crate) exceptions: ExceptionList,
-    /// Optionally:
-    /// * A list of crates for which dependencies need to be explicitly allowed.
-    /// * The list of allowed dependencies.
-    /// * The source code location of the allowed dependencies list
-    crates_and_deps: Option<(&'a [&'a str], &'a [&'a str], ListLocation)>,
+    /// The list of dependencies that are allowed. If None, any crate with an
+    /// acceptable license is allowed.
+    allowed_deps: Option<PermittedDeps<'a>>,
     /// Submodules required for the workspace
     pub(crate) submodules: &'a [&'a str],
 }
 
-const WORKSPACE_LOCATION: ListLocation = location!(+4);
+#[derive(Clone, Copy)]
+struct PermittedDeps<'a> {
+    /// A list of crates for which dependencies need to be explicitly allowed
+    /// or None to check the entire workspace.
+    roots: Option<&'a [&'a str]>,
+    /// The list of allowed dependencies.
+    deps: &'a [&'a str],
+}
+
+impl<'a> PermittedDeps<'a> {
+    const fn new(roots: Option<&'a [&'a str]>, deps: &'a [&'a str]) -> Self {
+        Self { roots, deps }
+    }
+}
 
 /// The workspaces to check for licensing and optionally permitted dependencies.
 // FIXME auto detect all cargo workspaces
 pub(crate) const WORKSPACES: &[WorkspaceInfo<'static>] = &[
     // The root workspace has to be first for check_rustfix to work.
     WorkspaceInfo {
+        name: "rustc",
         path: ".",
         exceptions: EXCEPTIONS,
-        crates_and_deps: Some((
-            &["rustc-main"],
-            PERMITTED_RUSTC_DEPENDENCIES,
-            PERMITTED_RUSTC_DEPS_LOCATION,
-        )),
+        allowed_deps: Some(PermittedDeps::new(Some(&["rustc-main"]), PERMITTED_RUSTC_DEPENDENCIES)),
         submodules: &[],
     },
     WorkspaceInfo {
+        name: "stdlib",
         path: "library",
         exceptions: EXCEPTIONS_STDLIB,
-        crates_and_deps: Some((
-            &["sysroot"],
-            PERMITTED_STDLIB_DEPENDENCIES,
-            PERMITTED_STDLIB_DEPS_LOCATION,
-        )),
+        allowed_deps: Some(PermittedDeps::new(None, PERMITTED_STDLIB_DEPENDENCIES)),
         submodules: &[],
     },
     WorkspaceInfo {
+        name: "stdarch",
         path: "library/stdarch",
         exceptions: EXCEPTIONS_STDARCH,
-        crates_and_deps: None,
+        allowed_deps: None,
         submodules: &[],
     },
     WorkspaceInfo {
+        name: "cg-cranelift",
         path: "compiler/rustc_codegen_cranelift",
         exceptions: EXCEPTIONS_CRANELIFT,
-        crates_and_deps: Some((
-            &["rustc_codegen_cranelift"],
-            PERMITTED_CRANELIFT_DEPENDENCIES,
-            PERMITTED_CRANELIFT_DEPS_LOCATION,
-        )),
+        allowed_deps: Some(PermittedDeps::new(None, PERMITTED_CRANELIFT_DEPENDENCIES)),
         submodules: &[],
     },
     WorkspaceInfo {
+        name: "cg-gcc",
         path: "compiler/rustc_codegen_gcc",
         exceptions: EXCEPTIONS_GCC,
-        crates_and_deps: None,
+        allowed_deps: None,
         submodules: &[],
     },
     WorkspaceInfo {
+        name: "bootstrap",
         path: "src/bootstrap",
         exceptions: EXCEPTIONS_BOOTSTRAP,
-        crates_and_deps: None,
+        allowed_deps: None,
         submodules: &[],
     },
     WorkspaceInfo {
+        name: "cargo",
         path: "src/tools/cargo",
         exceptions: EXCEPTIONS_CARGO,
-        crates_and_deps: None,
+        allowed_deps: None,
         submodules: &["src/tools/cargo"],
     },
     // FIXME uncomment once all deps are vendored
@@ -176,27 +166,31 @@ pub(crate) const WORKSPACES: &[WorkspaceInfo<'static>] = &[
     //      submodules: &[],
     //  }
     WorkspaceInfo {
+        name: "rust-analyzer",
         path: "src/tools/rust-analyzer",
         exceptions: EXCEPTIONS_RUST_ANALYZER,
-        crates_and_deps: None,
+        allowed_deps: None,
         submodules: &[],
     },
     WorkspaceInfo {
+        name: "rustbook",
         path: "src/tools/rustbook",
         exceptions: EXCEPTIONS_RUSTBOOK,
-        crates_and_deps: None,
+        allowed_deps: None,
         submodules: &["src/doc/book", "src/doc/reference"],
     },
     WorkspaceInfo {
+        name: "rustc-perf",
         path: "src/tools/rustc-perf",
         exceptions: EXCEPTIONS_RUSTC_PERF,
-        crates_and_deps: None,
+        allowed_deps: None,
         submodules: &["src/tools/rustc-perf"],
     },
     WorkspaceInfo {
+        name: "uefi-qemu-test",
         path: "tests/run-make-cargo/uefi-qemu/uefi_qemu_test",
         exceptions: EXCEPTIONS_UEFI_QEMU_TEST,
-        crates_and_deps: None,
+        allowed_deps: None,
         submodules: &[],
     },
 ];
@@ -283,14 +277,12 @@ const EXCEPTIONS_BOOTSTRAP: ExceptionList = &[];
 
 const EXCEPTIONS_UEFI_QEMU_TEST: ExceptionList = &[];
 
-const PERMITTED_RUSTC_DEPS_LOCATION: ListLocation = location!(+6);
-
 /// Crates rustc is allowed to depend on. Avoid adding to the list if possible.
 ///
 /// This list is here to provide a speed-bump to adding a new dependency to
 /// rustc. Please check with the compiler team before adding an entry.
 const PERMITTED_RUSTC_DEPENDENCIES: &[&str] = &[
-    // tidy-alphabetical-start
+    // tidy-alphabetical-start-rustc
     "adler2",
     "aho-corasick",
     "allocator-api2", // FIXME: only appears in Cargo.lock due to https://github.com/rust-lang/cargo/issues/10801
@@ -301,7 +293,6 @@ const PERMITTED_RUSTC_DEPENDENCIES: &[&str] = &[
     "anstyle-query",
     "anstyle-wincon",
     "ar_archive_writer",
-    "arrayref",
     "arrayvec",
     "bitflags",
     "blake3",
@@ -351,12 +342,6 @@ const PERMITTED_RUSTC_DEPENDENCIES: &[&str] = &[
     "gimli",
     "gsgdt",
     "hashbrown",
-    "icu_collections",
-    "icu_list",
-    "icu_locale",
-    "icu_locale_core",
-    "icu_locale_data",
-    "icu_provider",
     "ident_case",
     "indexmap",
     "intl-memoizer",
@@ -365,16 +350,16 @@ const PERMITTED_RUSTC_DEPENDENCIES: &[&str] = &[
     "itertools",
     "itoa",
     "jiff",
+    "jiff-core",
     "jiff-static",
     "jiff-tzdb",
     "jiff-tzdb-platform",
     "jobserver",
     "lazy_static",
-    "leb128",
+    "leb128fmt",
     "libc",
     "libloading",
     "linux-raw-sys",
-    "litemap",
     "lock_api",
     "log",
     "matchers",
@@ -399,11 +384,9 @@ const PERMITTED_RUSTC_DEPENDENCIES: &[&str] = &[
     "polonius-engine",
     "portable-atomic", // dependency for platforms doesn't support `AtomicU64` in std
     "portable-atomic-util",
-    "potential_utf",
     "ppv-lite86",
     "proc-macro-hack",
     "proc-macro2",
-    "psm",
     "pulldown-cmark",
     "pulldown-cmark-escape",
     "punycode",
@@ -426,13 +409,14 @@ const PERMITTED_RUSTC_DEPENDENCIES: &[&str] = &[
     "rustc-stable-hash",
     "rustc_apfloat",
     "rustix",
+    "rustversion",
     "ruzstd", // via object in thorin-dwp
-    "ryu",
     "schemars",
     "schemars_derive",
     "scoped-tls",
     "scopeguard",
     "self_cell",
+    "semver",
     "serde",
     "serde_core",
     "serde_derive",
@@ -446,7 +430,6 @@ const PERMITTED_RUSTC_DEPENDENCIES: &[&str] = &[
     "simd-adler32",
     "smallvec",
     "stable_deref_trait",
-    "stacker",
     "static_assertions",
     "strsim",
     "syn",
@@ -461,7 +444,6 @@ const PERMITTED_RUSTC_DEPENDENCIES: &[&str] = &[
     "tikv-jemalloc-sys",
     "tinystr",
     "tinyvec",
-    "tinyvec_macros",
     "tracing",
     "tracing-attributes",
     "tracing-core",
@@ -483,7 +465,6 @@ const PERMITTED_RUSTC_DEPENDENCIES: &[&str] = &[
     "unicode-script",
     "unicode-security",
     "unicode-width",
-    "utf8_iter",
     "utf8parse",
     "valuable",
     "version_check",
@@ -501,41 +482,30 @@ const PERMITTED_RUSTC_DEPENDENCIES: &[&str] = &[
     "windows-result",
     "windows-strings",
     "windows-sys",
-    "windows-targets",
     "windows-threading",
-    "windows_aarch64_gnullvm",
-    "windows_aarch64_msvc",
-    "windows_i686_gnu",
-    "windows_i686_gnullvm",
-    "windows_i686_msvc",
-    "windows_x86_64_gnu",
-    "windows_x86_64_gnullvm",
-    "windows_x86_64_msvc",
     "wit-bindgen-rt@0.39.0", // pinned to a specific version due to using a binary blob: <https://github.com/rust-lang/rust/pull/136395#issuecomment-2692769062>
-    "writeable",
     "yoke",
     "yoke-derive",
     "zerocopy",
     "zerocopy-derive",
     "zerofrom",
     "zerofrom-derive",
-    "zerotrie",
     "zerovec",
     "zerovec-derive",
     "zlib-rs",
-    // tidy-alphabetical-end
+    "zmij",
+    // tidy-alphabetical-end-rustc
 ];
 
-const PERMITTED_STDLIB_DEPS_LOCATION: ListLocation = location!(+2);
-
 const PERMITTED_STDLIB_DEPENDENCIES: &[&str] = &[
-    // tidy-alphabetical-start
+    // tidy-alphabetical-start-stdlib
     "addr2line",
     "adler2",
     "cc",
     "cfg-if",
     "compiler_builtins",
     "dlmalloc",
+    "find-msvc-tools", // via cc
     "foldhash", // FIXME: only appears in Cargo.lock due to https://github.com/rust-lang/cargo/issues/10801
     "fortanix-sgx-abi",
     "getopts",
@@ -563,18 +533,17 @@ const PERMITTED_STDLIB_DEPENDENCIES: &[&str] = &[
     "windows-link",
     "windows-sys@0.61.100", // Enforce the usage of our dummy windows-sys patch. Keep version in sync.
     "wit-bindgen",
-    // tidy-alphabetical-end
+    // tidy-alphabetical-end-stdlib
 ];
 
-const PERMITTED_CRANELIFT_DEPS_LOCATION: ListLocation = location!(+2);
-
 const PERMITTED_CRANELIFT_DEPENDENCIES: &[&str] = &[
-    // tidy-alphabetical-start
+    // tidy-alphabetical-start-cg-cranelift
     "allocator-api2",
     "anyhow",
     "arbitrary",
     "bitflags",
     "bumpalo",
+    "cc",
     "cfg-if",
     "cranelift-assembler-x64",
     "cranelift-assembler-x64-meta",
@@ -594,6 +563,7 @@ const PERMITTED_CRANELIFT_DEPENDENCIES: &[&str] = &[
     "cranelift-srcgen",
     "crc32fast",
     "equivalent",
+    "find-msvc-tools",
     "fnv",
     "foldhash",
     "gimli",
@@ -616,13 +586,16 @@ const PERMITTED_CRANELIFT_DEPENDENCIES: &[&str] = &[
     "serde",
     "serde_core",
     "serde_derive",
+    "shlex",
     "smallvec",
     "stable_deref_trait",
     "syn",
     "target-lexicon",
     "unicode-ident",
     "wasmtime-internal-core",
+    "wasmtime-internal-jit-debug",
     "wasmtime-internal-jit-icache-coherence",
+    "wasmtime-internal-versioned-export-macros",
     "windows-link",
     "windows-sys",
     "windows-targets",
@@ -634,69 +607,152 @@ const PERMITTED_CRANELIFT_DEPENDENCIES: &[&str] = &[
     "windows_x86_64_gnu",
     "windows_x86_64_gnullvm",
     "windows_x86_64_msvc",
-    // tidy-alphabetical-end
+    // tidy-alphabetical-end-cg-cranelift
 ];
 
 /// Dependency checks.
 ///
 /// `root` is path to the directory with the root `Cargo.toml` (for the workspace). `cargo` is path
 /// to the cargo executable.
-pub fn check(root: &Path, cargo: &Path, tidy_ctx: TidyCtx) {
+pub fn check(root: &Path, cargo: &Path, sem: &'_ crate::Semaphore, tidy_ctx: TidyCtx) {
     let mut check = tidy_ctx.start_check("deps");
     let bless = tidy_ctx.is_bless_enabled();
+    let is_ci = tidy_ctx.is_running_on_ci();
 
-    let mut checked_runtime_licenses = false;
+    let checked_runtime_licenses = AtomicBool::new(false);
 
     check_proc_macro_dep_list(root, cargo, bless, &mut check);
 
-    for &WorkspaceInfo { path, exceptions, crates_and_deps, submodules } in WORKSPACES {
-        if has_missing_submodule(root, submodules, tidy_ctx.is_running_on_ci()) {
-            continue;
-        }
+    let permitted_deps_results = thread::scope(|s| {
+        let mut handles = Vec::new();
+        for (
+            i,
+            WorkspaceInfo { name, path, exceptions, allowed_deps: crates_and_deps, submodules },
+        ) in WORKSPACES.iter().enumerate()
+        {
+            let check = &check;
+            let checked_runtime_licenses = &checked_runtime_licenses;
+            // starting deps::check already consumed one semaphore permit, with concurrency == 1
+            // this would deadlock if we tried to get one here for the first thread, so
+            // we only do it for additional threads beyond the first one.
+            let guard = if i > 0 { Some(sem.acquire()) } else { None };
+            handles.push(s.spawn(move || {
+                if has_missing_submodule(root, submodules, is_ci) {
+                    return None;
+                }
 
-        if !root.join(path).join("Cargo.lock").exists() {
-            check.error(format!("the `{path}` workspace doesn't have a Cargo.lock"));
-            continue;
-        }
+                if !root.join(path).join("Cargo.lock").exists() {
+                    check.error(format!("the `{path}` workspace doesn't have a Cargo.lock"));
+                    return None;
+                }
 
-        let mut cmd = cargo_metadata::MetadataCommand::new();
-        cmd.cargo_path(cargo)
-            .manifest_path(root.join(path).join("Cargo.toml"))
-            .features(cargo_metadata::CargoOpt::AllFeatures)
-            .other_options(vec!["--locked".to_owned()]);
-        let metadata = t!(cmd.exec());
+                let mut cmd = cargo_metadata::MetadataCommand::new();
+                cmd.cargo_path(cargo)
+                    .manifest_path(root.join(path).join("Cargo.toml"))
+                    .features(cargo_metadata::CargoOpt::AllFeatures)
+                    .other_options(vec!["--locked".to_owned()]);
+                let metadata = t!(cmd.exec());
 
-        // Check for packages which have been moved into a different workspace and not updated
-        let absolute_root =
-            if path == "." { root.to_path_buf() } else { t!(std::path::absolute(root.join(path))) };
-        let absolute_root_real = t!(std::path::absolute(&metadata.workspace_root));
-        if absolute_root_real != absolute_root {
-            check.error(format!("{path} is part of another workspace ({} != {}), remove from `WORKSPACES` ({WORKSPACE_LOCATION})", absolute_root.display(), absolute_root_real.display()));
-        }
-        check_license_exceptions(&metadata, path, exceptions, &mut check);
-        if let Some((crates, permitted_deps, location)) = crates_and_deps {
-            let descr = crates.get(0).unwrap_or(&path);
-            check_permitted_dependencies(
-                &metadata,
-                descr,
-                permitted_deps,
-                crates,
-                location,
-                &mut check,
-            );
-        }
+                // Check for packages which have been moved into a different workspace and not updated
+                let absolute_root =
+                    if *path == "." { root.to_path_buf() } else { t!(std::path::absolute(root.join(path))) };
+                let absolute_root_real = t!(std::path::absolute(&metadata.workspace_root));
+                if absolute_root_real != absolute_root {
+                    check.error(format!("{path} is part of another workspace ({} != {}), remove from `tidy::deps::WORKSPACES`", absolute_root.display(), absolute_root_real.display()));
+                }
+                check_license_exceptions(&metadata, path, exceptions, &check);
+                let mut result = None;
+                if let Some(PermittedDeps { roots, deps: permitted_deps, .. }) = crates_and_deps {
+                    result = Some(check_permitted_dependencies(
+                        &metadata,
+                        name,
+                        permitted_deps,
+                        *roots,
+                    ));
+                }
 
-        if path == "library" {
-            check_runtime_license_exceptions(&metadata, &mut check);
-            check_runtime_no_duplicate_dependencies(&metadata, &mut check);
-            check_runtime_no_proc_macros(&metadata, &mut check);
-            checked_runtime_licenses = true;
+
+                if *path == "library" {
+                    check_runtime_license_exceptions(&metadata, &check);
+                    check_runtime_no_duplicate_dependencies(&metadata, &check);
+                    check_runtime_no_proc_macros(&metadata, &check);
+                    checked_runtime_licenses.store(true, Ordering::Relaxed);
+                }
+
+                let _guard = guard;
+                result
+            }));
+        }
+        handles.into_iter().map(|h| h.join().unwrap()).collect::<Vec<_>>()
+    });
+
+    if bless {
+        let path = root.join(file!());
+        let mut source: Vec<String> =
+            BufReader::new(File::open(&path).unwrap()).lines().map(|r| r.unwrap()).collect();
+        for PermittedDepenendenciesCheckResult { name, action_list, .. } in
+            permitted_deps_results.into_iter().filter_map(|action| action).rev()
+        {
+            edit_allowed_dependencies(&mut source, name, action_list);
+        }
+        let mut source = source.join("\n");
+        source.push('\n');
+        std::fs::write(path, source).unwrap();
+    } else {
+        let mut has_error = false;
+        for PermittedDepenendenciesCheckResult { errors, .. } in
+            permitted_deps_results.into_iter().filter_map(|action| action).rev()
+        {
+            for error in errors {
+                has_error = true;
+                check.error(error);
+            }
+        }
+        if has_error {
+            eprintln!("Rerun with `--bless` to regenerate the list.",);
         }
     }
 
     // Sanity check to ensure we don't accidentally remove the workspace containing the runtime
     // crates.
-    assert!(checked_runtime_licenses);
+    assert!(checked_runtime_licenses.load(Ordering::Relaxed));
+}
+
+fn edit_allowed_dependencies(
+    source: &mut Vec<String>,
+    name: &'static str,
+    actions: Vec<PermittedDependenciesBlessAction>,
+) {
+    let start_pattern = format!("tidy-alphabetical-start-{name}");
+    let end_pattern = format!("tidy-alphabetical-end-{name}");
+    let start = source.iter().position(|l| l.contains(&start_pattern)).unwrap() + 1;
+    let mut end = source.iter().position(|l| l.contains(&end_pattern)).unwrap();
+    assert!(end > start);
+
+    fn line_to_dep(line: &str) -> &str {
+        let (_, rest) = line.split_once('"').unwrap_or_else(|| panic!("failed on `{line}`"));
+        let (dep, _) = rest.rsplit_once('"').unwrap();
+        match dep.split_once('@') {
+            Some((name, _version)) => name,
+            None => dep,
+        }
+    }
+
+    for action in actions {
+        let name = action.name();
+        let position = source[start..end].binary_search_by(|val| line_to_dep(val).cmp(name));
+        match (position, action) {
+            (Ok(i), PermittedDependenciesBlessAction::Remove(_)) => {
+                source.remove(start + i);
+                end -= 1;
+            }
+            (Err(i), PermittedDependenciesBlessAction::Insert(name)) => {
+                source.insert(start + i, format!("    \"{name}\","));
+                end += 1;
+            }
+            _ => unreachable!(),
+        }
+    }
 }
 
 /// Ensure the list of proc-macro crate transitive dependencies is up to date
@@ -799,7 +855,7 @@ pub fn has_missing_submodule(root: &Path, submodules: &[&str], is_ci: bool) -> b
 ///
 /// Unlike for tools we don't allow exceptions to the `LICENSES` list for the runtime with the sole
 /// exception of `fortanix-sgx-abi` which is only used on x86_64-fortanix-unknown-sgx.
-fn check_runtime_license_exceptions(metadata: &Metadata, check: &mut RunningCheck) {
+fn check_runtime_license_exceptions(metadata: &Metadata, check: &RunningCheck) {
     for pkg in &metadata.packages {
         if pkg.source.is_none() {
             // No need to check local packages.
@@ -834,7 +890,7 @@ fn check_license_exceptions(
     metadata: &Metadata,
     workspace: &str,
     exceptions: &[(&str, &str)],
-    check: &mut RunningCheck,
+    check: &RunningCheck,
 ) {
     // Validate the EXCEPTIONS list hasn't changed.
     for (name, license) in exceptions {
@@ -901,7 +957,7 @@ fn check_license_exceptions(
     }
 }
 
-fn check_runtime_no_duplicate_dependencies(metadata: &Metadata, check: &mut RunningCheck) {
+fn check_runtime_no_duplicate_dependencies(metadata: &Metadata, check: &RunningCheck) {
     let mut seen_pkgs = HashSet::new();
     for pkg in &metadata.packages {
         if pkg.source.is_none() {
@@ -917,7 +973,7 @@ fn check_runtime_no_duplicate_dependencies(metadata: &Metadata, check: &mut Runn
     }
 }
 
-fn check_runtime_no_proc_macros(metadata: &Metadata, check: &mut RunningCheck) {
+fn check_runtime_no_proc_macros(metadata: &Metadata, check: &RunningCheck) {
     for pkg in &metadata.packages {
         if pkg.targets.iter().any(|target| target.is_proc_macro()) {
             check.error(format!(
@@ -930,43 +986,80 @@ fn check_runtime_no_proc_macros(metadata: &Metadata, check: &mut RunningCheck) {
     }
 }
 
+enum PermittedDependenciesBlessAction {
+    Remove(&'static str),
+    Insert(String),
+}
+
+impl PermittedDependenciesBlessAction {
+    fn name(&self) -> &str {
+        match self {
+            Self::Remove(n) => *n,
+            Self::Insert(n) => n.as_str(),
+        }
+    }
+}
+
+struct PermittedDepenendenciesCheckResult<'a> {
+    /// The name of the dependency list checked against.
+    name: &'a str,
+    /// Actions needed to `bless` the existing list
+    /// by removing/adding entries.
+    action_list: Vec<PermittedDependenciesBlessAction>,
+    /// Errors to report. If non-empty and not blessing, the check fails.
+    errors: Vec<String>,
+}
+
 /// Checks the dependency of `restricted_dependency_crates` at the given path. Changes `bad` to
 /// `true` if a check failed.
 ///
 /// Specifically, this checks that the dependencies are on the `permitted_dependencies`.
 fn check_permitted_dependencies(
     metadata: &Metadata,
-    descr: &str,
+    name: &'static str,
     permitted_dependencies: &[&'static str],
-    restricted_dependency_crates: &[&'static str],
-    permitted_location: ListLocation,
-    check: &mut RunningCheck,
-) {
-    let mut has_permitted_dep_error = false;
+    restricted_dependency_crates: Option<&[&'static str]>,
+) -> PermittedDepenendenciesCheckResult<'static> {
+    let mut action_list = Vec::new();
+    let mut errors = Vec::new();
     let mut deps = HashSet::new();
-    for to_check in restricted_dependency_crates {
-        let to_check = pkg_from_name(metadata, to_check);
-        deps_of(metadata, &to_check.id, &mut deps);
+    if let Some(restricted_dependency_crates) = restricted_dependency_crates {
+        for to_check in restricted_dependency_crates {
+            let to_check = pkg_from_name(metadata, to_check);
+            deps_of(metadata, &to_check.id, &mut deps);
+        }
+    } else {
+        for to_check in &metadata.packages {
+            deps_of(metadata, &to_check.id, &mut deps);
+        }
     }
 
     // Check that the PERMITTED_DEPENDENCIES does not have unused entries.
     for permitted in permitted_dependencies {
-        fn compare(pkg: &Package, permitted: &str) -> bool {
-            if let Some((name, version)) = permitted.split_once("@") {
+        fn compare(pkg: &Package, name: &str, version: Option<&str>) -> bool {
+            if let Some(version) = version {
                 let Ok(version) = Version::parse(version) else {
                     return false;
                 };
                 *pkg.name == name && pkg.version == version
             } else {
-                *pkg.name == permitted
+                *pkg.name == name
             }
         }
-        if !deps.iter().any(|dep_id| compare(pkg_from_id(metadata, dep_id), permitted)) {
-            check.error(format!(
+
+        let (name, version) = match permitted.split_once('@') {
+            Some((name, version)) => (name, Some(version)),
+            None => (*permitted, None),
+        };
+        if !deps.iter().any(|dep_id| compare(pkg_from_id(metadata, dep_id), name, version)) {
+            errors.push(format!(
                 "could not find allowed package `{permitted}`\n\
                 Remove from PERMITTED_DEPENDENCIES list if it is no longer used.",
             ));
-            has_permitted_dep_error = true;
+            // Explicit version pins are there for a reason and should have human intervention.
+            if version.is_none() {
+                action_list.push(PermittedDependenciesBlessAction::Remove(*permitted))
+            }
         }
     }
 
@@ -986,21 +1079,30 @@ fn check_permitted_dependencies(
         let dep = pkg_from_id(metadata, dep);
         // If this path is in-tree, we don't require it to be explicitly permitted.
         if dep.source.is_some() {
-            let is_eq = if let Some(version) = permitted_dependencies.get(dep.name.as_str()) {
-                if let Some(version) = version { version == &dep.version } else { true }
-            } else {
-                false
-            };
+            let (is_eq, version_pinned) =
+                if let Some(version) = permitted_dependencies.get(dep.name.as_str()) {
+                    if let Some(version) = version {
+                        (version == &dep.version, true)
+                    } else {
+                        (true, false)
+                    }
+                } else {
+                    (false, false)
+                };
             if !is_eq {
-                check.error(format!("Dependency for {descr} not explicitly permitted: {}", dep.id));
-                has_permitted_dep_error = true;
+                errors.push(format!("Dependency for {name} not explicitly permitted: {}", dep.id));
+                if !version_pinned {
+                    action_list
+                        .push(PermittedDependenciesBlessAction::Insert(dep.name.to_string()));
+                }
             }
         }
     }
 
-    if has_permitted_dep_error {
-        eprintln!("Go to `{}:{}` for the list.", permitted_location.path, permitted_location.line);
-    }
+    action_list.sort_by(|a, b| a.name().cmp(b.name()));
+    action_list.dedup_by(|a, b| a.name() == b.name());
+
+    PermittedDepenendenciesCheckResult { name, action_list, errors }
 }
 
 /// Finds a package with the given name.

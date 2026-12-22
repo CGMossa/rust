@@ -1,9 +1,8 @@
 use rustc_errors::formatting::DiagMessageAddArg;
-use rustc_errors::{Diag, EmissionGuarantee, IntoDiagArg, Subdiagnostic, msg};
+use rustc_errors::{Diag, IntoDiagArg, Subdiagnostic, msg};
 use rustc_hir::def_id::LocalDefId;
-use rustc_middle::bug;
 use rustc_middle::ty::{self, TyCtxt};
-use rustc_span::{Span, kw};
+use rustc_span::{Span, bug, kw};
 
 use crate::error_reporting::infer::nice_region_error::find_anon_type;
 
@@ -106,7 +105,7 @@ pub(crate) enum SuffixKind {
 }
 
 impl IntoDiagArg for PrefixKind {
-    fn into_diag_arg(self, _: &mut Option<std::path::PathBuf>) -> rustc_errors::DiagArgValue {
+    fn full_string(self) -> rustc_errors::DiagArgValue {
         let kind = match self {
             Self::Empty => "empty",
             Self::RefValidFor => "ref_valid_for",
@@ -128,7 +127,7 @@ impl IntoDiagArg for PrefixKind {
 }
 
 impl IntoDiagArg for SuffixKind {
-    fn into_diag_arg(self, _: &mut Option<std::path::PathBuf>) -> rustc_errors::DiagArgValue {
+    fn full_string(self) -> rustc_errors::DiagArgValue {
         let kind = match self {
             Self::Empty => "empty",
             Self::Continues => "continues",
@@ -163,7 +162,7 @@ impl RegionExplanation<'_> {
 }
 
 impl Subdiagnostic for RegionExplanation<'_> {
-    fn add_to_diag<G: EmissionGuarantee>(self, diag: &mut Diag<'_, G>) {
+    fn add_to_diag(self, diag: &mut Diag<'_>) {
         let msg = msg!(
             "{$pref_kind ->
                 *[should_not_happen] [{$pref_kind}]

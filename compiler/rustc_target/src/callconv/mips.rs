@@ -1,16 +1,45 @@
-use rustc_abi::{HasDataLayout, Size, TyAbiInterface};
+use rustc_abi::{
+    CanonAbi, Float, HasDataLayout, Integer, Numeric, Reg, RegKind, Size, TyAbiInterface,
+};
+use rustc_span::bug;
 
-use crate::callconv::{ArgAbi, FnAbi, Reg, Uniform};
+use crate::callconv::{ArgAbi, CastTarget, ComputeCallConv, Uniform};
 
-fn classify_ret<Ty, C>(cx: &C, ret: &mut ArgAbi<'_, Ty>, offset: &mut Size)
+fn classify_ret<'a, Ty, C>(cx: &C, ret: &mut ArgAbi<'a, Ty>, offset: &mut Size)
 where
+    Ty: TyAbiInterface<'a, C> + Copy,
     C: HasDataLayout,
 {
-    if !ret.layout.is_aggregate() {
-        ret.extend_integer_width_to(32);
-    } else {
+    let dl = cx.data_layout();
+    let size = ret.layout.size;
+
+    // Complex types with unsupported component types are returned as an aggregate.
+    let is_supported_complex_component = |numeric| match numeric {
+        Numeric::Int(Integer::I8 | Integer::I16 | Integer::I32 | Integer::I64, _) => true,
+        Numeric::Int(Integer::I128, _) => false,
+        Numeric::Float(Float::F32 | Float::F64) => true,
+        Numeric::Float(Float::F16 | Float::F128) => false,
+        Numeric::Float(Float::F16B | Float::X87F80 | Float::PpcF128) => bug!("unsupported on mips"),
+    };
+
+    if let Some(component) = ret.layout.complex_number(cx)
+        && is_supported_complex_component(component)
+    {
+        match component {
+            Numeric::Int(Integer::I8 | Integer::I16, _) => {
+                // Pack Complex<{integer}> into a single register if that fits.
+                ret.cast_to(Reg { kind: RegKind::Integer, size });
+            }
+            _ => {
+                let reg = Reg { kind: component.reg_kind(), size: component.size() };
+                ret.cast_to(CastTarget::from(Uniform::new(reg, size)));
+            }
+        }
+    } else if ret.layout.is_aggregate() {
         ret.make_indirect();
-        *offset += cx.data_layout().pointer_size();
+        *offset += dl.pointer_size();
+    } else {
+        ret.extend_integer_width_to(32);
     }
 }
 
@@ -25,7 +54,7 @@ where
         return;
     }
     let dl = cx.data_layout();
-    let align = arg.layout.align.abi.max(dl.i32_align).min(dl.i64_align);
+    let align = arg.layout.align.max(dl.i32_align).min(dl.i64_align);
 
     if arg.layout.pass_indirectly_in_non_rustic_abis(cx) {
         arg.make_indirect();
@@ -35,7 +64,7 @@ where
 
     let size = arg.layout.size;
     if arg.layout.is_aggregate() {
-        let pad_i32 = !offset.is_aligned(align);
+        let pad_i32 = u8::from(!offset.is_aligned(align));
         arg.cast_to_and_pad_i32(Uniform::new(Reg::i32(), size), pad_i32);
     } else {
         arg.extend_integer_width_to(32);
@@ -44,20 +73,24 @@ where
     *offset = offset.align_to(align) + size.align_to(align);
 }
 
-pub(crate) fn compute_abi_info<'a, Ty, C>(cx: &C, fn_abi: &mut FnAbi<'a, Ty>)
+pub(crate) struct MipsCallConv {
+    offset: Size,
+}
+
+impl<'a, Ty, C> ComputeCallConv<'a, Ty, C> for MipsCallConv
 where
     Ty: TyAbiInterface<'a, C> + Copy,
     C: HasDataLayout,
 {
-    let mut offset = Size::ZERO;
-    if !fn_abi.ret.is_ignore() {
-        classify_ret(cx, &mut fn_abi.ret, &mut offset);
+    fn new(_cx: &C, _conv: CanonAbi, _c_variadic: bool) -> Self {
+        Self { offset: Size::ZERO }
     }
 
-    for arg in fn_abi.args.iter_mut() {
-        if arg.is_ignore() {
-            continue;
-        }
-        classify_arg(cx, arg, &mut offset);
+    fn compute_ret_abi(&mut self, cx: &C, ret: &mut ArgAbi<'a, Ty>) {
+        classify_ret(cx, ret, &mut self.offset);
+    }
+
+    fn compute_arg_abi(&mut self, cx: &C, arg: &mut ArgAbi<'a, Ty>, _is_vararg: bool) {
+        classify_arg(cx, arg, &mut self.offset);
     }
 }

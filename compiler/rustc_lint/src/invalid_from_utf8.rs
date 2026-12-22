@@ -2,10 +2,10 @@ use std::str::Utf8Error;
 
 use rustc_ast::LitKind;
 use rustc_hir::{Expr, ExprKind};
-use rustc_session::{declare_lint, declare_lint_pass};
+use rustc_lint_defs::{declare_lint, declare_lint_pass};
 use rustc_span::{Spanned, sym};
 
-use crate::lints::InvalidFromUtf8Diag;
+use crate::diagnostics::InvalidFromUtf8Diag;
 use crate::{LateContext, LateLintPass, LintContext};
 
 declare_lint! {
@@ -30,7 +30,7 @@ declare_lint! {
     /// for `std::str::from_utf8_unchecked` and `std::str::from_utf8_unchecked_mut`.
     pub INVALID_FROM_UTF8_UNCHECKED,
     Deny,
-    "using a non UTF-8 literal in `std::str::from_utf8_unchecked`"
+    "using a non UTF-8 literal in `std::str::from_utf8_unchecked`",
 }
 
 declare_lint! {
@@ -53,7 +53,7 @@ declare_lint! {
     /// for `std::str::from_utf8` and `std::str::from_utf8_mut`.
     pub INVALID_FROM_UTF8,
     Warn,
-    "using a non UTF-8 literal in `std::str::from_utf8`"
+    "using a non UTF-8 literal in `std::str::from_utf8`",
 }
 
 declare_lint_pass!(InvalidFromUtf8 => [INVALID_FROM_UTF8_UNCHECKED, INVALID_FROM_UTF8]);

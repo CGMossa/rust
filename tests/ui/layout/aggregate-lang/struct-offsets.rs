@@ -1,5 +1,4 @@
 //@ run-pass
-//@ reference: layout.aggregate.struct-offsets
 //@ edition: 2018
 
 #[repr(align(64))]
@@ -76,3 +75,5 @@ fn main() {
     test_fields_non_overlapping();
     test_fields_aligned();
 }
+
+//@ reference: layout.repr.rust.struct

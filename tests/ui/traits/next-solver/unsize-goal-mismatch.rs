@@ -12,8 +12,7 @@ trait Trait<'a>: Super<'a> + for<'hr> Super<'hr> {}
 //[current]~^ ERROR type annotations needed: cannot satisfy `Self: Super<'a>`
 
 fn foo<'a>(x: Box<dyn Trait<'a>>) -> Box<dyn Super<'a>> {
-    x
-    //[next]~^ ERROR type annotations needed: cannot satisfy `dyn Trait<'_>: Unsize<dyn Super<'_>>
+    x //[next]~ ERROR: type annotations needed: cannot satisfy `dyn Trait<'_>: Unsize<dyn Super<'_>>`
 }
 
 fn main() {}

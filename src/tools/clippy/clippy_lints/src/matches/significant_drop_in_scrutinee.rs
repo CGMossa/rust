@@ -4,15 +4,15 @@ use crate::FxHashSet;
 use clippy_utils::diagnostics::span_lint_and_then;
 use clippy_utils::source::{first_line_of_span, indent_of, snippet};
 use clippy_utils::ty::{for_each_top_level_late_bound_region, is_copy};
-use clippy_utils::{get_builtin_attr, is_lint_allowed, sym};
-use itertools::Itertools;
+use clippy_utils::{get_clippy_attr, is_lint_allowed, sym};
+use itertools::Itertools as _;
 use rustc_ast::Mutability;
 use rustc_data_structures::fx::FxIndexSet;
 use rustc_errors::{Applicability, Diag};
 use rustc_hir::intravisit::{Visitor, walk_expr};
 use rustc_hir::{Arm, Expr, ExprKind, MatchSource};
 use rustc_lint::LateContext;
-use rustc_middle::ty::{GenericArgKind, RegionKind, Ty, TypeVisitableExt};
+use rustc_middle::ty::{GenericArgKind, RegionKind, Ty, TypeVisitableExt as _};
 use rustc_span::Span;
 
 use super::SIGNIFICANT_DROP_IN_SCRUTINEE;
@@ -121,7 +121,7 @@ fn check<'tcx>(
     }
 }
 
-fn set_suggestion<'tcx>(diag: &mut Diag<'_, ()>, cx: &LateContext<'tcx>, expr: &'tcx Expr<'tcx>, found: FoundSigDrop) {
+fn set_suggestion<'tcx>(diag: &mut Diag<'_>, cx: &LateContext<'tcx>, expr: &'tcx Expr<'tcx>, found: FoundSigDrop) {
     let original = snippet(cx, found.found_span, "..");
     let trailing_indent = " ".repeat(indent_of(cx, found.found_span).unwrap_or(0));
 
@@ -183,13 +183,7 @@ impl<'a, 'tcx> SigDropChecker<'a, 'tcx> {
 
     fn has_sig_drop_attr_impl(&mut self, ty: Ty<'tcx>) -> bool {
         if let Some(adt) = ty.ty_adt_def()
-            && get_builtin_attr(
-                #[allow(deprecated)]
-                self.cx.tcx.get_all_attrs(adt.did()),
-                sym::has_significant_drop,
-            )
-            .count()
-                > 0
+            && get_clippy_attr(self.cx.tcx, adt.did(), sym::has_significant_drop).is_some()
         {
             return true;
         }
@@ -220,7 +214,7 @@ impl<'a, 'tcx> SigDropChecker<'a, 'tcx> {
                             .any(|ty| self.has_sig_drop_attr_impl(ty)))
             },
             rustc_middle::ty::Tuple(tys) => tys.iter().any(|ty| self.has_sig_drop_attr_impl(ty)),
-            rustc_middle::ty::Array(ty, _) | rustc_middle::ty::Slice(ty) => self.has_sig_drop_attr_impl(*ty),
+            rustc_middle::ty::Array(ty, _) | rustc_middle::ty::Slice(ty) => self.has_sig_drop_attr_impl(ty),
             _ => false,
         }
     }
@@ -373,7 +367,7 @@ impl<'a, 'tcx> SigDropHelper<'a, 'tcx> {
         let output_ty = fn_sig.skip_binder().output();
         if let rustc_middle::ty::Ref(output_re, peel_ref_ty, _) = output_ty.kind()
             && input_re == output_re
-            && for_each_top_level_late_bound_region(*peel_ref_ty, contains_input_re).is_continue()
+            && for_each_top_level_late_bound_region(peel_ref_ty, contains_input_re).is_continue()
         {
             // We're lucky! The output type is still a direct reference to the value with significant drop.
             self.sig_drop_holder = SigDropHolder::DirectRef;
@@ -393,7 +387,7 @@ impl<'a, 'tcx> SigDropHelper<'a, 'tcx> {
 fn ty_peel_refs(mut ty: Ty<'_>) -> (Ty<'_>, usize) {
     let mut n = 0;
     while let rustc_middle::ty::Ref(_, new_ty, Mutability::Not) = ty.kind() {
-        ty = *new_ty;
+        ty = new_ty;
         n += 1;
     }
     (ty, n)

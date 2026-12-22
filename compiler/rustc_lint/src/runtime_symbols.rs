@@ -1,13 +1,13 @@
-use rustc_hir::attrs::CanonicalSymbol;
+use rustc_attr_ir::CanonicalSymbol;
 use rustc_hir::def_id::LocalDefId;
 use rustc_hir::{self as hir, FnSig, ForeignItemKind};
 use rustc_infer::infer::DefineOpaqueTypes;
+use rustc_lint_defs::{declare_lint, declare_lint_pass};
 use rustc_middle::ty::{self, Instance, PolyFnSig, Ty};
-use rustc_session::{declare_lint, declare_lint_pass};
 use rustc_span::{Span, Symbol};
 use rustc_trait_selection::infer::TyCtxtInferExt;
 
-use crate::lints::RedefiningRuntimeSymbolsDiag;
+use crate::diagnostics::RedefiningRuntimeSymbolsDiag;
 use crate::{LateContext, LateLintPass, LintContext};
 
 declare_lint! {
@@ -38,7 +38,7 @@ declare_lint! {
     /// [^1]: https://doc.rust-lang.org/core/index.html#how-to-use-the-core-library
     pub INVALID_RUNTIME_SYMBOL_DEFINITIONS,
     Deny,
-    "invalid definition of a symbol used by the standard library"
+    "invalid definition of a symbol used by the standard library",
 }
 
 declare_lint! {
@@ -69,7 +69,7 @@ declare_lint! {
     /// [^1]: https://doc.rust-lang.org/core/index.html#how-to-use-the-core-library
     pub SUSPICIOUS_RUNTIME_SYMBOL_DEFINITIONS,
     Warn,
-    "suspicious definition of a symbol used by the standard library"
+    "suspicious definition of a symbol used by the standard library",
 }
 
 declare_lint_pass!(RuntimeSymbols => [INVALID_RUNTIME_SYMBOL_DEFINITIONS, SUSPICIOUS_RUNTIME_SYMBOL_DEFINITIONS]);
@@ -117,7 +117,7 @@ impl<'tcx> LateLintPass<'tcx> for RuntimeSymbols {
                     let did = item.owner_id.def_id;
                     let instance = Instance::new_raw(
                         did.to_def_id(),
-                        ty::List::identity_for_item(cx.tcx, did),
+                        ty::GenericArgs::identity_for_item(cx.tcx, did),
                     );
                     let symbol_name = cx.tcx.symbol_name(instance);
 
@@ -188,7 +188,7 @@ fn check_static<'tcx>(cx: &LateContext<'tcx>, symbol_name: &str, did: LocalDefId
     };
 
     let user_sig = if let ty::FnPtr(sig_tys, hdr) = user_sig.kind() {
-        sig_tys.with(*hdr)
+        sig_tys.with(hdr)
     } else {
         // not a function pointer, report an error
 
@@ -220,7 +220,7 @@ fn check<'tcx>(
     // Compare the two signatures with an inference context
     let infcx = cx.tcx.infer_ctxt().build(cx.typing_mode());
     let cause = rustc_middle::traits::ObligationCause::misc(sp, did);
-    let result = infcx.at(&cause, cx.param_env).eq(DefineOpaqueTypes::No, lang_sig, user_sig);
+    let result = infcx.eq_raw(&cause, cx.param_env, DefineOpaqueTypes::No, lang_sig, user_sig);
 
     // If they don't match, emit our own mismatch signatures
     if result.is_err() {

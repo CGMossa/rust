@@ -1,9 +1,9 @@
 use clippy_utils::diagnostics::span_lint_and_help;
-use clippy_utils::res::MaybeDef;
+use clippy_utils::res::MaybeDef as _;
 use clippy_utils::{eq_expr_value, sym};
-use rustc_hir::{Expr, ExprKind, LangItem, QPath};
-use rustc_lint::{LateContext, LateLintPass};
-use rustc_session::declare_lint_pass;
+use rustc_attr_ir::lang_items::LangItem;
+use rustc_hir::{Expr, ExprKind, QPath};
+use rustc_lint::{LateContext, LateLintPass, declare_lint_pass};
 use rustc_span::symbol::sym as rustc_sym;
 
 declare_clippy_lint! {
@@ -91,7 +91,7 @@ impl<'tcx> LateLintPass<'tcx> for SameLengthAndCapacity {
                     None,
                     "try `Box::from(slice::from_raw_parts(...)).into::<Vec<_>>()`",
                 );
-            } else if middle_ty.is_lang_item(cx, LangItem::String) {
+            } else if middle_ty.is_lang_item(cx.tcx, LangItem::String) {
                 span_lint_and_help(
                     cx,
                     SAME_LENGTH_AND_CAPACITY,

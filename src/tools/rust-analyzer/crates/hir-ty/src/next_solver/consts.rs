@@ -1,5 +1,6 @@
 //! Things related to consts in the next-trait-solver.
 
+mod int;
 mod valtree;
 
 use std::hash::Hash;
@@ -7,6 +8,7 @@ use std::hash::Hash;
 use hir_def::ConstParamId;
 use intern::{Interned, InternedRef, impl_internable};
 use macros::{GenericTypeVisitable, TypeFoldable, TypeVisitable};
+use rustc_abi::TargetDataLayout;
 use rustc_ast_ir::visit::VisitorResult;
 use rustc_type_ir::{
     BoundVar, BoundVarIndexKind, ConstVid, DebruijnIndex, FlagComputation, Flags,
@@ -24,10 +26,11 @@ use crate::{
 
 use super::{DbInterner, ErrorGuaranteed, GenericArgs, Ty};
 
-pub use self::valtree::*;
+pub use self::{int::*, valtree::*};
 
 pub type ConstKind<'db> = rustc_type_ir::ConstKind<DbInterner<'db>>;
 pub type UnevaluatedConst<'db> = rustc_type_ir::UnevaluatedConst<DbInterner<'db>>;
+pub type UnevaluatedConstKind<'db> = rustc_type_ir::UnevaluatedConstKind<DbInterner<'db>>;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Const<'db> {
@@ -47,7 +50,10 @@ const _: () = {
 };
 
 impl<'db> Const<'db> {
-    pub fn new(_interner: DbInterner<'db>, kind: ConstKind<'db>) -> Self {
+    /// You should avoid using this if you can, since we want `Const` to be defined in `rustc_type_ir` and then this method
+    /// will become more difficult to use.
+    #[inline]
+    pub fn new_without_interner(kind: ConstKind<'db>) -> Self {
         let kind = unsafe { std::mem::transmute::<ConstKind<'db>, ConstKind<'static>>(kind) };
         let flags = FlagComputation::for_const_kind(&kind);
         let cached = WithCachedTypeInfo {
@@ -56,6 +62,10 @@ impl<'db> Const<'db> {
             outer_exclusive_binder: flags.outer_exclusive_binder,
         };
         Self { interned: Interned::new_gc(ConstInterned(cached)) }
+    }
+
+    pub fn new(_interner: DbInterner<'db>, kind: ConstKind<'db>) -> Self {
+        Self::new_without_interner(kind)
     }
 
     pub fn inner(&self) -> &WithCachedTypeInfo<ConstKind<'db>> {
@@ -92,6 +102,10 @@ impl<'db> Const<'db> {
         Const::new(interner, ConstKind::Value(ValueConst { ty, value: ValTree::new(kind) }))
     }
 
+    pub fn new_value(interner: DbInterner<'db>, valtree: ValTree<'db>, ty: Ty<'db>) -> Self {
+        Const::new(interner, ConstKind::Value(ValueConst { ty, value: valtree }))
+    }
+
     pub fn new_from_allocation(
         interner: DbInterner<'db>,
         allocation: &AllocationData<'db>,
@@ -103,6 +117,21 @@ impl<'db> Const<'db> {
             &allocation.memory,
             &allocation.memory_map,
             param_env,
+        )
+    }
+
+    #[inline]
+    /// Creates an interned usize constant.
+    pub fn from_target_usize(interner: DbInterner<'db>, n: u64) -> Self {
+        let usize_ty = interner.default_types().types.usize;
+        let data_layout = interner.db.target_data_layout_or_default(interner.expect_crate());
+        Const::new_value(
+            interner,
+            ValTree::from_scalar_int(
+                interner,
+                ScalarInt::try_from_target_usize(n, data_layout).unwrap(),
+            ),
+            usize_ty,
         )
     }
 
@@ -123,6 +152,25 @@ impl<'db> Const<'db> {
             | ConstKind::Error(_)
             | ConstKind::Expr(_) => false,
         }
+    }
+
+    /// Attempts to convert to a value.
+    ///
+    /// Note that this does not normalize the constant.
+    pub fn try_to_value(self) -> Option<ValueConst<'db>> {
+        match self.kind() {
+            ConstKind::Value(cv) => Some(cv),
+            _ => None,
+        }
+    }
+
+    /// Convenience method to extract the value of a usize constant,
+    /// useful to get the length of an array type.
+    ///
+    /// Note that this does not evaluate the constant.
+    #[inline]
+    pub fn try_to_target_usize(self, data_layout: &TargetDataLayout) -> Option<u64> {
+        self.try_to_value()?.try_to_target_usize(data_layout)
     }
 }
 
@@ -200,7 +248,8 @@ impl<'db> IntoKind for Const<'db> {
     }
 }
 
-impl<'db, V: super::WorldExposer> GenericTypeVisitable<V> for Const<'db> {
+// SAFETY: manual impl is required in order to handle interned type
+unsafe impl<'db, V: super::WorldExposer> GenericTypeVisitable<V> for Const<'db> {
     fn generic_visit_with(&self, visitor: &mut V) {
         if visitor.on_interned(self.interned).is_continue() {
             self.kind().generic_visit_with(visitor);
@@ -333,10 +382,7 @@ impl<'db> rustc_type_ir::inherent::Const<DbInterner<'db>> for Const<'db> {
         Const::new(interner, ConstKind::Placeholder(param))
     }
 
-    fn new_unevaluated(
-        interner: DbInterner<'db>,
-        uv: rustc_type_ir::UnevaluatedConst<DbInterner<'db>>,
-    ) -> Self {
+    fn new_unevaluated(interner: DbInterner<'db>, uv: UnevaluatedConst<'db>) -> Self {
         Const::new(interner, ConstKind::Unevaluated(uv))
     }
 

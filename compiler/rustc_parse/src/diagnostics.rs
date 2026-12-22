@@ -1,17 +1,15 @@
 // ignore-tidy-file-filelength
 
 use std::borrow::Cow;
-use std::path::PathBuf;
 
 use rustc_ast::token::{self, InvisibleOrigin, MetaVarKind, Token};
 use rustc_ast_pretty::pprust;
 use rustc_errors::codes::*;
 use rustc_errors::{
-    Applicability, Diag, DiagArgValue, DiagCtxtHandle, Diagnostic, EmissionGuarantee, IntoDiagArg,
-    Level, Subdiagnostic, SuggestionStyle, msg,
+    Applicability, Diag, DiagArgValue, DiagCtxtHandle, Diagnostic, IntoDiagArg, Level,
+    Subdiagnostic, SuggestionStyle, msg,
 };
 use rustc_macros::{Diagnostic, Subdiagnostic};
-use rustc_session::diagnostics::ExprParenthesesNeeded;
 use rustc_span::edition::{Edition, LATEST_STABLE_EDITION};
 use rustc_span::{Ident, Span, Symbol};
 
@@ -258,7 +256,7 @@ pub(crate) enum InvalidComparisonOperatorSub {
 pub(crate) struct InvalidLogicalOperator {
     #[primary_span]
     pub span: Span,
-    pub incorrect: String,
+    pub incorrect: Symbol,
     #[subdiagnostic]
     pub sub: InvalidLogicalOperatorSub,
 }
@@ -798,7 +796,7 @@ pub(crate) struct EqFieldInit {
 
 #[derive(Diagnostic)]
 #[diag("unexpected token: `...`")]
-pub(crate) struct DotDotDot {
+pub(crate) struct DotDotDotExprOp {
     #[primary_span]
     #[suggestion(
         "use `..` for an exclusive range",
@@ -817,7 +815,7 @@ pub(crate) struct DotDotDot {
 
 #[derive(Diagnostic)]
 #[diag("unexpected token: `<-`")]
-pub(crate) struct LeftArrowOperator {
+pub(crate) struct LArrowExprOp {
     #[primary_span]
     #[suggestion(
         "if you meant to write a comparison against a negative value, add a space in between `<` and `-`",
@@ -921,6 +919,26 @@ pub(crate) struct FoundExprWouldBeStmt {
     pub token: Cow<'static, str>,
     #[subdiagnostic]
     pub suggestion: ExprParenthesesNeeded,
+}
+
+#[derive(Subdiagnostic)]
+#[multipart_suggestion(
+    "parentheses are required to parse this as {$an} {$op} expression",
+    applicability = "machine-applicable"
+)]
+pub(crate) struct ExprParenthesesNeeded {
+    an: &'static str,
+    op: &'static str,
+    #[suggestion_part(code = "(")]
+    left: Span,
+    #[suggestion_part(code = ")")]
+    right: Span,
+}
+
+impl ExprParenthesesNeeded {
+    pub(crate) fn surrounding(s: Span, an: &'static str, op: &'static str) -> Self {
+        ExprParenthesesNeeded { an, op, left: s.shrink_to_lo(), right: s.shrink_to_hi() }
+    }
 }
 
 #[derive(Diagnostic)]
@@ -1099,6 +1117,27 @@ pub(crate) struct ArrayBracketsInsteadOfBracesSugg {
     pub left: Span,
     #[suggestion_part(code = "]")]
     pub right: Span,
+}
+
+#[derive(Diagnostic)]
+#[diag("attributes are not allowed inside imports")]
+pub(crate) struct AttrInUseTree {
+    #[primary_span]
+    pub attr_span: Span,
+    #[subdiagnostic]
+    pub sub: Option<AttrInUseTreeSugg>,
+}
+
+#[derive(Subdiagnostic)]
+#[multipart_suggestion("move the import to its own item", style = "verbose")]
+pub(crate) struct AttrInUseTreeSugg {
+    #[suggestion_part(code = "{code}")]
+    pub use_lo: Span,
+    #[suggestion_part(code = "")]
+    pub attr_span: Span,
+    #[suggestion_part(code = "")]
+    pub tree_span: Span,
+    pub code: String,
 }
 
 #[derive(Diagnostic)]
@@ -1499,9 +1538,9 @@ pub(crate) struct ExpectedIdentifier {
     pub help_cannot_start_number: Option<HelpIdentifierStartsWithNumber>,
 }
 
-impl<'a, G: EmissionGuarantee> Diagnostic<'a, G> for ExpectedIdentifier {
+impl<'a> Diagnostic<'a> for ExpectedIdentifier {
     #[track_caller]
-    fn into_diag(self, dcx: DiagCtxtHandle<'a>, level: Level) -> Diag<'a, G> {
+    fn into_diag(self, dcx: DiagCtxtHandle<'a>, level: Level) -> Diag<'a> {
         let token_descr = TokenDescription::from_token(&self.token);
 
         let mut add_token = true;
@@ -1565,9 +1604,9 @@ pub(crate) struct ExpectedSemi {
     pub sugg: ExpectedSemiSugg,
 }
 
-impl<'a, G: EmissionGuarantee> Diagnostic<'a, G> for ExpectedSemi {
+impl<'a> Diagnostic<'a> for ExpectedSemi {
     #[track_caller]
-    fn into_diag(self, dcx: DiagCtxtHandle<'a>, level: Level) -> Diag<'a, G> {
+    fn into_diag(self, dcx: DiagCtxtHandle<'a>, level: Level) -> Diag<'a> {
         let token_descr = TokenDescription::from_token(&self.token);
 
         let mut add_token = true;
@@ -1615,11 +1654,11 @@ pub(crate) enum ExpectedSemiSugg {
         "change this to `;`",
         code = ";",
         applicability = "machine-applicable",
-        style = "short"
+        style = "label"
     )]
     ChangeToSemi(#[primary_span] Span),
-    #[suggestion("add `;` here", code = ";", applicability = "machine-applicable", style = "short")]
-    AddSemi(#[primary_span] Span),
+    #[suggestion("add `;` here", code = ";", style = "label")]
+    AddSemi(#[primary_span] Span, #[applicability] Applicability),
 }
 
 #[derive(Diagnostic)]
@@ -1672,6 +1711,15 @@ pub(crate) struct GenericParamsWithoutAngleBrackets {
     pub span: Span,
     #[subdiagnostic]
     pub sugg: GenericParamsWithoutAngleBracketsSugg,
+}
+
+#[derive(Diagnostic)]
+#[diag("use `::<...>` instead of `<...>` to specify lifetime, type, or const arguments")]
+pub(crate) struct MissingTurbofishForLifetime {
+    #[primary_span]
+    pub span: Span,
+    #[suggestion("add `::`", style = "verbose", code = "::", applicability = "machine-applicable")]
+    pub suggest_turbofish: Span,
 }
 
 #[derive(Subdiagnostic)]
@@ -1765,81 +1813,6 @@ pub(crate) struct ParenthesesInForHeadSugg {
     pub left: Span,
     #[suggestion_part(code = " ")]
     pub right: Span,
-}
-
-#[derive(Diagnostic)]
-#[diag("unexpected parentheses surrounding `match` arm pattern")]
-pub(crate) struct ParenthesesInMatchPat {
-    #[primary_span]
-    pub span: Vec<Span>,
-    #[subdiagnostic]
-    pub sugg: ParenthesesInMatchPatSugg,
-}
-
-#[derive(Subdiagnostic)]
-#[multipart_suggestion(
-    "remove parentheses surrounding the pattern",
-    applicability = "machine-applicable"
-)]
-pub(crate) struct ParenthesesInMatchPatSugg {
-    #[suggestion_part(code = "")]
-    pub left: Span,
-    #[suggestion_part(code = "")]
-    pub right: Span,
-}
-
-#[derive(Diagnostic)]
-#[diag("documentation comments cannot be applied to a function parameter's type")]
-pub(crate) struct DocCommentOnParamType {
-    #[primary_span]
-    #[label("doc comments are not allowed here")]
-    pub span: Span,
-}
-
-#[derive(Diagnostic)]
-#[diag("attributes cannot be applied to a function parameter's type")]
-pub(crate) struct AttributeOnParamType {
-    #[primary_span]
-    #[label("attributes are not allowed here")]
-    pub span: Span,
-}
-
-#[derive(Diagnostic)]
-#[diag("attributes cannot be applied to types")]
-pub(crate) struct AttributeOnType {
-    #[primary_span]
-    #[label("attributes are not allowed here")]
-    pub span: Span,
-    #[suggestion(
-        "remove attribute from here",
-        code = "",
-        applicability = "machine-applicable",
-        style = "tool-only"
-    )]
-    pub fix_span: Span,
-}
-
-#[derive(Diagnostic)]
-#[diag("attributes cannot be applied to generic arguments")]
-pub(crate) struct AttributeOnGenericArg {
-    #[primary_span]
-    #[label("attributes are not allowed here")]
-    pub span: Span,
-    #[suggestion(
-        "remove attribute from here",
-        code = "",
-        applicability = "machine-applicable",
-        style = "tool-only"
-    )]
-    pub fix_span: Span,
-}
-
-#[derive(Diagnostic)]
-#[diag("attributes cannot be applied here")]
-pub(crate) struct AttributeOnEmptyType {
-    #[primary_span]
-    #[label("attributes are not allowed here")]
-    pub span: Span,
 }
 
 #[derive(Diagnostic)]
@@ -2026,9 +1999,9 @@ pub(crate) struct FnTraitMissingParen {
 }
 
 impl Subdiagnostic for FnTraitMissingParen {
-    fn add_to_diag<G: EmissionGuarantee>(self, diag: &mut Diag<'_, G>) {
+    fn add_to_diag(self, diag: &mut Diag<'_>) {
         diag.span_label(self.span, msg!("`Fn` bounds require arguments in parentheses"));
-        diag.span_suggestion_short(
+        diag.span_suggestion_label(
             self.span.shrink_to_hi(),
             msg!("try adding parentheses"),
             "()",
@@ -2074,30 +2047,6 @@ pub(crate) struct ExpectedFnPathFoundFnKeyword {
         style = "verbose"
     )]
     pub fn_token_span: Span,
-}
-
-#[derive(Diagnostic)]
-#[diag("`Trait(...)` syntax does not support named parameters")]
-pub(crate) struct FnPathFoundNamedParams {
-    #[primary_span]
-    #[suggestion("remove the parameter name", applicability = "machine-applicable", code = "")]
-    pub named_param_span: Span,
-}
-
-#[derive(Diagnostic)]
-#[diag("`Trait(...)` syntax does not support c_variadic parameters")]
-pub(crate) struct PathFoundCVariadicParams {
-    #[primary_span]
-    #[suggestion("remove the `...`", applicability = "machine-applicable", code = "")]
-    pub span: Span,
-}
-
-#[derive(Diagnostic)]
-#[diag("`Trait(...)` syntax does not support attributes in parameters")]
-pub(crate) struct PathFoundAttributeInParams {
-    #[primary_span]
-    #[suggestion("remove the attributes", applicability = "machine-applicable", code = "")]
-    pub span: Span,
 }
 
 #[derive(Diagnostic)]
@@ -2420,7 +2369,7 @@ pub(crate) struct ExtraImplKeywordInTraitImpl {
         "remove the extra `impl`",
         code = "",
         applicability = "maybe-incorrect",
-        style = "short"
+        style = "label"
     )]
     pub extra_impl_kw: Span,
     #[note("this is parsed as an `impl Trait` type, but a trait is expected at this position")]
@@ -2463,6 +2412,23 @@ pub(crate) struct TraitAliasCannotBeImplRestricted {
 pub(crate) struct AssociatedStaticItemNotAllowed {
     #[primary_span]
     pub span: Span,
+}
+
+#[derive(Subdiagnostic)]
+pub(crate) enum FieldNotAllowedInTraitSugg {
+    #[help("consider using a method instead: `fn {$ident}(&self) -> {$ty};`")]
+    Method { ident: String, ty: String },
+    #[note("`self` can only appear as a method receiver; consider `fn method(self: {$ty})`")]
+    SelfReceiver { ty: String },
+}
+
+#[derive(Diagnostic)]
+#[diag("fields are not allowed in trait definitions")]
+pub(crate) struct FieldNotAllowedInTrait {
+    #[primary_span]
+    pub span: Span,
+    #[subdiagnostic]
+    pub sugg: FieldNotAllowedInTraitSugg,
 }
 
 #[derive(Diagnostic)]
@@ -2638,7 +2604,7 @@ pub(crate) struct MultipleWhereClauses {
         code = ",",
         applicability = "maybe-incorrect"
     )]
-    pub between: Span,
+    pub between: Option<Span>,
 }
 
 #[derive(Diagnostic)]
@@ -3698,25 +3664,44 @@ impl HelpUseLatestEdition {
 }
 
 #[derive(Diagnostic)]
-#[diag("`box_syntax` has been removed")]
-pub(crate) struct BoxSyntaxRemoved {
+#[diag("`box` patterns have been removed (feature `box_patterns`)")]
+#[help("enable feature `deref_patterns` instead and...")]
+pub(crate) struct BoxPatsRemoved {
     #[primary_span]
     pub span: Span,
+    #[suggestion(
+        "...if possible just remove keyword `box`...",
+        code = "",
+        applicability = "maybe-incorrect",
+        style = "verbose"
+    )]
+    pub sugg_removal: Span,
     #[subdiagnostic]
-    pub sugg: AddBoxNew,
+    pub sugg_deref_macro_call: UseDerefMacro,
 }
 
-#[derive(Subdiagnostic)]
-#[multipart_suggestion(
-    "use `Box::new()` instead",
-    applicability = "machine-applicable",
-    style = "verbose"
-)]
-pub(crate) struct AddBoxNew {
-    #[suggestion_part(code = "Box::new(")]
-    pub box_kw_and_lo: Span,
-    #[suggestion_part(code = ")")]
-    pub hi: Span,
+pub(crate) struct UseDerefMacro {
+    pub field: Option<(Span, Ident)>,
+    pub before: Span,
+    pub after: Span,
+}
+
+impl Subdiagnostic for UseDerefMacro {
+    fn add_to_diag(self, diag: &mut Diag<'_>) {
+        let Self { field, before, after } = self;
+
+        let mut parts = Vec::new();
+        if let Some((span, field)) = field {
+            parts.push((span, format!("{field}: ")));
+        }
+        parts.push((before, "deref!(".into()));
+        parts.push((after, ")".into()));
+        diag.multipart_suggestion(
+            "...otherwise replace it with an invocation of macro `deref`",
+            parts,
+            Applicability::MaybeIncorrect,
+        );
+    }
 }
 
 #[derive(Diagnostic)]
@@ -3827,6 +3812,14 @@ pub(crate) struct ExpectedLabelFoundIdent {
 }
 
 #[derive(Diagnostic)]
+#[diag("expected a label, found {$token}")]
+pub(crate) struct ExpectedLabel {
+    #[primary_span]
+    pub span: Span,
+    pub token: String,
+}
+
+#[derive(Diagnostic)]
 #[diag("{$article} {$descr} cannot be `default`")]
 #[note("only associated `fn`, `const`, and `type` items can be `default`")]
 pub(crate) struct InappropriateDefault {
@@ -3904,38 +3897,20 @@ pub(crate) struct MacroNameRemoveBang {
         "remove the `!`",
         code = "",
         applicability = "machine-applicable",
-        style = "short"
+        style = "label"
     )]
     pub span: Span,
 }
 
 #[derive(Diagnostic)]
-#[diag("can't qualify macro_rules invocation with `{$vis}`")]
-pub(crate) struct MacroRulesVisibility<'a> {
+#[diag("can't qualify {$subject} with `{$vis}`")]
+pub(crate) struct DisallowedVisibility<'a> {
     #[primary_span]
-    #[suggestion(
-        "try exporting the macro",
-        code = "#[macro_export]",
-        applicability = "maybe-incorrect",
-        style = "verbose"
-    )]
     pub span: Span,
+    pub subject: &'static str,
     pub vis: &'a str,
-}
-
-#[derive(Diagnostic)]
-#[diag("can't qualify macro invocation with `pub`")]
-#[help("try adjusting the macro to put `{$vis}` inside the invocation")]
-pub(crate) struct MacroInvocationVisibility<'a> {
-    #[primary_span]
-    #[suggestion(
-        "remove the visibility",
-        code = "",
-        applicability = "machine-applicable",
-        style = "verbose"
-    )]
-    pub span: Span,
-    pub vis: &'a str,
+    #[suggestion("remove the visibility", code = "", style = "verbose")]
+    pub suggest_removal: Option<Span>,
 }
 
 #[derive(Diagnostic)]
@@ -4064,29 +4039,14 @@ pub(crate) enum Case {
 }
 
 impl IntoDiagArg for Case {
-    fn into_diag_arg(self, path: &mut Option<PathBuf>) -> DiagArgValue {
+    fn full_string(self) -> DiagArgValue {
         match self {
             Case::Upper => "uppercase",
             Case::Lower => "lowercase",
             Case::Mixed => "the correct case",
         }
-        .into_diag_arg(path)
+        .full_string()
     }
-}
-
-#[derive(Diagnostic)]
-#[diag("unknown `builtin #` construct `{$name}`")]
-pub(crate) struct UnknownBuiltinConstruct {
-    #[primary_span]
-    pub span: Span,
-    pub name: Ident,
-}
-
-#[derive(Diagnostic)]
-#[diag("expected identifier after `builtin #`")]
-pub(crate) struct ExpectedBuiltinIdent {
-    #[primary_span]
-    pub span: Span,
 }
 
 #[derive(Diagnostic)]
@@ -4098,7 +4058,7 @@ pub(crate) struct StaticWithGenerics {
 
 #[derive(Diagnostic)]
 #[diag("where clauses are not allowed before const item bodies")]
-pub(crate) struct WhereClauseBeforeConstBody {
+pub(crate) struct WhereClauseBeforeConstItemBody {
     #[primary_span]
     #[label("unexpected where clause")]
     pub span: Span,
@@ -4360,7 +4320,7 @@ pub(crate) struct HiddenUnicodeCodepointsDiagLabels {
 }
 
 impl Subdiagnostic for HiddenUnicodeCodepointsDiagLabels {
-    fn add_to_diag<G: EmissionGuarantee>(self, diag: &mut Diag<'_, G>) {
+    fn add_to_diag(self, diag: &mut Diag<'_>) {
         for (c, span) in self.spans {
             diag.span_label(span, format!("{c:?}"));
         }
@@ -4374,7 +4334,7 @@ pub(crate) enum HiddenUnicodeCodepointsDiagSub {
 
 // Used because of multiple multipart_suggestion and note
 impl Subdiagnostic for HiddenUnicodeCodepointsDiagSub {
-    fn add_to_diag<G: EmissionGuarantee>(self, diag: &mut Diag<'_, G>) {
+    fn add_to_diag(self, diag: &mut Diag<'_>) {
         match self {
             HiddenUnicodeCodepointsDiagSub::Escape { spans } => {
                 diag.multipart_suggestion_with_style(
@@ -4500,6 +4460,18 @@ pub(crate) struct MisspelledKw {
     pub is_incorrect_case: bool,
 }
 
+#[derive(Debug, rustc_macros::Subdiagnostic)]
+#[suggestion(
+    "write `else if` to add another condition",
+    applicability = "machine-applicable",
+    code = "else if",
+    style = "verbose"
+)]
+pub(crate) struct ElseIfTypo {
+    #[primary_span]
+    pub span: Span,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum TokenDescription {
     ReservedIdentifier,
@@ -4548,19 +4520,6 @@ pub(crate) struct BreakWithLabelAndLoopSub {
 }
 
 #[derive(Diagnostic)]
-#[diag("prefix `'r` is reserved")]
-pub(crate) struct RawPrefix {
-    #[label("reserved prefix")]
-    pub label: Span,
-    #[suggestion(
-        "insert whitespace here to avoid this being parsed as a prefix in Rust 2021",
-        code = " ",
-        applicability = "machine-applicable"
-    )]
-    pub suggestion: Span,
-}
-
-#[derive(Diagnostic)]
 #[diag("unicode codepoint changing visible direction of text present in comment")]
 #[note(
     "these kind of unicode codepoints change the way text flows on applications that support them, but can cause confusion because they change the order of characters on the screen"
@@ -4601,40 +4560,18 @@ pub(crate) struct UnicodeTextFlowSuggestion {
 }
 
 #[derive(Diagnostic)]
-#[diag("prefix `{$prefix}` is unknown")]
-pub(crate) struct ReservedPrefix {
-    #[label("unknown prefix")]
-    pub label: Span,
+#[diag("{$subject} is parsed as a {$kind} in Rust {$edition} and onward")]
+pub(crate) struct ReservedPrefixLint {
+    pub subject: String,
+    pub kind: &'static str,
+    pub edition: Edition,
     #[suggestion(
-        "insert whitespace here to avoid this being parsed as a prefix in Rust 2021",
+        "consider inserting whitespace here to avoid this",
         code = " ",
-        applicability = "machine-applicable"
+        applicability = "machine-applicable",
+        style = "verbose"
     )]
-    pub suggestion: Span,
-
-    pub prefix: String,
-}
-
-#[derive(Diagnostic)]
-#[diag("will be parsed as a guarded string in Rust 2024")]
-pub(crate) struct ReservedStringLint {
-    #[suggestion(
-        "insert whitespace here to avoid this being parsed as a guarded string in Rust 2024",
-        code = " ",
-        applicability = "machine-applicable"
-    )]
-    pub suggestion: Span,
-}
-
-#[derive(Diagnostic)]
-#[diag("reserved token in Rust 2024")]
-pub(crate) struct ReservedMultihashLint {
-    #[suggestion(
-        "insert whitespace here to avoid this being parsed as a forbidden token in Rust 2024",
-        code = " ",
-        applicability = "machine-applicable"
-    )]
-    pub suggestion: Span,
+    pub sugg: Span,
 }
 
 #[derive(Subdiagnostic)]
@@ -4690,4 +4627,16 @@ pub(crate) struct SuggestIntroduceTypeParameter {
     #[primary_span]
     pub span: Span,
     pub parameters: String,
+}
+
+#[derive(Subdiagnostic)]
+#[suggestion(
+    "you might have meant to write a diverging block on a refutable `let` statement by using `let-else`
+    for more information, visit <https://doc.rust-lang.org/beta/rust-by-example/flow_control/let_else.html>",
+    code = " else ",
+    applicability = "maybe-incorrect"
+)]
+pub(crate) struct MissingElseInLet {
+    #[primary_span]
+    pub span: Span,
 }

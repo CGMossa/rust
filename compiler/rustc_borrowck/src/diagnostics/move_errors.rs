@@ -1,14 +1,14 @@
 use rustc_abi::FieldIdx;
 use rustc_data_structures::fx::FxHashSet;
-use rustc_errors::{Applicability, Diag};
+use rustc_errors::{Applicability, Diag, MultiSpan};
+use rustc_hir::def::DefKind;
 use rustc_hir::intravisit::Visitor;
 use rustc_hir::{self as hir, CaptureBy, ExprKind, HirId, Node};
-use rustc_middle::bug;
 use rustc_middle::mir::*;
 use rustc_middle::ty::{self, Ty, TyCtxt};
 use rustc_mir_dataflow::move_paths::{LookupResult, MovePathIndex};
 use rustc_span::def_id::DefId;
-use rustc_span::{BytePos, ExpnKind, MacroKind, Span, sym};
+use rustc_span::{BytePos, ExpnKind, MacroKind, Span, bug, sym};
 use rustc_trait_selection::error_reporting::traits::FindExprBySpan;
 use rustc_trait_selection::infer::InferCtxtExt;
 use tracing::debug;
@@ -494,7 +494,7 @@ impl<'diag, 'tcx> MirBorrowckCtxt<'_, 'diag, 'tcx> {
                 self.report_closure_move_error(
                     span,
                     move_place,
-                    *def_id,
+                    def_id,
                     closure_args.as_closure().kind_ty(),
                     upvar_field,
                     ty::Asyncness::No,
@@ -503,14 +503,12 @@ impl<'diag, 'tcx> MirBorrowckCtxt<'_, 'diag, 'tcx> {
             ty::CoroutineClosure(def_id, closure_args)
                 if def_id.as_local() == Some(self.mir_def_id())
                     && let Some(upvar_field) = upvar_field
-                    && self
-                        .get_closure_bound_clause_span(*def_id, ty::Asyncness::Yes)
-                        .is_some() =>
+                    && self.get_closure_bound_clause_span(def_id, ty::Asyncness::Yes).is_some() =>
             {
                 self.report_closure_move_error(
                     span,
                     move_place,
-                    *def_id,
+                    def_id,
                     closure_args.as_coroutine_closure().kind_ty(),
                     upvar_field,
                     ty::Asyncness::Yes,
@@ -635,7 +633,7 @@ impl<'diag, 'tcx> MirBorrowckCtxt<'_, 'diag, 'tcx> {
         &self,
         def_id: DefId,
         asyncness: ty::Asyncness,
-    ) -> Option<Span> {
+    ) -> Option<MultiSpan> {
         let tcx = self.infcx.tcx;
         let typeck_result = tcx.typeck(self.mir_def_id());
         // Check whether the closure is an argument to a call, if so,
@@ -643,14 +641,21 @@ impl<'diag, 'tcx> MirBorrowckCtxt<'_, 'diag, 'tcx> {
         let closure_hir_id = tcx.local_def_id_to_hir_id(def_id.expect_local());
         let hir::Node::Expr(parent) = tcx.parent_hir_node(closure_hir_id) else { return None };
 
+        let mut context = vec![];
         let gen_clauses = match parent.kind {
             hir::ExprKind::Call(callee, _) => {
                 let ty = typeck_result.node_type_opt(callee.hir_id)?;
-                let ty::FnDef(fn_def_id, args) = *ty.kind() else { return None };
+                let ty::FnDef(fn_def_id, args) = ty.kind() else { return None };
+                context.push(tcx.def_span(fn_def_id).shrink_to_lo());
+                if tcx.def_kind(fn_def_id) == DefKind::AssocFn {
+                    context.push(tcx.def_span(tcx.parent(fn_def_id)).shrink_to_lo());
+                }
                 tcx.clauses_of(fn_def_id).instantiate(tcx, args.no_bound_vars().unwrap())
             }
             hir::ExprKind::MethodCall(..) => {
                 let (_, method) = typeck_result.type_dependent_def(parent.hir_id)?;
+                context.push(tcx.def_span(method).shrink_to_lo());
+                context.push(tcx.def_span(tcx.parent(method)).shrink_to_lo());
                 let args = typeck_result.node_args(parent.hir_id);
                 tcx.clauses_of(method).instantiate(tcx, args)
             }
@@ -659,7 +664,7 @@ impl<'diag, 'tcx> MirBorrowckCtxt<'_, 'diag, 'tcx> {
 
         // Check whether one of the where-bounds requires the closure to impl `Fn[Mut]`
         // or `AsyncFn[Mut]`.
-        for (clause, span) in gen_clauses.clauses.iter().zip(gen_clauses.spans.iter()) {
+        for (clause, &span) in gen_clauses.clauses.iter().zip(gen_clauses.spans.iter()) {
             let clause = clause.skip_norm_wip();
             let dominated_by_fn_trait = self
                 .closure_clause_kind(clause, def_id, asyncness)
@@ -669,7 +674,11 @@ impl<'diag, 'tcx> MirBorrowckCtxt<'_, 'diag, 'tcx> {
                 // `<TyOfCapturingClosure as AsyncFnMut>`.
                 // We point at the bound that coerced the closure, which could be changed
                 // to `FnOnce()` or `AsyncFnOnce()` to avoid the move error.
-                return Some(*span);
+                let mut span: MultiSpan = span.into();
+                for context in context {
+                    span.push_span_context(context);
+                }
+                return Some(span);
             }
         }
         None
@@ -691,7 +700,7 @@ impl<'diag, 'tcx> MirBorrowckCtxt<'_, 'diag, 'tcx> {
             ty::Asyncness::No => tcx.fn_trait_kind_from_def_id(clause.def_id()),
         }?;
         match clause.self_ty().skip_binder().kind() {
-            ty::Closure(id, _) | ty::CoroutineClosure(id, _) if *id == def_id => Some(kind),
+            ty::Closure(id, _) | ty::CoroutineClosure(id, _) if id == def_id => Some(kind),
             _ => None,
         }
     }
@@ -716,7 +725,7 @@ impl<'diag, 'tcx> MirBorrowckCtxt<'_, 'diag, 'tcx> {
             return CloneSuggestion::NotEmitted;
         };
 
-        if !errors.is_empty() {
+        if errors.has_errors() {
             return CloneSuggestion::NotEmitted;
         }
         let sugg = vec![
@@ -1168,14 +1177,10 @@ impl<'diag, 'tcx> MirBorrowckCtxt<'_, 'diag, 'tcx> {
                 self.has_adjustments = parent_has_adjustments;
             }
         }
-        let Some(binding_info) = self.pattern_binding_info(binds_to) else {
-            return None;
-        };
+        let binding_info = self.pattern_binding_info(binds_to)?;
 
         let tcx = self.infcx.tcx;
-        let Some(body) = tcx.hir_maybe_body_owned_by(self.mir_def_id()) else {
-            return None;
-        };
+        let body = tcx.hir_maybe_body_owned_by(self.mir_def_id())?;
         let typeck_results = self.infcx.tcx.typeck(self.mir_def_id());
         let mut finder = BindingFinder {
             typeck_results,
@@ -1207,8 +1212,8 @@ impl<'diag, 'tcx> MirBorrowckCtxt<'_, 'diag, 'tcx> {
                 suggestions.push((binding_span.shrink_to_lo(), msg, "ref ".to_string()));
             }
         }
-        suggestions.sort_unstable_by_key(|&(span, _, _)| span);
-        suggestions.dedup_by_key(|&mut (span, _, _)| span);
+        suggestions.sort_unstable_by_key(|&(span, _, _)| span.lo_hi());
+        suggestions.dedup_by_key(|&mut (span, _, _)| span.lo_hi());
         for (span, msg, suggestion) in suggestions {
             err.span_suggestion_verbose(span, msg, suggestion, Applicability::MachineApplicable);
         }

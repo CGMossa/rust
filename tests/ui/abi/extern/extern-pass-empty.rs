@@ -1,5 +1,5 @@
 //@ run-pass
-#![allow(improper_ctypes)] // FIXME: this test is inherently not FFI-safe.
+#![expect(improper_ctypes)] // FIXME: this test is inherently not FFI-safe.
 
 // Test a foreign function that accepts empty struct.
 
@@ -52,3 +52,5 @@ pub fn main() {
         rust_dbg_extern_empty_struct(x, empty, y);
     }
 }
+
+//@ reference: layout.repr.c.struct.size-field-offset

@@ -3,6 +3,7 @@ use clippy_utils::eager_or_lazy::switch_to_eager_eval;
 use clippy_utils::peel_hir_pat_refs;
 use clippy_utils::source::snippet_with_applicability;
 use clippy_utils::sugg::Sugg;
+use clippy_utils::usage::local_used_in;
 use rustc_ast::UnOp;
 use rustc_errors::Applicability;
 use rustc_hir::def::Res;
@@ -26,7 +27,7 @@ pub(super) fn check(cx: &LateContext<'_>, expr: &Expr<'_>, recv: &Expr<'_>, clos
         && let ref_type = cx.typeck_results().expr_ty_adjusted(recv)
         && let ty::Ref(_, inner_type, _) = ref_type.kind()
         && let ty::Slice(slice_type) = inner_type.kind()
-        && *slice_type == cx.typeck_results().expr_ty(snip_expr)
+        && slice_type == cx.typeck_results().expr_ty(snip_expr)
     {
         span_lint_and_sugg(
             cx,
@@ -80,7 +81,7 @@ fn try_get_eligible_arg<'tcx>(
             }
         },
         _ => {
-            if switch_to_eager_eval(cx, expr) {
+            if switch_to_eager_eval(cx, expr) && !local_used_in(cx, closure_arg_id, expr) {
                 Some((get_snippet(expr, true), expr))
             } else {
                 None

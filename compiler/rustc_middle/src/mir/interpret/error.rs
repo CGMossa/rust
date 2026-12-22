@@ -13,9 +13,10 @@ use rustc_span::def_id::DefId;
 use rustc_span::{DUMMY_SP, Span, Symbol};
 
 use super::{AllocId, AllocRange, ConstAllocation, Pointer, Scalar};
-use crate::error;
+use crate::diagnostics;
 use crate::mir::interpret::CtfeProvenance;
 use crate::mir::{ConstAlloc, ConstValue};
+use crate::ty::normalize_erasing_regions::NormalizationError;
 use crate::ty::{self, Ty, TyCtxt, ValTree, layout, tls};
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq, StableHash, TyEncodable, TyDecodable)]
@@ -47,7 +48,7 @@ impl ErrorHandled {
         match self {
             &ErrorHandled::Reported(err, span) => {
                 if !err.allowed_in_infallible && !span.is_dummy() {
-                    tcx.dcx().emit_note(error::ErroneousConstant { span });
+                    tcx.dcx().emit_note(diagnostics::ErroneousConstant { span });
                 }
             }
             &ErrorHandled::TooGeneric(_) => {}
@@ -295,7 +296,7 @@ pub enum InvalidMetaKind {
 }
 
 impl IntoDiagArg for InvalidMetaKind {
-    fn into_diag_arg(self, _: &mut Option<std::path::PathBuf>) -> DiagArgValue {
+    fn full_string(self) -> DiagArgValue {
         DiagArgValue::Str(Cow::Borrowed(match self {
             InvalidMetaKind::SliceTooBig => "slice_too_big",
             InvalidMetaKind::TooBig => "too_big",
@@ -310,13 +311,6 @@ pub struct BadBytesAccess {
     pub access: AllocRange,
     /// Range of the bad memory that was encountered. (Might not be maximal.)
     pub bad: AllocRange,
-}
-
-/// Information about a size mismatch.
-#[derive(Debug)]
-pub struct ScalarSizeMismatch {
-    pub target_size: u64,
-    pub data_size: u64,
 }
 
 /// Information about a misaligned pointer.
@@ -369,7 +363,8 @@ pub enum UndefinedBehaviorInfo<'tcx> {
         alloc_size: Size,
         ptr_offset: i64,
         /// The size of the memory range that was expected to be in-bounds.
-        inbounds_size: i64,
+        /// Can be negative if the pointer marks the *end* of the desired access range.
+        inbounds_size: i128,
         msg: CheckInAllocMsg,
     },
     /// Using an integer as a pointer in the wrong way.
@@ -377,7 +372,8 @@ pub enum UndefinedBehaviorInfo<'tcx> {
         addr: u64,
         /// The size of the memory range that was expected to be in-bounds (or 0 if we need an
         /// allocation but not any actual memory there, e.g. for function pointers).
-        inbounds_size: i64,
+        /// Can be negative if the pointer marks the *end* of the desired access range.
+        inbounds_size: i128,
         msg: CheckInAllocMsg,
     },
     /// Used a pointer with bad alignment.
@@ -417,8 +413,6 @@ pub enum UndefinedBehaviorInfo<'tcx> {
     InvalidUninitBytes(Option<(AllocId, BadBytesAccess)>),
     /// Working with a local that is not currently live.
     DeadLocal,
-    /// Data size is not equal to target size.
-    ScalarSizeMismatch(ScalarSizeMismatch),
     /// A discriminant of an uninhabited enum variant is written.
     UninhabitedEnumVariantWritten(VariantIdx),
     /// An uninhabited enum variant is projected.
@@ -427,7 +421,7 @@ pub enum UndefinedBehaviorInfo<'tcx> {
     InvalidNichedEnumVariantWritten { enum_ty: Ty<'tcx> },
     /// ABI-incompatible argument types.
     AbiMismatchArgument {
-        /// The index of the argument whose type is wrong.
+        /// The index of the argument whose type is wrong (starting at index 0).
         arg_idx: usize,
         caller_ty: Ty<'tcx>,
         callee_ty: Ty<'tcx>,
@@ -449,7 +443,7 @@ impl<'tcx> fmt::Display for UndefinedBehaviorInfo<'tcx> {
         fn fmt_in_alloc_attempt(
             f: &mut fmt::Formatter<'_>,
             msg: CheckInAllocMsg,
-            inbounds_size: i64,
+            inbounds_size: i128,
         ) -> fmt::Result {
             let inbounds_size_fmt = if inbounds_size == 1 {
                 format_args!("1 byte")
@@ -625,12 +619,6 @@ impl<'tcx> fmt::Display for UndefinedBehaviorInfo<'tcx> {
                 uninit = info.bad,
             ),
             DeadLocal => write!(f, "accessing a dead local variable"),
-            ScalarSizeMismatch(mismatch) => write!(
-                f,
-                "scalar size mismatch: expected {target_size} bytes but got {data_size} bytes instead",
-                target_size = mismatch.target_size,
-                data_size = mismatch.data_size,
-            ),
             UninhabitedEnumVariantWritten(_) => {
                 write!(f, "writing discriminant of an uninhabited enum variant")
             }
@@ -673,10 +661,17 @@ impl<'tcx> fmt::Display for UndefinedBehaviorInfo<'tcx> {
 pub enum InvalidProgramInfo<'tcx> {
     /// Resolution can fail if we are in a too generic context.
     TooGeneric,
+    /// The static item referred to itself directly.
+    RecursiveStatic,
+    /// Normalization failed during concrete evaluation.
+    NormalizationFailure(NormalizationError<'tcx>),
     /// Abort in case errors are already reported.
     AlreadyReported(ReportedErrorInfo),
     /// An error occurred during layout computation.
     Layout(layout::LayoutError<'tcx>),
+    /// A vtable could not be computed due to an erroneous impl.
+    /// Separate from `AlreadyReported` because that one can occur in Miri, this one cannot.
+    ErroneousVtable(ErrorGuaranteed),
 }
 
 impl<'tcx> fmt::Display for InvalidProgramInfo<'tcx> {
@@ -684,6 +679,13 @@ impl<'tcx> fmt::Display for InvalidProgramInfo<'tcx> {
         use InvalidProgramInfo::*;
         match self {
             TooGeneric => write!(f, "encountered overly generic constant"),
+            NormalizationFailure(error) => {
+                write!(
+                    f,
+                    "unable to normalize `{}` during evaluation",
+                    error.get_type_for_failure()
+                )
+            }
             AlreadyReported(_) => {
                 write!(
                     f,
@@ -691,6 +693,10 @@ impl<'tcx> fmt::Display for InvalidProgramInfo<'tcx> {
                 )
             }
             Layout(e) => write!(f, "{e}"),
+            ErroneousVtable(_) => write!(f, "encountered an erroneous vtable"),
+            RecursiveStatic => {
+                write!(f, "encountered static that tried to access itself during initialization")
+            }
         }
     }
 }

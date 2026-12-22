@@ -2,11 +2,10 @@ use clippy_config::Conf;
 use clippy_utils::diagnostics::span_lint_and_then;
 use rustc_errors::Applicability;
 use rustc_hir::{Item, ItemKind};
-use rustc_lint::{LateContext, LateLintPass};
-use rustc_middle::ty::layout::LayoutOf;
+use rustc_lint::{LateContext, LateLintPass, impl_lint_pass};
+use rustc_middle::ty::layout::LayoutOf as _;
 use rustc_middle::ty::{self, Ty, Unnormalized};
-use rustc_session::impl_lint_pass;
-use rustc_span::{BytePos, Pos, Span};
+use rustc_span::{BytePos, Pos as _, Span};
 
 declare_clippy_lint! {
     /// ### What it does
@@ -54,10 +53,10 @@ impl LargeConstArrays {
             ty::Array(element_type, cst) => {
                 let normalized = cx
                     .tcx
-                    .try_normalize_erasing_regions(cx.typing_env(), Unnormalized::new_wip(*cst))
-                    .unwrap_or(*cst);
+                    .try_normalize_erasing_regions(cx.typing_env(), Unnormalized::new_wip(cst))
+                    .unwrap_or(cst);
                 if let Some(element_count) = normalized.try_to_target_usize(cx.tcx)
-                    && let Ok(element_size) = cx.layout_of(*element_type).map(|l| l.size.bytes())
+                    && let Ok(element_size) = cx.layout_of(element_type).map(|l| l.size.bytes())
                     && u128::from(self.maximum_allowed_size) < u128::from(element_count) * u128::from(element_size)
                 {
                     true

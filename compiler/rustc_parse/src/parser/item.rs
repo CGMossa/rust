@@ -1,12 +1,11 @@
 use std::fmt::Write;
 use std::mem;
 
-use ast::token::IdentIsRaw;
+use ast::token::IdentKind;
 use rustc_ast as ast;
 use rustc_ast::ast::*;
-use rustc_ast::token::{self, Delimiter, MetaVarKind, TokenKind};
+use rustc_ast::token::{self, Case, Delimiter, MetaVarKind, TokenKind};
 use rustc_ast::tokenstream::{DelimSpan, TokenStream, TokenTree};
-use rustc_ast::util::case::Case;
 use rustc_ast_pretty::pprust;
 use rustc_errors::codes::*;
 use rustc_errors::{Applicability, PResult, StashKey, msg, struct_span_code_err};
@@ -94,7 +93,7 @@ impl<'a> Parser<'a> {
                     if is_let_mut {
                         err.help("consider using `static` and a `Mutex` instead of `let mut`");
                     } else if let_has_ident {
-                        err.span_suggestion_short(
+                        err.span_suggestion_label(
                             self.token.span,
                             "consider using `static` or `const` instead of `let`",
                             "static",
@@ -109,7 +108,7 @@ impl<'a> Parser<'a> {
             }
         }
 
-        let inject_use_span = post_attr_lo.data().with_hi(post_attr_lo.lo());
+        let inject_use_span = post_attr_lo.with_hi(post_attr_lo.lo());
         let mod_spans = ModSpans { inner_span: lo.to(self.prev_token.span), inject_use_span };
         Ok((attrs, items, mod_spans))
     }
@@ -126,8 +125,12 @@ impl<'a> Parser<'a> {
         force_collect: ForceCollect,
         allow_const_block_items: AllowConstBlockItems,
     ) -> PResult<'a, Option<Box<Item>>> {
-        let fn_parse_mode =
-            FnParseMode { req_name: |_, _| true, context: FnContext::Free, req_body: true };
+        let fn_parse_mode = FnParseMode {
+            req_name: |_, _| true,
+            context: FnContext::Free,
+            req_body: true,
+            allow_const_params: true,
+        };
         self.parse_item_(fn_parse_mode, force_collect, allow_const_block_items)
             .map(|i| i.map(Box::new))
     }
@@ -273,18 +276,7 @@ impl<'a> Parser<'a> {
                 self.psess.gated_spans.gate(sym::min_specialization, span);
                 self.psess.gated_spans.ungate_last(sym::specialization, span);
             }
-            let (ident, sig, generics, contract, body) =
-                self.parse_fn(attrs, fn_parse_mode, lo, vis, case)?;
-            ItemKind::Fn(Box::new(Fn {
-                defaultness,
-                ident,
-                sig,
-                generics,
-                contract,
-                body,
-                define_opaque: None,
-                eii_impl: None,
-            }))
+            self.parse_fn(attrs, fn_parse_mode, lo, vis, defaultness, case)?
         } else if self.eat_keyword_case(exp!(Extern), case) {
             if self.eat_keyword_case(exp!(Crate), case) {
                 // EXTERN CRATE
@@ -316,21 +308,12 @@ impl<'a> Parser<'a> {
             if let AllowConstBlockItems::DoesNotMatter = allow_const_block_items {
                 debug!("Parsing a const block item that does not matter: {:?}", self.token.span);
             };
-            ItemKind::ConstBlock(self.parse_const_block_item()?)
+            ItemKind::ConstBlock(self.parse_const_block_item(vis)?)
         } else if let Const::Yes(const_span) = self.parse_constness(case) {
             // CONST ITEM
             self.recover_const_mut(const_span);
             self.recover_missing_kw_before_item()?;
-            let (ident, generics, ty, body) = self.parse_const_item(const_span)?;
-            ItemKind::Const(Box::new(ConstItem {
-                defaultness: def_(),
-                ident,
-                generics,
-                ty,
-                body,
-                kind: ConstItemKind::Body,
-                define_opaque: None,
-            }))
+            self.parse_const_item(const_span, def_())?
         } else if let Some(kind) = self.is_reuse_item() {
             self.parse_item_delegation(attrs, def_(), kind)?
         } else if self.check_keyword_case(exp!(Mod), case)
@@ -339,27 +322,8 @@ impl<'a> Parser<'a> {
             // MODULE ITEM
             self.parse_item_mod(attrs)?
         } else if self.eat_keyword_case(exp!(Type), case) {
-            if let Const::Yes(const_span) = self.parse_constness(case) {
-                // TYPE CONST (mgca)
-                self.recover_const_mut(const_span);
-                self.recover_missing_kw_before_item()?;
-                let (ident, generics, ty, body) = self.parse_const_item(const_span)?;
-                // Make sure this is only allowed if the feature gate is enabled.
-                // #![feature(mgca_type_const_syntax)]
-                self.psess.gated_spans.gate(sym::mgca_type_const_syntax, lo.to(const_span));
-                ItemKind::Const(Box::new(ConstItem {
-                    defaultness: def_(),
-                    ident,
-                    generics,
-                    ty,
-                    body,
-                    kind: ConstItemKind::TypeConst,
-                    define_opaque: None,
-                }))
-            } else {
-                // TYPE ITEM
-                self.parse_type_alias(def_())?
-            }
+            // TYPE ITEM
+            self.parse_type_alias(def_())?
         } else if self.eat_keyword_case(exp!(Enum), case) {
             // ENUM ITEM
             self.parse_item_enum()?
@@ -370,9 +334,6 @@ impl<'a> Parser<'a> {
             // UNION ITEM
             self.bump(); // `union`
             self.parse_item_union()?
-        } else if self.is_builtin() {
-            // BUILTIN# ITEM
-            return self.parse_item_builtin();
         } else if self.eat_keyword_case(exp!(Macro), case) {
             // MACROS 2.0 ITEM
             self.parse_item_decl_macro(lo)?
@@ -404,6 +365,14 @@ impl<'a> Parser<'a> {
                 Case::Insensitive,
             );
         } else if macros_allowed && self.check_path() {
+            // Detect `field_name: Type` or `self: Type` inside a trait body and emit
+            // a clearer diagnostic before falling through to the macro invocation path.
+            let is_field_in_trait = fn_parse_mode.context == FnContext::Trait
+                && self.token.is_path_start()
+                && self.look_ahead(1, |t| t.kind == token::Colon);
+            if is_field_in_trait {
+                return self.recover_field_in_trait();
+            }
             if self.isnt_macro_invocation() {
                 self.recover_missing_kw_before_item()?;
             }
@@ -433,8 +402,38 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn recover_field_in_trait(&mut self) -> PResult<'a, Option<ItemKind>> {
+        let ident_span = self.token.span;
+        let ident_str = pprust::token_to_string(&self.token).into_owned();
+        let is_self = self.token.is_keyword(kw::SelfLower);
+
+        self.bump(); // identifier or `self`
+        self.bump(); // `:`
+
+        let ty_str = match self.parse_ty() {
+            Ok(ty) => pprust::ty_to_string(&ty),
+            Err(e) => {
+                e.cancel();
+                String::from("Type")
+            }
+        };
+        // Eat the trailing separator so the parser doesn't trip over it.
+        let _ = self.eat(exp!(Comma));
+        let _ = self.eat(exp!(Semi));
+
+        let span = ident_span.to(self.prev_token.span);
+        let sugg = if is_self {
+            diagnostics::FieldNotAllowedInTraitSugg::SelfReceiver { ty: ty_str }
+        } else {
+            diagnostics::FieldNotAllowedInTraitSugg::Method { ident: ident_str, ty: ty_str }
+        };
+        let err = self.dcx().create_err(diagnostics::FieldNotAllowedInTrait { span, sugg });
+        Err(err)
+    }
+
     fn parse_use_item(&mut self) -> PResult<'a, ItemKind> {
-        let tree = self.parse_use_tree()?;
+        let use_token_span = self.prev_token.span;
+        let tree = self.parse_use_tree(use_token_span, None)?;
         if let Err(mut e) = self.expect_semi() {
             match tree.kind {
                 UseTreeKind::Glob(_) => {
@@ -488,12 +487,13 @@ impl<'a> Parser<'a> {
         let span = if is_pub { self.prev_token.span.to(ident_span) } else { ident_span };
         let insert_span = ident_span.shrink_to_lo();
 
-        let ident = if self.token.is_ident()
+        let ident = if let Some(ident) = self.token.non_reserved_ident()
             && (!is_const || self.look_ahead(1, |t| *t == token::OpenParen))
             && self.look_ahead(1, |t| {
                 matches!(t.kind, token::Lt | token::OpenBrace | token::OpenParen)
             }) {
-            self.parse_ident_common(true).unwrap()
+            self.bump(); // ident
+            ident
         } else {
             return Ok(());
         };
@@ -575,11 +575,6 @@ impl<'a> Parser<'a> {
         };
 
         if let Some(err) = err { Err(self.dcx().create_err(err)) } else { Ok(()) }
-    }
-
-    fn parse_item_builtin(&mut self) -> PResult<'a, Option<ItemKind>> {
-        // To be expanded
-        Ok(None)
     }
 
     /// Parses an item macro, e.g., `item!();`.
@@ -1071,7 +1066,7 @@ impl<'a> Parser<'a> {
         // However, we must avoid keywords that occur as binary operators.
         // Currently, the only applicable keyword is `as` (`default as Ty`).
         if self.check_keyword(exp!(Default))
-            && self.look_ahead(1, |t| t.is_non_raw_ident_where(|i| i.name != kw::As))
+            && self.look_ahead(1, |t| t.non_raw_ident().is_some_and(|i| i.name != kw::As))
         {
             self.psess.gated_spans.gate(sym::specialization, self.token.span);
             self.bump(); // `default`
@@ -1217,8 +1212,12 @@ impl<'a> Parser<'a> {
         &mut self,
         force_collect: ForceCollect,
     ) -> PResult<'a, Option<Option<Box<AssocItem>>>> {
-        let fn_parse_mode =
-            FnParseMode { req_name: |_, _| true, context: FnContext::Impl, req_body: true };
+        let fn_parse_mode = FnParseMode {
+            req_name: |_, _| true,
+            context: FnContext::Impl,
+            req_body: true,
+            allow_const_params: true,
+        };
         self.parse_assoc_item(fn_parse_mode, force_collect)
     }
 
@@ -1230,6 +1229,7 @@ impl<'a> Parser<'a> {
             req_name: |edition, _| edition >= Edition::Edition2018,
             context: FnContext::Trait,
             req_body: false,
+            allow_const_params: true,
         };
         self.parse_assoc_item(fn_parse_mode, force_collect)
     }
@@ -1267,7 +1267,6 @@ impl<'a> Parser<'a> {
                                 generics: Generics::default(),
                                 ty,
                                 body: expr,
-                                kind: ConstItemKind::Body,
                                 define_opaque,
                             }))
                         }
@@ -1278,9 +1277,11 @@ impl<'a> Parser<'a> {
             }))
     }
 
-    /// Parses a `type` alias with the following grammar:
+    /// Parse a type alias with the following grammar:
     /// ```ebnf
-    /// TypeAlias = "type" Ident Generics (":" GenericBounds)? WhereClause ("=" Ty)? WhereClause ";" ;
+    /// TypeAlias =
+    ///     "type" Ident Generics (":" GenericBounds)?
+    ///         WhereClause? ("=" Ty WhereClause?)? ";" ;
     /// ```
     /// The `"type"` has already been eaten.
     fn parse_type_alias(&mut self, defaultness: Defaultness) -> PResult<'a, ItemKind> {
@@ -1294,7 +1295,8 @@ impl<'a> Parser<'a> {
 
         let ty = if self.eat(exp!(Eq)) { Some(self.parse_ty()?) } else { None };
 
-        let after_where_clause = self.parse_where_clause()?;
+        let after_where_clause =
+            if ty.is_some() { self.parse_where_clause()? } else { self.mk_empty_where_clause() };
 
         self.expect_semi()?;
 
@@ -1317,7 +1319,11 @@ impl<'a> Parser<'a> {
     ///            PATH `::` `{` USE_TREE_LIST `}` |
     ///            PATH [`as` IDENT]
     /// ```
-    fn parse_use_tree(&mut self) -> PResult<'a, UseTree> {
+    fn parse_use_tree<'b>(
+        &mut self,
+        use_token_span: Span,
+        use_path: Option<&'b UsePathList<'b>>,
+    ) -> PResult<'a, UseTree> {
         let lo = self.token.span;
 
         let mut prefix = ast::Path { segments: ThinVec::new(), span: lo.shrink_to_lo() };
@@ -1331,13 +1337,14 @@ impl<'a> Parser<'a> {
                         .push(PathSegment::path_root(lo.shrink_to_lo().with_ctxt(mod_sep_ctxt)));
                 }
 
-                self.parse_use_tree_glob_or_nested()?
+                self.parse_use_tree_glob_or_nested(use_token_span, use_path)?
             } else {
                 // `use path::*;` or `use path::{...};` or `use path;` or `use path as bar;`
                 prefix = self.parse_path(PathStyle::Mod)?;
 
                 if self.eat_path_sep() {
-                    self.parse_use_tree_glob_or_nested()?
+                    let use_path = UsePathList { elements: &prefix.segments, prev: use_path };
+                    self.parse_use_tree_glob_or_nested(use_token_span, Some(&use_path))?
                 } else {
                     // Recover from using a colon as path separator.
                     while self.eat_noexpect(&token::Colon) {
@@ -1358,13 +1365,17 @@ impl<'a> Parser<'a> {
     }
 
     /// Parses `*` or `{...}`.
-    fn parse_use_tree_glob_or_nested(&mut self) -> PResult<'a, UseTreeKind> {
+    fn parse_use_tree_glob_or_nested<'b>(
+        &mut self,
+        use_token_span: Span,
+        use_path: Option<&'b UsePathList<'b>>,
+    ) -> PResult<'a, UseTreeKind> {
         Ok(if self.eat(exp!(Star)) {
             UseTreeKind::Glob(self.prev_token.span)
         } else {
             let lo = self.token.span;
             UseTreeKind::Nested {
-                items: self.parse_use_tree_list()?,
+                items: self.parse_use_tree_list(use_token_span, use_path)?,
                 span: lo.to(self.prev_token.span),
             }
         })
@@ -1375,12 +1386,83 @@ impl<'a> Parser<'a> {
     /// ```text
     /// USE_TREE_LIST = ∅ | (USE_TREE `,`)* USE_TREE [`,`]
     /// ```
-    fn parse_use_tree_list(&mut self) -> PResult<'a, ThinVec<(UseTree, ast::NodeId)>> {
+    fn parse_use_tree_list<'b>(
+        &mut self,
+        use_token_span: Span,
+        prefix: Option<&'b UsePathList<'b>>,
+    ) -> PResult<'a, ThinVec<UseTreeAndId>> {
         self.parse_delim_comma_seq(exp!(OpenBrace), exp!(CloseBrace), |p| {
             p.recover_vcs_conflict_marker();
-            Ok((p.parse_use_tree()?, DUMMY_NODE_ID))
+
+            let mut attr_span = None;
+            let attrs = p.parse_outer_attributes()?;
+            if !attrs.is_empty() {
+                let raw_attrs = attrs.take_for_recovery(&p.psess);
+                attr_span =
+                    Some(raw_attrs.first().unwrap().span.to(raw_attrs.last().unwrap().span));
+            }
+
+            let use_tree = p.parse_use_tree(use_token_span, prefix)?;
+
+            if let Some(attr_span) = attr_span {
+                p.emit_error_attr_in_use_tree(use_token_span, prefix, use_tree.span(), attr_span);
+            }
+
+            Ok(UseTreeAndId { inner: use_tree, id: DUMMY_NODE_ID })
         })
         .map(|(r, _)| r)
+    }
+
+    fn emit_error_attr_in_use_tree(
+        &self,
+        use_token_span: Span,
+        mut prefix: Option<&UsePathList<'_>>,
+        use_tree_span: Span,
+        attr_span: Span,
+    ) {
+        let Ok(attr) = self.psess.source_map().span_to_snippet(attr_span) else { return };
+
+        let prefix: Vec<_> = {
+            let mut tmp = Vec::new();
+            while let Some(prefix_) = prefix {
+                tmp.push(prefix_.elements);
+                prefix = prefix_.prev;
+            }
+            tmp.reverse();
+            tmp.into_iter().flatten().collect()
+        };
+
+        let prefix: String = prefix
+            .iter()
+            .map(|seg| if seg.ident.name == kw::PathRoot { "" } else { seg.ident.as_str() })
+            .intersperse("::")
+            .collect();
+
+        let mut comma_reached = false;
+        let Ok(tree_span) = self.psess.source_map().span_extend_while(use_tree_span, |c| {
+            if comma_reached {
+                return false;
+            }
+            comma_reached = c == ',';
+            c.is_whitespace() || comma_reached
+        }) else {
+            return;
+        };
+
+        let Ok(use_tree) = self.psess.source_map().span_to_snippet(use_tree_span) else { return };
+
+        // FIXME: duplicate the attributes that are at the root of the initial use-item.
+        let code = format!("{attr}\nuse {prefix}::{use_tree};\n");
+
+        self.dcx().emit_err(crate::diagnostics::AttrInUseTree {
+            attr_span,
+            sub: Some(crate::diagnostics::AttrInUseTreeSugg {
+                use_lo: use_token_span.shrink_to_lo(),
+                attr_span,
+                tree_span,
+                code,
+            }),
+        });
     }
 
     fn parse_rename(&mut self) -> PResult<'a, Option<Ident>> {
@@ -1392,12 +1474,11 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_ident_or_underscore(&mut self) -> PResult<'a, Ident> {
-        match self.token.ident() {
-            Some((ident @ Ident { name: kw::Underscore, .. }, IdentIsRaw::No)) => {
-                self.bump();
-                Ok(ident)
-            }
-            _ => self.parse_ident(),
+        if let Some(ident @ Ident { name: kw::Underscore, .. }) = self.token.non_raw_ident() {
+            self.bump();
+            Ok(ident)
+        } else {
+            self.parse_ident()
         }
     }
 
@@ -1498,6 +1579,7 @@ impl<'a> Parser<'a> {
             req_name: |_, is_dot_dot_dot| is_dot_dot_dot == IsDotDotDot::No,
             context: FnContext::Free,
             req_body: false,
+            allow_const_params: false,
         };
         Ok(self
             .parse_item_(
@@ -1622,9 +1704,18 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_const_block_item(&mut self) -> PResult<'a, ConstBlockItem> {
+    fn parse_const_block_item(&mut self, vis: &Visibility) -> PResult<'a, ConstBlockItem> {
         self.expect_keyword(exp!(Const))?;
         let const_span = self.prev_token.span;
+        if !matches!(vis.kind, VisibilityKind::Inherited) {
+            let span = vis.span.until(const_span);
+            self.dcx().emit_err(diagnostics::DisallowedVisibility {
+                span,
+                subject: "const block",
+                vis: pprust::vis_to_string(vis).trim_end(),
+                suggest_removal: Some(span),
+            });
+        }
         self.psess.gated_spans.gate(sym::const_block_items, const_span);
         let block = self.parse_block()?;
         Ok(ConstBlockItem { id: DUMMY_NODE_ID, span: const_span.to(block.span), block })
@@ -1668,20 +1759,17 @@ impl<'a> Parser<'a> {
 
     /// Parse a constant item with the prefix `"const"` already parsed.
     ///
-    /// If `const_arg` is true, any expression assigned to the const will be parsed
-    /// as a const_arg instead of a body expression.
-    ///
     /// ```ebnf
-    /// Const = "const" ($ident | "_") Generics ":" $ty (= $expr)? WhereClause ";" ;
+    /// Const = "const" ($ident | "_") Generics ":" $ty (= $expr)? WhereClause? ";" ;
     /// ```
     fn parse_const_item(
         &mut self,
         const_span: Span,
-    ) -> PResult<'a, (Ident, Generics, Box<Ty>, Option<Box<Expr>>)> {
+        defaultness: Defaultness,
+    ) -> PResult<'a, ItemKind> {
         let ident = self.parse_ident_or_underscore()?;
 
         let mut generics = self.parse_generics()?;
-
         // Check the span for emptiness instead of the list of parameters in order to correctly
         // recognize and subsequently flag empty parameter lists (`<>`) as unstable.
         if !generics.span.is_empty() {
@@ -1689,7 +1777,6 @@ impl<'a> Parser<'a> {
         }
 
         // Parse the type of a constant item. That is, the `":" $ty` fragment.
-        // FIXME: This could maybe benefit from `.may_recover()`?
         let ty = match (
             self.eat(exp!(Colon)),
             self.check(exp!(Eq)) | self.check(exp!(Semi)) | self.check_keyword(exp!(Where)),
@@ -1701,70 +1788,68 @@ impl<'a> Parser<'a> {
 
         // Proactively parse a where-clause to be able to provide a good error message in case we
         // encounter the item body following it.
-        let before_where_clause =
-            if self.may_recover() { self.parse_where_clause()? } else { WhereClause::default() };
+        let mut before_where_clause = self.parse_where_clause()?;
 
-        let rhs = if self.eat(exp!(Eq)) { Some(self.parse_expr()?) } else { None };
+        let body = if self.eat(exp!(Eq)) { Some(self.parse_expr()?) } else { None };
 
-        let after_where_clause = self.parse_where_clause()?;
+        let after_where_clause =
+            if body.is_some() { self.parse_where_clause()? } else { self.mk_empty_where_clause() };
 
         // Provide a nice error message if the user placed a where-clause before the item body.
         // Users may be tempted to write such code if they are still used to the deprecated
         // where-clause location on type aliases and associated types. See also #89122.
         if before_where_clause.has_where_token
-            && let Some(rhs) = &rhs
+            && let Some(body) = &body
         {
-            self.dcx().emit_err(diagnostics::WhereClauseBeforeConstBody {
+            self.dcx().emit_err(diagnostics::WhereClauseBeforeConstItemBody {
                 span: before_where_clause.span,
                 name: ident.span,
-                body: rhs.span,
+                body: body.span,
                 sugg: if !after_where_clause.has_where_token {
-                    self.psess.source_map().span_to_snippet(rhs.span).ok().map(|body_s| {
+                    self.psess.source_map().span_to_snippet(body.span).ok().map(|body_s| {
                         diagnostics::WhereClauseBeforeConstBodySugg {
                             left: before_where_clause.span.shrink_to_lo(),
                             snippet: body_s,
-                            right: before_where_clause.span.shrink_to_hi().to(rhs.span),
+                            right: before_where_clause.span.shrink_to_hi().to(body.span),
                         }
                     })
                 } else {
-                    // FIXME(generic_const_items): Provide a structured suggestion to merge the first
-                    // where-clause into the second one.
+                    // FIXME(generic_const_items): Provide a structured suggestion to merge the
+                    // first where-clause into the second one.
                     None
                 },
             });
         }
 
-        // Merge the predicates of both where-clauses since either one can be relevant.
-        // If we didn't parse a body (which is valid for associated consts in traits) and we were
-        // allowed to recover, `before_where_clause` contains the predicates, otherwise they are
-        // in `after_where_clause`. Further, both of them might contain predicates iff two
-        // where-clauses were provided which is syntactically ill-formed but we want to recover from
-        // it and treat them as one large where-clause.
-        let mut predicates = before_where_clause.predicates;
-        predicates.extend(after_where_clause.predicates);
-        let where_clause = WhereClause {
-            has_where_token: before_where_clause.has_where_token
-                || after_where_clause.has_where_token,
-            predicates,
-            span: if after_where_clause.has_where_token {
-                after_where_clause.span
-            } else {
-                before_where_clause.span
-            },
+        // Merge the predicates of both where-clauses since either one can be relevant. If we didn't
+        // parse a body, `before_where_clause` will contain *the* predicates, otherwise they are in
+        // `after_where_clause`.
+        before_where_clause.has_where_token |= after_where_clause.has_where_token;
+        before_where_clause.predicates.extend(after_where_clause.predicates);
+        if after_where_clause.has_where_token {
+            before_where_clause.span = after_where_clause.span;
+        }
+        generics.where_clause = before_where_clause;
+
+        if generics.where_clause.has_where_token {
+            self.psess.gated_spans.gate(sym::generic_const_items, generics.where_clause.span);
+        }
+
+        let body = if let body @ Some(_) = self.try_recover_const_missing_semi(&body, const_span) {
+            body
+        } else {
+            self.expect_semi()?;
+            body
         };
 
-        if where_clause.has_where_token {
-            self.psess.gated_spans.gate(sym::generic_const_items, where_clause.span);
-        }
-
-        generics.where_clause = where_clause;
-
-        if let Some(rhs) = self.try_recover_const_missing_semi(&rhs, const_span) {
-            return Ok((ident, generics, ty, Some(rhs)));
-        }
-        self.expect_semi()?;
-
-        Ok((ident, generics, ty, rhs))
+        Ok(ItemKind::Const(Box::new(ConstItem {
+            defaultness,
+            ident,
+            generics,
+            ty,
+            body,
+            define_opaque: None,
+        })))
     }
 
     /// We were supposed to parse `":" $ty` but the `:` or the type was missing.
@@ -1821,6 +1906,9 @@ impl<'a> Parser<'a> {
             (thin_vec![], Trailing::No)
         } else {
             self.parse_delim_comma_seq(exp!(OpenBrace), exp!(CloseBrace), |p| {
+                if p.recover_inner_attributes()? && p.check(exp![CloseBrace]) {
+                    return Ok(None);
+                }
                 p.parse_enum_variant(ident.span)
             })
             .map_err(|mut err| {
@@ -1894,7 +1982,7 @@ impl<'a> Parser<'a> {
                             this.bump(); // }
                             err.span_label(span, "while parsing this enum");
                             err.help(help);
-                            let guar = err.emit();
+                            let guar = err.emit_err();
                             (thin_vec![], Recovered::Yes(guar))
                         }
                     };
@@ -2059,6 +2147,9 @@ impl<'a> Parser<'a> {
         let mut recovered = Recovered::No;
         if self.eat(exp!(OpenBrace)) {
             while self.token != token::CloseBrace {
+                if self.recover_inner_attributes()? && self.check(exp![CloseBrace]) {
+                    break;
+                }
                 match self.parse_field_def(adt_ty, ident_span) {
                     Ok(field) => {
                         fields.push(field);
@@ -2070,7 +2161,7 @@ impl<'a> Parser<'a> {
                             ConsumeClosingDelim::No,
                         );
                         err.span_label(ident_span, format!("while parsing this {adt_ty}"));
-                        let guar = err.emit();
+                        let guar = err.emit_err();
                         recovered = Recovered::Yes(guar);
                         break;
                     }
@@ -2252,7 +2343,7 @@ impl<'a> Parser<'a> {
                 let sp = self.prev_token.span;
                 let mut err =
                     self.dcx().struct_span_err(sp, format!("{adt_ty} fields are separated by `,`"));
-                err.span_suggestion_short(
+                err.span_suggestion_label(
                     sp,
                     "replace `;` with `,`",
                     ",",
@@ -2309,7 +2400,7 @@ impl<'a> Parser<'a> {
                 {
                     // This is likely another field, TokenKind::Pound is used for `#[..]`
                     // attribute for next field. Emit the diagnostic and continue parsing.
-                    err.span_suggestion(
+                    err.span_suggestion_short(
                         sp,
                         "try adding a comma",
                         ",",
@@ -2341,7 +2432,7 @@ impl<'a> Parser<'a> {
             if eq_typo || semi_typo {
                 self.bump();
                 // Gracefully handle small typos.
-                err.with_span_suggestion_short(
+                err.with_span_suggestion_label(
                     self.prev_token.span,
                     "field names and their types are separated with `:`",
                     ":",
@@ -2410,22 +2501,26 @@ impl<'a> Parser<'a> {
     /// Parses a field identifier. Specialized version of `parse_ident_common`
     /// for better diagnostics and suggestions.
     fn parse_field_ident(&mut self, adt_ty: &str, lo: Span) -> PResult<'a, Ident> {
-        let (ident, is_raw) = self.ident_or_err(true)?;
-        if is_raw == IdentIsRaw::No
-            && ident.is_reserved()
+        let (ident, kind) = self.ident_or_err(true)?;
+        if token::ident_of_kind_is_reserved(ident, kind)
             && !(ident.name == kw::Underscore && adt_ty == "enum")
         {
             let snapshot = self.create_snapshot_for_diagnostic();
             let err = if self.check_fn_front_matter(false, Case::Sensitive) {
                 let inherited_vis = Visibility { span: DUMMY_SP, kind: VisibilityKind::Inherited };
                 // We use `parse_fn` to get a span for the function
-                let fn_parse_mode =
-                    FnParseMode { req_name: |_, _| true, context: FnContext::Free, req_body: true };
+                let fn_parse_mode = FnParseMode {
+                    req_name: |_, _| true,
+                    context: FnContext::Free,
+                    req_body: true,
+                    allow_const_params: true,
+                };
                 match self.parse_fn(
                     &mut AttrVec::new(),
                     fn_parse_mode,
                     lo,
                     &inherited_vis,
+                    Defaultness::Implicit,
                     Case::Insensitive,
                 ) {
                     Ok(_) => self
@@ -2595,16 +2690,212 @@ impl<'a> Parser<'a> {
         let vstr = pprust::vis_to_string(vis);
         let vstr = vstr.trim_end();
         if macro_rules {
-            self.dcx().emit_err(diagnostics::MacroRulesVisibility { span: vis.span, vis: vstr });
+            let mut err = self.dcx().create_err(diagnostics::DisallowedVisibility {
+                span: vis.span,
+                vis: vstr,
+                subject: "macro_rules invocation",
+                suggest_removal: None,
+            });
+            err.span_suggestion_verbose(
+                vis.span,
+                "try exporting the macro",
+                "#[macro_export]",
+                Applicability::MaybeIncorrect,
+            );
+            err.emit();
         } else {
-            self.dcx()
-                .emit_err(diagnostics::MacroInvocationVisibility { span: vis.span, vis: vstr });
+            let mut err = self.dcx().create_err(diagnostics::DisallowedVisibility {
+                span: vis.span,
+                vis: vstr,
+                subject: "macro invocation",
+                suggest_removal: Some(vis.span),
+            });
+            err.help(format!("try adjusting the macro to put `{}` inside the invocation", vstr));
+            err.emit();
         }
     }
 
     fn eat_semi_for_macro_if_needed(&mut self, args: &DelimArgs, path: Option<&Path>) {
         if args.need_semicolon() && !self.eat(exp!(Semi)) {
             self.report_invalid_macro_expansion_item(args, path);
+        }
+    }
+
+    /// Parses the contents of a `test_binder_constraints!`. Perma-unstable and for testing only.
+    pub fn parse_test_binder_constraints(&mut self) -> PResult<'a, Box<TestBinderConstraints>> {
+        self.expect_keyword(exp!(Impl))?;
+        let mut generics = self.parse_generics()?;
+        generics.where_clause = self.parse_where_clause()?;
+        let body = self.parse_test_binder_body()?;
+        Ok(Box::new(TestBinderConstraints { generics, body: Box::new(body) }))
+    }
+
+    pub fn parse_test_binder_body(&mut self) -> PResult<'a, TestBinderBody> {
+        let mut items: Vec<TestBinderItem> = Vec::new();
+        let mut span = self.token.span;
+        self.parse_delim_comma_seq(exp!(OpenBrace), exp!(CloseBrace), |this| {
+            match this.token.ident() {
+                Some((Ident { name: sym::predicates, .. }, IdentKind::Normal)) => {
+                    let span = this.token.span;
+                    this.bump();
+                    items.extend(
+                        this.parse_where_clause_predicates(None, span)?
+                            .0
+                            .into_iter()
+                            .map(TestBinderItem::Predicate),
+                    );
+                }
+                Some((Ident { name: sym::forall, .. }, IdentKind::Normal)) => {
+                    items.push(TestBinderItem::Forall(this.parse_test_binder_forall()?));
+                }
+                Some((Ident { name: sym::exists, .. }, IdentKind::Normal)) => {
+                    items.push(TestBinderItem::Exists(this.parse_test_binder_exists()?));
+                }
+
+                _ if this.token.is_lifetime() && this.look_ahead(1, |t| t.kind == token::Eq) => {
+                    let lhs = this.expect_lifetime();
+                    this.expect(exp!(Eq))?;
+                    if !this.check_lifetime() {
+                        this.unexpected()?;
+                    }
+                    let rhs = this.expect_lifetime();
+                    items.push(TestBinderItem::RegionEquality(TestBinderRegionEquality {
+                        lhs,
+                        rhs,
+                    }));
+                }
+                _ => items.push(TestBinderItem::Constraint(this.parse_test_binder_constraint()?)),
+            }
+            Ok(())
+        })?;
+        span = span.to(self.prev_token.span);
+        Ok(TestBinderBody { items, span })
+    }
+
+    pub fn parse_test_binder_forall(&mut self) -> PResult<'a, TestBinderForall> {
+        let span = self.token.span;
+        self.bump();
+
+        let mut generics = self.parse_generics()?;
+        generics.where_clause = self.parse_where_clause()?;
+
+        let body = self.parse_test_binder_body()?;
+
+        let assert_on_exit = if let Some((i, IdentKind::Normal)) = self.token.ident()
+            && i.name == sym::expect
+        {
+            self.bump();
+            let items = self
+                .parse_delim_comma_seq(exp!(OpenBrace), exp!(CloseBrace), |this| {
+                    this.parse_test_binder_constraint()
+                })?
+                .0;
+            Some(items)
+        } else {
+            None
+        };
+
+        Ok(TestBinderForall { span, generics, body, assert_on_exit })
+    }
+
+    pub fn parse_test_binder_exists(&mut self) -> PResult<'a, TestBinderExists> {
+        let span = self.token.span;
+        self.bump();
+        let params = self.parse_generics()?.params;
+        let body = self.parse_test_binder_body()?;
+        Ok(TestBinderExists { span, params, body })
+    }
+
+    pub fn parse_test_binder_constraint(&mut self) -> PResult<'a, TestBinderConstraint> {
+        match self.token.ident() {
+            Some((Ident { name: sym::and, .. }, IdentKind::Normal)) => {
+                self.bump();
+                let items = self
+                    .parse_delim_comma_seq(exp!(OpenBrace), exp!(CloseBrace), |this| {
+                        this.parse_test_binder_constraint()
+                    })?
+                    .0;
+                Ok(TestBinderConstraint::And { items })
+            }
+            Some((Ident { name: sym::or, .. }, IdentKind::Normal)) => {
+                self.bump();
+                let items = self
+                    .parse_delim_comma_seq(exp!(OpenBrace), exp!(CloseBrace), |this| {
+                        this.parse_test_binder_constraint()
+                    })?
+                    .0;
+                Ok(TestBinderConstraint::Or { items })
+            }
+            Some((Ident { name: sym::ambiguity, .. }, IdentKind::Normal)) => {
+                let span = self.token.span;
+                self.bump();
+                Ok(TestBinderConstraint::Ambiguity { span })
+            }
+            _ if self.check_keyword(exp!(For)) => {
+                let bound_type_constraint = self.parse_test_binder_bound_type_constraint()?;
+                Ok(TestBinderConstraint::AliasOutlives { bound_type_constraint })
+            }
+            _ if self.token.lifetime().is_some() => {
+                let lhs = self.expect_lifetime();
+                self.expect(exp!(Colon))?;
+                if !self.check_lifetime() {
+                    self.unexpected()?;
+                }
+                let rhs = self.expect_lifetime();
+                Ok(TestBinderConstraint::Lifetime { lhs, rhs })
+            }
+            _ if self.token.can_begin_type() => {
+                let lhs = self.parse_ty_for_where_clause()?;
+                self.expect(exp!(Colon))?;
+                if !self.check_lifetime() {
+                    self.unexpected()?;
+                }
+                let rhs = self.expect_lifetime();
+                Ok(TestBinderConstraint::PlaceholderOutlives { lhs, rhs })
+            }
+            _ => Err(self.dcx().struct_span_err(self.token.span, "unexpected token")),
+        }
+    }
+
+    fn parse_test_binder_bound_type_constraint(
+        &mut self,
+    ) -> PResult<'a, TestBinderBoundTypeConstraint> {
+        let lo = self.token.span;
+        let ast::WhereBoundPredicate { bound_generic_params, bounded_ty, bounds } =
+            self.parse_ty_where_predicate_kind()?;
+        let mut rhs = None;
+        for bound in bounds {
+            match bound {
+                GenericBound::Trait(poly_trait_ref) => {
+                    self.dcx().span_err(poly_trait_ref.span, "trait bounds aren't supported here");
+                }
+                GenericBound::Use(_, span) => {
+                    self.dcx().span_err(span, "use bounds aren't supported here");
+                }
+                GenericBound::Outlives(lifetime) => {
+                    if rhs.is_some() {
+                        self.dcx().span_err(
+                            lifetime.ident.span,
+                            "only one lifetime on the rhs supported",
+                        );
+                    } else {
+                        rhs = Some(lifetime);
+                    }
+                }
+            }
+        }
+        match rhs {
+            Some(rhs) => Ok(TestBinderBoundTypeConstraint {
+                span: lo.to(self.prev_token.span),
+                node_id: DUMMY_NODE_ID,
+                params: bound_generic_params,
+                lhs: bounded_ty,
+                rhs,
+            }),
+            None => Err(self.dcx().struct_span_err(
+                bounded_ty.span,
+                "expected a single lifetime on the rhs of this constraint",
+            )),
         }
     }
 
@@ -2737,7 +3028,13 @@ impl<'a> Parser<'a> {
         }
     }
 }
+
 enum IsMacroRulesItem {
     Yes { has_bang: bool },
     No,
+}
+
+struct UsePathList<'a> {
+    elements: &'a [ast::PathSegment],
+    prev: Option<&'a Self>,
 }

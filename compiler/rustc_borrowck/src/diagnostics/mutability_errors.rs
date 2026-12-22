@@ -3,11 +3,11 @@ use core::ops::ControlFlow;
 use either::Either;
 use hir::{ExprKind, Param};
 use rustc_abi::FieldIdx;
+use rustc_attr_ir::lang_items::LangItem;
 use rustc_errors::{Applicability, Diag};
-use rustc_hir::def_id::DefId;
+use rustc_hir::def_id::{DefId, LocalDefId};
 use rustc_hir::intravisit::Visitor;
 use rustc_hir::{self as hir, BindingMode, ByRef, Expr, Node};
-use rustc_middle::bug;
 use rustc_middle::hir::place::PlaceBase;
 use rustc_middle::mir::visit::PlaceContext;
 use rustc_middle::mir::{
@@ -16,7 +16,7 @@ use rustc_middle::mir::{
     StatementKind, TerminatorKind,
 };
 use rustc_middle::ty::{self, InstanceKind, Ty, TyCtxt, Upcast};
-use rustc_span::{BytePos, DesugaringKind, Span, Symbol, kw, sym};
+use rustc_span::{BytePos, DesugaringKind, Span, Symbol, bug, kw, sym};
 use rustc_trait_selection::error_reporting::InferCtxtErrorExt;
 use rustc_trait_selection::infer::InferCtxtExt;
 use rustc_trait_selection::traits;
@@ -181,6 +181,15 @@ impl<'tcx> MirBorrowckCtxt<'_, '_, 'tcx> {
                 }
             }
 
+            PlaceRef { local: _, projection: [ProjectionElem::PhantomDeref] } => {
+                item_msg = String::new();
+                reason = String::new();
+            }
+            PlaceRef { local: _, projection: [_proj_base @ .., ProjectionElem::PhantomDeref] } => {
+                item_msg = String::new();
+                reason = String::new();
+            }
+
             PlaceRef {
                 local: _,
                 projection:
@@ -191,9 +200,13 @@ impl<'tcx> MirBorrowckCtxt<'_, '_, 'tcx> {
                         | ProjectionElem::OpaqueCast { .. }
                         | ProjectionElem::Subslice { .. }
                         | ProjectionElem::Downcast(..)
-                        | ProjectionElem::UnwrapUnsafeBinder(_),
+                        | ProjectionElem::UnwrapUnsafeBinder(_)
+                        | ProjectionElem::Wrap(_),
                     ],
             } => bug!("Unexpected immutable place."),
+
+            // FIXME(scrabsha):
+            PlaceRef { local: _, projection: [.., ProjectionElem::View(_)] } => unimplemented!(),
         }
 
         debug!("report_mutability_error: item_msg={:?}, reason={:?}", item_msg, reason);
@@ -392,7 +405,7 @@ impl<'tcx> MirBorrowckCtxt<'_, '_, 'tcx> {
                                     }
                                 }
 
-                                let typeck = tcx.typeck(expr.hir_id.owner.def_id);
+                                let typeck = tcx.typeck(self.mir_def_id());
                                 is_deref_coerced =
                                     typeck.expr_adjustments(expr).iter().any(|adj| {
                                         matches!(adj.kind, ty::adjustment::Adjust::Deref(_))
@@ -465,7 +478,7 @@ impl<'tcx> MirBorrowckCtxt<'_, '_, 'tcx> {
                 if suggest {
                     self.construct_mut_suggestion_for_local_binding_patterns(&mut err, local);
                     let tcx = self.infcx.tcx;
-                    if let ty::Closure(id, _) = *the_place_err.ty(self.body, tcx).ty.kind() {
+                    if let ty::Closure(id, _) = the_place_err.ty(self.body, tcx).ty.kind() {
                         self.show_mutating_upvar(tcx, id.expect_local(), the_place_err, &mut err);
                     }
                 }
@@ -519,7 +532,7 @@ impl<'tcx> MirBorrowckCtxt<'_, '_, 'tcx> {
 
                 let tcx = self.infcx.tcx;
                 if let ty::Ref(_, ty, Mutability::Mut) = the_place_err.ty(self.body, tcx).ty.kind()
-                    && let ty::Closure(id, _) = *ty.kind()
+                    && let ty::Closure(id, _) = ty.kind()
                 {
                     self.show_mutating_upvar(tcx, id.expect_local(), the_place_err, &mut err);
                 }
@@ -670,6 +683,7 @@ impl<'tcx> MirBorrowckCtxt<'_, '_, 'tcx> {
                 ty: Ty<'tcx>,
                 suggested: bool,
                 infcx: &'a rustc_infer::infer::InferCtxt<'tcx>,
+                body_def_id: LocalDefId,
             }
 
             impl<'tcx> Visitor<'tcx> for SuggestIndexOperatorAlternativeVisitor<'_, '_, 'tcx> {
@@ -699,7 +713,7 @@ impl<'tcx> MirBorrowckCtxt<'_, '_, 'tcx> {
                     fn count_ty_refs<'tcx>(mut ty: Ty<'tcx>) -> usize {
                         let mut count = 0;
                         while let ty::Ref(_, inner_ty, _) = ty.kind() {
-                            ty = *inner_ty;
+                            ty = inner_ty;
                             count += 1;
                         }
                         count
@@ -733,8 +747,7 @@ impl<'tcx> MirBorrowckCtxt<'_, '_, 'tcx> {
                         && (expr.span == self.assign_span || place.span == self.assign_span)
                     {
                         // val[index] = rv;
-                        let index_ty =
-                            self.infcx.tcx.typeck(val.hir_id.owner.def_id).expr_ty(index);
+                        let index_ty = self.infcx.tcx.typeck(self.body_def_id).expr_ty(index);
 
                         let (borrowed_prefix, borrowed_index);
 
@@ -878,8 +891,9 @@ impl<'tcx> MirBorrowckCtxt<'_, '_, 'tcx> {
                 ty,
                 suggested: false,
                 infcx: self.infcx,
+                body_def_id: local_def_id,
             };
-            v.visit_body(&body);
+            v.visit_body(body);
             if !v.suggested {
                 err.help(format!(
                     "to modify a `{ty}`, use `.get_mut()`, `.insert()` or the entry API",
@@ -918,8 +932,7 @@ impl<'tcx> MirBorrowckCtxt<'_, '_, 'tcx> {
                 if let Node::TraitItem(ti) = self.infcx.tcx.hir_node_by_def_id(f_in_trait)
                     && let hir::TraitItemKind::Fn(sig, _) = ti.kind
                     && let Some(ty) = sig.decl.inputs.get(local.index() - 1)
-                    && let hir::TyKind::Ref(_, mut_ty) = ty.kind
-                    && let hir::Mutability::Not = mut_ty.mutbl
+                    && let hir::TyKind::Ref(_, _, hir::Mutability::Not) = ty.kind
                     && sig.decl.implicit_self().has_implicit_self()
                 {
                     Some(ty.span)
@@ -957,7 +970,7 @@ impl<'tcx> MirBorrowckCtxt<'_, '_, 'tcx> {
         let def_id = self.body.source.def_id();
         if let Some(local_def_id) = def_id.as_local()
             && let Some(body) = self.infcx.tcx.hir_maybe_body_owned_by(local_def_id)
-            && let Some(hir_id) = (BindingFinder { span: pat_span }).visit_body(&body).break_value()
+            && let Some(hir_id) = (BindingFinder { span: pat_span }).visit_body(body).break_value()
             && let node = self.infcx.tcx.hir_node(hir_id)
             && let hir::Node::LetStmt(hir::LetStmt {
                 pat: hir::Pat { kind: hir::PatKind::Ref(_, _, _), .. },
@@ -1104,7 +1117,7 @@ impl<'tcx> MirBorrowckCtxt<'_, '_, 'tcx> {
                     // We have `for _ in iter.read_only_iter()`, try to
                     // suggest `for _ in iter.mutable_iter()` instead.
                     let opt_suggestions = tcx
-                        .typeck(path_segment.hir_id.owner.def_id)
+                        .typeck(self.mir_def_id())
                         .type_dependent_def_id(expr.hir_id)
                         .and_then(|def_id| tcx.impl_of_assoc(def_id))
                         .map(|def_id| tcx.associated_items(def_id))
@@ -1167,7 +1180,7 @@ impl<'tcx> MirBorrowckCtxt<'_, '_, 'tcx> {
         access_place: Place<'tcx>,
     ) {
         let place = access_place.as_ref();
-        for (index, elem) in place.projection.into_iter().enumerate() {
+        for (index, elem) in place.projection.iter().enumerate() {
             if let ProjectionElem::Deref = elem {
                 if index == 0 {
                     if self.body.local_decls[local].is_ref_for_guard() {
@@ -1217,7 +1230,7 @@ impl<'tcx> MirBorrowckCtxt<'_, '_, 'tcx> {
 
         err.span_label(closure_span, "in this closure");
         let closure_arg_has_fn_trait_bound =
-            |callee_def_id, input_index, generic_args: ty::GenericArgsRef<'tcx>| {
+            |callee_def_id, input_index, generic_args: ty::GenericArgs<'tcx>| {
                 let sig = tcx.fn_sig(callee_def_id).instantiate(tcx, generic_args).skip_binder();
                 let Some(input_ty): Option<Ty<'tcx>> = sig.inputs().get(input_index).copied()
                 else {
@@ -1227,7 +1240,7 @@ impl<'tcx> MirBorrowckCtxt<'_, '_, 'tcx> {
                 tcx.clauses_of(callee_def_id).instantiate(tcx, generic_args).clauses.iter().any(
                     |clause| {
                         clause.as_trait_clause().is_some_and(|trait_pred| {
-                            trait_pred.polarity() == ty::PredicatePolarity::Positive
+                            trait_pred.polarity() == ty::ClausePolarity::Positive
                                 && tcx.fn_trait_kind_from_def_id(trait_pred.def_id())
                                     == Some(ty::ClosureKind::Fn)
                                 && trait_pred.self_ty().skip_binder().peel_refs()
@@ -1239,40 +1252,39 @@ impl<'tcx> MirBorrowckCtxt<'_, '_, 'tcx> {
 
         // If the HIR node is a function or method call, get the DefId
         // of the callee function or method, the span, and argument info for the call expr.
-        let get_call_details =
-            || -> Option<(DefId, Span, usize, usize, ty::GenericArgsRef<'tcx>)> {
-                let hir::Node::Expr(hir::Expr { hir_id, kind, .. }) = node else {
-                    return None;
-                };
-
-                let typeck_results = tcx.typeck(def_id);
-
-                match kind {
-                    hir::ExprKind::Call(expr, args) => {
-                        if let Some(ty::FnDef(def_id, generic_args)) =
-                            typeck_results.node_type_opt(expr.hir_id).as_ref().map(|ty| ty.kind())
-                        {
-                            let arg_pos = args.iter().position(|arg| arg.hir_id == closure_id)?;
-                            Some((
-                                *def_id,
-                                expr.span,
-                                arg_pos,
-                                arg_pos,
-                                generic_args.no_bound_vars().unwrap(),
-                            ))
-                        } else {
-                            None
-                        }
-                    }
-                    hir::ExprKind::MethodCall(_, _, args, span) => {
-                        let arg_pos = args.iter().position(|arg| arg.hir_id == closure_id)?;
-                        let def_id = typeck_results.type_dependent_def_id(*hir_id)?;
-                        let generic_args = typeck_results.node_args_opt(*hir_id)?;
-                        Some((def_id, *span, arg_pos, arg_pos + 1, generic_args))
-                    }
-                    _ => None,
-                }
+        let get_call_details = || -> Option<(DefId, Span, usize, usize, ty::GenericArgs<'tcx>)> {
+            let hir::Node::Expr(hir::Expr { hir_id, kind, .. }) = node else {
+                return None;
             };
+
+            let typeck_results = tcx.typeck(def_id);
+
+            match kind {
+                hir::ExprKind::Call(expr, args) => {
+                    if let Some(ty::FnDef(def_id, generic_args)) =
+                        typeck_results.node_type_opt(expr.hir_id).as_ref().map(|ty| ty.kind())
+                    {
+                        let arg_pos = args.iter().position(|arg| arg.hir_id == closure_id)?;
+                        Some((
+                            def_id,
+                            expr.span,
+                            arg_pos,
+                            arg_pos,
+                            generic_args.no_bound_vars().unwrap(),
+                        ))
+                    } else {
+                        None
+                    }
+                }
+                hir::ExprKind::MethodCall(_, _, args, span) => {
+                    let arg_pos = args.iter().position(|arg| arg.hir_id == closure_id)?;
+                    let def_id = typeck_results.type_dependent_def_id(*hir_id)?;
+                    let generic_args = typeck_results.node_args_opt(*hir_id)?;
+                    Some((def_id, *span, arg_pos, arg_pos + 1, generic_args))
+                }
+                _ => None,
+            }
+        };
 
         // If we can detect the expression to be a function or method call where the closure was
         // an argument, we point at the function or method definition argument...
@@ -1337,7 +1349,7 @@ impl<'tcx> MirBorrowckCtxt<'_, '_, 'tcx> {
                     kind: hir::ImplItemKind::Fn(sig, _),
                     ..
                 }) => {
-                    err.span_label(ident.span, "");
+                    err.span_context(ident.span);
                     err.span_label(
                         sig.decl.output.span(),
                         "change this to return `FnMut` instead of `Fn`",
@@ -1363,7 +1375,7 @@ impl<'tcx> MirBorrowckCtxt<'_, '_, 'tcx> {
                     let res = self
                         .infcx
                         .tcx
-                        .typeck(path_segment.hir_id.owner.def_id)
+                        .typeck(self.mir_def_id())
                         .type_dependent_def_id(cur_expr.hir_id)
                         .and_then(|def_id| self.infcx.tcx.impl_of_assoc(def_id))
                         .map(|def_id| self.infcx.tcx.associated_items(def_id))
@@ -1426,7 +1438,7 @@ impl<'tcx> MirBorrowckCtxt<'_, '_, 'tcx> {
                 ..
             })) => {
                 // Check if the RHS is from desugaring.
-                let first_assignment = find_assignments(&self.body, local).first().copied();
+                let first_assignment = find_assignments(self.body, local).first().copied();
                 let first_assignment_stmt = first_assignment
                     .and_then(|loc| self.body[loc.block].statements.get(loc.statement_index));
                 trace!(?first_assignment_stmt);
@@ -1606,7 +1618,7 @@ impl<'tcx> MirBorrowckCtxt<'_, '_, 'tcx> {
         let hir_id = if let Some(local_def_id) = def_id.as_local()
             && let Some(body) = self.infcx.tcx.hir_maybe_body_owned_by(local_def_id)
         {
-            BindingFinder { span: sugg_span }.visit_body(&body).break_value()
+            BindingFinder { span: sugg_span }.visit_body(body).break_value()
         } else {
             None
         };
@@ -1630,7 +1642,8 @@ impl<'tcx> MirBorrowckCtxt<'_, '_, 'tcx> {
             match self
                 .infcx
                 .type_implements_trait_shallow(clone_trait, ty.peel_refs(), self.infcx.param_env)
-                .as_deref()
+                .as_ref()
+                .map(|it| it.as_slice())
             {
                 Some([]) => {
                     // FIXME: This error message isn't useful, since we're just
@@ -1646,11 +1659,11 @@ impl<'tcx> MirBorrowckCtxt<'_, '_, 'tcx> {
                     if let hir::ExprKind::MethodCall(segment, _rcvr, [], span) = expr.kind
                         && segment.ident.name == sym::clone
                     {
-                        err.span_help(
+                        err.span_label(
                             span,
                             format!(
-                                "`{}` doesn't implement `Clone`, so this call clones \
-                                             the reference `{ty}`",
+                                "`{}` doesn't implement `Clone`, so this call clones the reference \
+                                 `{ty}`",
                                 ty.peel_refs(),
                             ),
                         );
@@ -1680,9 +1693,8 @@ impl<'tcx> MirBorrowckCtxt<'_, '_, 'tcx> {
                         err.span_help(
                             span,
                             format!(
-                                "`{}` doesn't implement `Clone` because its \
-                                             implementations trait bounds could not be met, so \
-                                             this call clones the reference `{ty}`",
+                                "`{}` doesn't implement `Clone` because its implementations trait \
+                                 bounds could not be met, so this call clones the reference `{ty}`",
                                 ty.peel_refs(),
                             ),
                         );
@@ -1713,14 +1725,14 @@ impl<'tcx> MirBorrowckCtxt<'_, '_, 'tcx> {
                 }
             }
         }
-        let (changing, span, sugg) = match local.ty {
-            Some(ty) => ("changing", ty.span, sugg_str),
-            None => ("specifying", local.pat.span.shrink_to_hi(), format!(": {sugg_str}")),
+        let Some(ty) = local.ty else {
+            err.span_context(local.pat.span);
+            return;
         };
         err.span_suggestion_verbose(
-            span,
-            format!("consider {changing} this binding's type"),
-            sugg,
+            ty.span,
+            format!("consider changing this binding's type"),
+            sugg_str,
             Applicability::HasPlaceholders,
         );
     }
@@ -1759,16 +1771,16 @@ impl<'tcx> MirBorrowckCtxt<'_, '_, 'tcx> {
             return false;
         };
         match closure_parent.kind {
-            ExprKind::MethodCall(method, _, _, _) => self
+            ExprKind::MethodCall(_, _, _, _) => self
                 .infcx
                 .tcx
-                .typeck(method.hir_id.owner.def_id)
+                .typeck(self.mir_def_id())
                 .type_dependent_def_id(closure_parent.hir_id)
                 .is_some_and(|def_id| !def_id.is_local()),
             ExprKind::Call(func, _) => self
                 .infcx
                 .tcx
-                .typeck(func.hir_id.owner.def_id)
+                .typeck(self.mir_def_id())
                 .node_type_opt(func.hir_id)
                 .and_then(|ty| match ty.kind() {
                     ty::FnDef(def_id, _) => Some(def_id),
@@ -1906,7 +1918,7 @@ fn suggest_ampmut<'tcx>(
         if let Rvalue::Ref(_, BorrowKind::Shared, place) = rvalue
             && place.projection.len() == 1
             && place.projection[0] == ProjectionElem::Deref
-            && let Some(assign) = find_assignments(&body, place.local).first()
+            && let Some(assign) = find_assignments(body, place.local).first()
         {
             // If this is a usertype ascription (`let _x: &T = _y`) then pierce through it as either we want
             // to suggest `&mut` on the expression (handled here) or we return `None` and let the caller
@@ -1925,13 +1937,13 @@ fn suggest_ampmut<'tcx>(
             if let Either::Right(call) = body.stmt_at(*assign)
                 && let TerminatorKind::Call { func: Operand::Constant(const_operand), args, .. } =
                     &call.kind
-                && let ty::FnDef(method_def_id, method_args) = *const_operand.ty().kind()
+                && let ty::FnDef(method_def_id, method_args) = const_operand.ty().kind()
                 && let Some(trait_) = tcx.trait_of_assoc(method_def_id)
-                && tcx.is_lang_item(trait_, hir::LangItem::Index)
+                && tcx.is_lang_item(trait_, LangItem::Index)
             {
                 let trait_ref = ty::TraitRef::from_assoc(
                     tcx,
-                    tcx.require_lang_item(hir::LangItem::IndexMut, rhs_span),
+                    tcx.require_lang_item(LangItem::IndexMut, rhs_span),
                     method_args.no_bound_vars().unwrap(),
                 );
                 // The type only implements `Index` but not `IndexMut`, we must not suggest `&mut`.
@@ -2010,7 +2022,7 @@ fn get_mut_span_in_struct_field<'tcx>(
         // Now we're dealing with the actual struct that we're going to suggest a change to,
         // we can expect a field that is an immutable reference to a type.
         && let hir::Node::Field(field) = tcx.hir_node_by_def_id(field.did.as_local()?)
-        && let hir::TyKind::Ref(lt, hir::MutTy { mutbl: hir::Mutability::Not, ty }) = field.ty.kind
+        && let hir::TyKind::Ref(lt, ty, hir::Mutability::Not) = field.ty.kind
     {
         return Some(lt.ident.span.between(ty.span));
     }

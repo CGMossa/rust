@@ -2,12 +2,13 @@ use std::cmp::Ordering;
 
 use rustc_data_structures::fx::FxIndexMap;
 use rustc_middle::mir::Place;
-use rustc_middle::span_bug;
+use rustc_middle::thir::PatRangeBoundary;
+use rustc_span::{bug, span_bug};
 use tracing::debug;
 
 use crate::builder::Builder;
 use crate::builder::matches::{
-    Candidate, PatConstKind, SliceLenOp, Test, TestBranch, TestKind, TestableCase,
+    Candidate, MatchPairKind, PatConstKind, SliceLenOp, Test, TestBranch, TestKind, TestableCase,
 };
 
 /// Output of [`Builder::partition_candidates_into_buckets`].
@@ -107,8 +108,8 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
     /// match arm we have `Foo { x: _, ... }`... in that case, the test for
     /// the value of `x` has no particular relevance to this candidate. In
     /// such cases, this function just returns None without doing anything.
-    /// This is used by the overall `match_candidates` algorithm to structure
-    /// the match as a whole. See `match_candidates` for more details.
+    /// This is used by the overall `lower_match_candidates` algorithm to structure
+    /// the match as a whole. See `lower_match_candidates` for more details.
     ///
     /// FIXME(#29623). In some cases, we have some tricky choices to make. for
     /// example, if we are testing that `x == 22`, but the candidate is `x @
@@ -131,17 +132,22 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
         // than one, but it'd be very unusual to have two sides that
         // both require tests; you'd expect one side to be simplified
         // away.)
-        let (match_pair_index, match_pair) = candidate
-            .match_pairs
-            .iter()
-            .enumerate()
-            .find(|&(_, mp)| mp.place == Some(test_place))?;
+        let (match_pair_index, match_pair_testable_case) =
+            candidate.match_pairs.iter().enumerate().find_map(|(i, mp)| {
+                if let MatchPairKind::Testable { place, ref testable_case, .. } = mp.kind
+                    && place == test_place
+                {
+                    Some((i, testable_case))
+                } else {
+                    None
+                }
+            })?;
 
         // If true, the match pair is completely entailed by its corresponding test
         // branch, so it can be removed. If false, the match pair is _compatible_
         // with its test branch, but still needs a more specific test.
         let fully_matched;
-        let ret = match (&test.kind, &match_pair.testable_case) {
+        let ret = match (&test.kind, match_pair_testable_case) {
             // If we are performing a variant switch, then this
             // informs variant patterns, but nothing else.
             (
@@ -174,7 +180,9 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
                 };
                 let is_conflicting_candidate = |candidate: &&mut Candidate<'tcx>| {
                     candidate.match_pairs.iter().any(|mp| {
-                        mp.place == Some(test_place) && is_covering_range(&mp.testable_case)
+                        matches!(mp.kind, MatchPairKind::Testable { place, ref testable_case, .. }
+                            if place == test_place && is_covering_range(testable_case)
+                        )
                     })
                 };
                 if prior_candidates
@@ -314,15 +322,30 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
             }
 
             (
+                TestKind::ScalarEq { value: test_val, .. },
+                TestableCase::Constant { value: case_val, kind: PatConstKind::Float },
+            ) => {
+                // Compare as floats, because `0.0` and `-0.0` are equal.
+                let ordering = PatRangeBoundary::Finite(test_val.valtree).compare_with(
+                    PatRangeBoundary::Finite(case_val.valtree),
+                    test_val.ty,
+                    self.tcx,
+                )?;
+                fully_matched = ordering == Ordering::Equal;
+                Some(if fully_matched { TestBranch::Success } else { TestBranch::Failure })
+            }
+
+            (
                 TestKind::StringEq { value: test_val, .. },
                 TestableCase::Constant { value: case_val, kind: PatConstKind::String },
             )
             | (
                 TestKind::ScalarEq { value: test_val, .. },
-                TestableCase::Constant {
-                    value: case_val,
-                    kind: PatConstKind::Float | PatConstKind::Other,
-                },
+                TestableCase::Constant { value: case_val, kind: PatConstKind::Other },
+            )
+            | (
+                TestKind::AggregateEq { value: test_val, .. },
+                TestableCase::Constant { value: case_val, kind: PatConstKind::Aggregate },
             ) => {
                 if test_val == case_val {
                     fully_matched = true;
@@ -353,6 +376,7 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
                 | TestKind::Range { .. }
                 | TestKind::StringEq { .. }
                 | TestKind::ScalarEq { .. }
+                | TestKind::AggregateEq { .. }
                 | TestKind::Deref { .. },
                 _,
             ) => {
@@ -364,7 +388,10 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
         if fully_matched {
             // Replace the match pair by its sub-pairs.
             let match_pair = candidate.match_pairs.remove(match_pair_index);
-            candidate.match_pairs.extend(match_pair.subpairs);
+            let MatchPairKind::Testable { subpairs, .. } = match_pair.kind else {
+                bug!("match pair must have been refutable");
+            };
+            candidate.match_pairs.extend(subpairs);
             // Move or-patterns to the end.
             candidate.sort_match_pairs();
         }

@@ -13,7 +13,7 @@ use rustc_data_structures::unord::UnordMap;
 use rustc_hir as hir;
 use rustc_hir::{HirId, ItemLocalMap, Node};
 use rustc_macros::{StableHash, TyDecodable, TyEncodable};
-use rustc_span::{DUMMY_SP, Span};
+use rustc_span::{DUMMY_SP, Span, span_bug};
 use tracing::debug;
 
 use crate::ty::{self, TyCtxt};
@@ -272,12 +272,12 @@ impl ScopeTree {
 
     /// Returns the narrowest scope that encloses `id`, if any.
     pub fn opt_encl_scope(&self, id: Scope) -> Option<Scope> {
-        self.parent_map.get(&id).cloned()
+        self.parent_map.get(&id).copied()
     }
 
     /// Returns the lifetime of the local variable `var_id`, if any.
     pub fn var_scope(&self, var_id: hir::ItemLocalId) -> Option<Scope> {
-        self.var_map.get(&var_id).cloned()
+        self.var_map.get(&var_id).copied()
     }
 
     /// Returns `true` if `subscope` is equal to or is lexically nested inside `superscope`, and

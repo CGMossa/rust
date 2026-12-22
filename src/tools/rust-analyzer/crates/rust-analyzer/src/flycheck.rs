@@ -69,10 +69,9 @@ impl CargoOptions {
         cmd: &mut Command,
         ws_target_dir: Option<&Utf8Path>,
         package_repr: Option<&str>,
+        toolchain_version: Option<&semver::Version>,
     ) {
-        for target in &self.target_tuples {
-            cmd.args(["--target", target.as_str()]);
-        }
+        toolchain::cargo_use_targets(toolchain_version, cmd, &self.target_tuples);
         if self.all_targets {
             if self.set_test {
                 cmd.arg("--all-targets");
@@ -123,12 +122,13 @@ impl CargoOptions {
 pub(crate) struct FlycheckConfigJson {
     /// The template with [project_json::RunnableKind::Flycheck]
     pub single_template: Option<project_json::Runnable>,
+    /// The template with [project_json::RunnableKind::FlycheckWorkspace]
+    pub workspace_template: Option<project_json::Runnable>,
 }
 
 impl FlycheckConfigJson {
     pub(crate) fn any_configured(&self) -> bool {
-        // self.workspace_template.is_some() ||
-        self.single_template.is_some()
+        self.workspace_template.is_some() || self.single_template.is_some()
     }
 }
 
@@ -227,6 +227,8 @@ impl FlycheckHandle {
         workspace_root: AbsPathBuf,
         manifest_path: Option<AbsPathBuf>,
         ws_target_dir: Option<Utf8PathBuf>,
+        ws_build_dir: Option<Utf8PathBuf>,
+        toolchain_version: Option<semver::Version>,
     ) -> FlycheckHandle {
         let actor = FlycheckActor::new(
             id,
@@ -238,6 +240,8 @@ impl FlycheckHandle {
             workspace_root,
             manifest_path,
             ws_target_dir,
+            ws_build_dir,
+            toolchain_version,
         );
         let (sender, receiver) = unbounded::<StateChange>();
         let thread =
@@ -403,7 +407,8 @@ enum FlycheckCommandOrigin {
     Cargo,
     /// Configured via check_overrideCommand
     CheckOverrideCommand,
-    /// From a runnable with [project_json::RunnableKind::Flycheck]
+    /// From a runnable with [project_json::RunnableKind::Flycheck] or
+    /// [project_json::RunnableKind::FlycheckWorkspace]
     ProjectJsonRunnable,
 }
 
@@ -430,6 +435,7 @@ struct FlycheckActor {
 
     manifest_path: Option<AbsPathBuf>,
     ws_target_dir: Option<Utf8PathBuf>,
+    ws_build_dir: Option<Utf8PathBuf>,
     /// Either the workspace root of the workspace we are flychecking,
     /// or the project root of the project.
     root: Arc<AbsPathBuf>,
@@ -445,6 +451,7 @@ struct FlycheckActor {
     command_receiver: Option<Receiver<CheckMessage>>,
     diagnostics_cleared_for: FxHashSet<PackageSpecifier>,
     diagnostics_received: DiagnosticsReceived,
+    toolchain_version: Option<semver::Version>,
 }
 
 #[derive(PartialEq, Debug)]
@@ -485,11 +492,10 @@ impl<'a> Substitutions<'a> {
     ///
     /// Same for {saved_file}.
     ///
-    #[allow(clippy::disallowed_types)] /* generic parameter allows for FxHashMap */
-    fn substitute<H>(
+    fn substitute(
         self,
         template: &project_json::Runnable,
-        extra_env: &std::collections::HashMap<String, Option<String>, H>,
+        extra_env: &FxHashMap<String, Option<String>>,
     ) -> Option<Command> {
         let mut cmd = toolchain::command(&template.program, &template.cwd, extra_env);
         for arg in &template.args {
@@ -531,6 +537,8 @@ impl FlycheckActor {
         workspace_root: AbsPathBuf,
         manifest_path: Option<AbsPathBuf>,
         ws_target_dir: Option<Utf8PathBuf>,
+        ws_build_dir: Option<Utf8PathBuf>,
+        toolchain_version: Option<semver::Version>,
     ) -> FlycheckActor {
         tracing::info!(%id, ?workspace_root, "Spawning flycheck");
         FlycheckActor {
@@ -544,10 +552,12 @@ impl FlycheckActor {
             scope: FlycheckScope::Workspace,
             manifest_path,
             ws_target_dir,
+            ws_build_dir,
             command_handle: None,
             command_receiver: None,
             diagnostics_cleared_for: Default::default(),
             diagnostics_received: DiagnosticsReceived::NotYet,
+            toolchain_version,
         }
     }
 
@@ -629,14 +639,14 @@ impl FlycheckActor {
                         sender,
                         match &self.config {
                             FlycheckConfig::Automatic { cargo_options, .. } => {
-                                let ws_target_dir =
-                                    self.ws_target_dir.as_ref().map(Utf8PathBuf::as_path);
-                                let target_dir =
-                                    cargo_options.target_dir_config.target_dir(ws_target_dir);
+                                let target_dir = cargo_options
+                                    .target_dir_config
+                                    .target_dir(self.ws_target_dir.as_deref());
 
-                                // If `"rust-analyzer.cargo.targetDir": null`, we should use
-                                // workspace's target dir instead of hard-coded fallback.
-                                let target_dir = target_dir.as_deref().or(ws_target_dir);
+                                let output_dir = target_dir
+                                    .as_deref()
+                                    .or(self.ws_build_dir.as_deref())
+                                    .or(self.ws_target_dir.as_deref());
 
                                 Some(
                                     // As `CommandHandle::spawn`'s working directory is
@@ -644,10 +654,10 @@ impl FlycheckActor {
                                     // from the flycheck's working directory, we should canonicalize
                                     // the output directory, otherwise we might write it into the
                                     // wrong target dir.
-                                    // If `target_dir` is an absolute path, it will replace
+                                    // If `output_dir` is an absolute path, it will replace
                                     // `self.root` and that's an intended behavior.
                                     self.root
-                                        .join(target_dir.unwrap_or(
+                                        .join(output_dir.unwrap_or(
                                             Utf8Path::new("target").join("rust-analyzer").as_path(),
                                         ))
                                         .join(format!("flycheck{}", self.id))
@@ -852,10 +862,11 @@ impl FlycheckActor {
         saved_file: Option<&AbsPath>,
     ) -> Option<Command> {
         let label = match scope {
-            // We could add a runnable like "RunnableKind::FlycheckWorkspace". But generally
-            // if you're not running cargo, it's because your workspace is too big to check
-            // all at once. You can always use `check_overrideCommand` with no {label}.
-            FlycheckScope::Workspace => return None,
+            FlycheckScope::Workspace => {
+                let template = self.config_json.workspace_template.as_ref()?;
+                let subs = Substitutions { label: None, saved_file: None };
+                return subs.substitute(template, &FxHashMap::default());
+            }
             FlycheckScope::Package { package: PackageSpecifier::BuildInfo { label }, .. } => {
                 label.as_str()
             }
@@ -958,6 +969,7 @@ impl FlycheckActor {
                     &mut cmd,
                     self.ws_target_dir.as_ref().map(Utf8PathBuf::as_path),
                     package_repr,
+                    self.toolchain_version.as_ref(),
                 );
                 cmd.args(&cargo_options.extra_args);
                 Some((cmd, FlycheckCommandOrigin::Cargo))

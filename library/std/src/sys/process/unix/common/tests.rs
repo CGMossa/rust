@@ -1,3 +1,5 @@
+#![cfg(not(skip_unsupported_miri_tests))] // process spawning is not supported in Miri
+
 use super::*;
 use crate::ffi::OsStr;
 use crate::sys::{cvt, cvt_nz};
@@ -19,6 +21,8 @@ macro_rules! t {
         // newly spawned process may just be raced in the macOS, so to prevent this
         // test from being flaky we ignore it on macOS.
         target_os = "macos",
+        // cat not available
+        target_os = "l4re",
         // When run under our current QEMU emulation test suite this test fails,
         // although the reason isn't very clear as to why. For now this test is
         // ignored there.
@@ -84,6 +88,8 @@ fn test_process_mask() {
     any(
         // See test_process_mask
         target_os = "macos",
+        // cat not available
+        target_os = "l4re",
         target_arch = "arm",
         target_arch = "aarch64",
         target_arch = "riscv64",
@@ -105,7 +111,7 @@ fn test_process_group_posix_spawn() {
         assert_eq!(pid, pgid, "child process ID does not match its process group ID");
 
         // Check that we can kill its process group, which means there *is* one.
-        t!(cvt(libc::kill(-pgid, libc::SIGINT)));
+        t!(cvt(libc::kill(-pgid, libc::SIGKILL)));
 
         t!(cat.wait());
     }
@@ -116,6 +122,8 @@ fn test_process_group_posix_spawn() {
     any(
         // See test_process_mask
         target_os = "macos",
+        // cat not available
+        target_os = "l4re",
         target_arch = "arm",
         target_arch = "aarch64",
         target_arch = "riscv64",
@@ -143,7 +151,7 @@ fn test_process_group_no_posix_spawn() {
         }
 
         // Check that we can kill its process group, which means there *is* one.
-        t!(cvt(libc::kill(-pgid, libc::SIGINT)));
+        t!(cvt(libc::kill(-pgid, libc::SIGKILL)));
 
         t!(cat.wait());
     }
@@ -154,6 +162,8 @@ fn test_process_group_no_posix_spawn() {
     any(
         // See test_process_mask
         target_os = "macos",
+        // cat not available
+        target_os = "l4re",
         target_arch = "arm",
         target_arch = "aarch64",
         target_arch = "riscv64",
@@ -181,7 +191,7 @@ fn test_setsid_posix_spawn() {
 
         // Setsid will create a new session and process group, so check that
         // we can kill the process group, which means there *is* one.
-        t!(cvt(libc::kill(-pgid, libc::SIGINT)));
+        t!(cvt(libc::kill(-pgid, libc::SIGKILL)));
 
         t!(cat.wait());
     }
@@ -192,6 +202,8 @@ fn test_setsid_posix_spawn() {
     any(
         // See test_process_mask
         target_os = "macos",
+        // cat not available
+        target_os = "l4re",
         target_arch = "arm",
         target_arch = "aarch64",
         target_arch = "riscv64",
@@ -221,7 +233,7 @@ fn test_setsid_no_posix_spawn() {
 
         // Setsid will create a new session and process group, so check that
         // we can kill the process group, which means there *is* one.
-        t!(cvt(libc::kill(-pgid, libc::SIGINT)));
+        t!(cvt(libc::kill(-pgid, libc::SIGKILL)));
 
         t!(cat.wait());
     }

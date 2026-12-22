@@ -1,8 +1,7 @@
 use rustc_errors::codes::*;
 use rustc_errors::formatting::DiagMessageAddArg;
 use rustc_errors::{
-    Diag, DiagCtxtHandle, Diagnostic, EmissionGuarantee, Level, MultiSpan, SingleLabelManySpans,
-    Subdiagnostic, msg,
+    Diag, DiagCtxtHandle, Diagnostic, Level, MultiSpan, SingleLabelManySpans, Subdiagnostic, msg,
 };
 use rustc_macros::{Diagnostic, Subdiagnostic};
 use rustc_span::{Ident, Span, Symbol};
@@ -22,10 +21,6 @@ pub(crate) struct IncompleteInclude;
 #[derive(Diagnostic)]
 #[diag("cannot test inner items")]
 pub(crate) struct UnnameableTestItems;
-
-#[derive(Diagnostic)]
-#[diag("duplicated attribute")]
-pub(crate) struct DuplicateMacroAttribute;
 
 #[derive(Diagnostic)]
 #[diag("macro requires a cfg-pattern as an argument")]
@@ -75,7 +70,7 @@ pub(crate) struct AssertMissingComma {
         "try adding a comma",
         code = ", ",
         applicability = "maybe-incorrect",
-        style = "short"
+        style = "label"
     )]
     pub(crate) comma: Span,
 }
@@ -164,7 +159,12 @@ pub(crate) struct AllocCannotThreadLocal {
     #[primary_span]
     pub(crate) span: Span,
     #[label("marked `#[thread_local]` here")]
-    #[suggestion("remove this attribute", code = "", applicability = "maybe-incorrect")]
+    #[suggestion(
+        "remove this attribute",
+        code = "",
+        applicability = "maybe-incorrect",
+        style = "label"
+    )]
     pub(crate) attr: Span,
 }
 
@@ -175,6 +175,12 @@ mod autodiff {
     #[derive(Diagnostic)]
     #[diag("autodiff requires at least a name and mode")]
     pub(crate) struct AutoDiffMissingConfig {
+        #[primary_span]
+        pub(crate) span: Span,
+    }
+    #[derive(Diagnostic)]
+    #[diag("expected an identifier for the generated function name")]
+    pub(crate) struct AutoDiffInvalidName {
         #[primary_span]
         pub(crate) span: Span,
     }
@@ -232,6 +238,13 @@ mod autodiff {
         #[primary_span]
         pub(crate) span: Span,
     }
+}
+
+#[derive(Diagnostic)]
+#[diag("offload_kernel must be applied to function")]
+pub(crate) struct OffloadKernelInvalidApplication {
+    #[primary_span]
+    pub(crate) span: Span,
 }
 
 #[derive(Diagnostic)]
@@ -367,7 +380,12 @@ pub(crate) enum BadDeriveLitHelp {
 #[derive(Diagnostic)]
 #[diag("traits in `#[derive(...)]` don't accept arguments")]
 pub(crate) struct DerivePathArgsList {
-    #[suggestion("remove the arguments", code = "", applicability = "machine-applicable")]
+    #[suggestion(
+        "remove the arguments",
+        code = "",
+        applicability = "machine-applicable",
+        style = "verbose"
+    )]
     #[primary_span]
     pub(crate) span: Span,
 }
@@ -375,7 +393,12 @@ pub(crate) struct DerivePathArgsList {
 #[derive(Diagnostic)]
 #[diag("traits in `#[derive(...)]` don't accept values")]
 pub(crate) struct DerivePathArgsValue {
-    #[suggestion("remove the value", code = "", applicability = "machine-applicable")]
+    #[suggestion(
+        "remove the value",
+        code = "",
+        applicability = "machine-applicable",
+        style = "verbose"
+    )]
     #[primary_span]
     pub(crate) span: Span,
 }
@@ -430,11 +453,14 @@ pub(crate) struct MultipleDefaultsSugg {
 
 #[derive(Diagnostic)]
 #[diag("the `#[default]` attribute may only be used on unit enum variants{$post}")]
-#[help("consider a manual implementation of `Default`")]
 pub(crate) struct NonUnitDefault {
     #[primary_span]
+    pub(crate) default_span: Span,
+    #[context]
     pub(crate) span: Span,
     pub(crate) post: &'static str,
+    #[help("consider a manual implementation of `Default`")]
+    pub(crate) is_item: Option<()>,
 }
 
 #[derive(Diagnostic)]
@@ -442,6 +468,8 @@ pub(crate) struct NonUnitDefault {
 #[help("consider a manual implementation of `Default`")]
 pub(crate) struct NonExhaustiveDefault {
     #[primary_span]
+    pub(crate) default_span: Span,
+    #[context]
     pub(crate) span: Span,
     #[label("declared `#[non_exhaustive]` here")]
     pub(crate) non_exhaustive: Span,
@@ -543,9 +571,9 @@ pub(crate) struct EnvNotDefinedWithUserMessage {
 }
 
 // Hand-written implementation to support custom user messages.
-impl<'a, G: EmissionGuarantee> Diagnostic<'a, G> for EnvNotDefinedWithUserMessage {
+impl<'a> Diagnostic<'a> for EnvNotDefinedWithUserMessage {
     #[track_caller]
-    fn into_diag(self, dcx: DiagCtxtHandle<'a>, level: Level) -> Diag<'a, G> {
+    fn into_diag(self, dcx: DiagCtxtHandle<'a>, level: Level) -> Diag<'a> {
         let mut diag = Diag::new(dcx, level, self.msg_from_user.to_string());
         diag.span(self.span);
         diag
@@ -562,7 +590,7 @@ pub(crate) enum EnvNotDefined {
     CargoEnvVar {
         #[primary_span]
         span: Span,
-        var: Symbol,
+        var: String,
         var_expr: String,
     },
     #[diag("environment variable `{$var}` not defined at compile time")]
@@ -570,7 +598,7 @@ pub(crate) enum EnvNotDefined {
     CargoEnvVarTypo {
         #[primary_span]
         span: Span,
-        var: Symbol,
+        var: String,
         suggested_var: Symbol,
     },
     #[diag("environment variable `{$var}` not defined at compile time")]
@@ -578,7 +606,7 @@ pub(crate) enum EnvNotDefined {
     CustomEnvVar {
         #[primary_span]
         span: Span,
-        var: Symbol,
+        var: String,
         var_expr: String,
     },
 }
@@ -588,7 +616,7 @@ pub(crate) enum EnvNotDefined {
 pub(crate) struct EnvNotUnicode {
     #[primary_span]
     pub(crate) span: Span,
-    pub(crate) var: Symbol,
+    pub(crate) var: String,
 }
 
 #[derive(Diagnostic)]
@@ -682,6 +710,26 @@ pub(crate) enum InvalidFormatStringSuggestion {
         replacement: String,
     },
     #[suggestion(
+        "use `:?` to format with `Debug`",
+        code = ":?",
+        style = "verbose",
+        applicability = "machine-applicable"
+    )]
+    UseDebugFormat {
+        #[primary_span]
+        span: Span,
+    },
+    #[suggestion(
+        "remove the conversion, `Display` is used by default",
+        code = "",
+        style = "verbose",
+        applicability = "machine-applicable"
+    )]
+    RemovePythonConversion {
+        #[primary_span]
+        span: Span,
+    },
+    #[suggestion(
         "add a colon before the format specifier",
         code = ":?",
         applicability = "machine-applicable"
@@ -769,12 +817,14 @@ pub(crate) struct FormatUnusedArg {
     )]
     pub(crate) span: Span,
     pub(crate) named: bool,
+    #[context]
+    pub(crate) macro_call: Span,
 }
 
 // Allow the singular form to be a subdiagnostic of the multiple-unused
 // form of diagnostic.
 impl Subdiagnostic for FormatUnusedArg {
-    fn add_to_diag<G: EmissionGuarantee>(self, diag: &mut Diag<'_, G>) {
+    fn add_to_diag(self, diag: &mut Diag<'_>) {
         diag.span_label(
             self.span,
             msg!(
@@ -798,6 +848,8 @@ pub(crate) struct FormatUnusedArgs {
     pub(crate) fmt: Span,
     #[subdiagnostic]
     pub(crate) unused_labels: Vec<FormatUnusedArg>,
+    #[context]
+    pub(crate) macro_call: Span,
 }
 
 #[derive(Diagnostic)]
@@ -958,8 +1010,8 @@ pub(crate) struct AsmClobberNoReg {
     pub(crate) clobbers: Vec<Span>,
 }
 
-impl<'a, G: EmissionGuarantee> Diagnostic<'a, G> for AsmClobberNoReg {
-    fn into_diag(self, dcx: DiagCtxtHandle<'a>, level: Level) -> Diag<'a, G> {
+impl<'a> Diagnostic<'a> for AsmClobberNoReg {
+    fn into_diag(self, dcx: DiagCtxtHandle<'a>, level: Level) -> Diag<'a> {
         Diag::new(
             dcx,
             level,
@@ -1049,6 +1101,8 @@ pub(crate) struct ExpectedItem<'a> {
     #[primary_span]
     pub span: Span,
     pub token: &'a str,
+    #[note("in this include macro")]
+    pub include: Span,
 }
 
 #[derive(Diagnostic)]

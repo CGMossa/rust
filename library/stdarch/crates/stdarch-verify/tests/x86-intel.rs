@@ -18,7 +18,7 @@ struct Function {
     target_feature: Option<&'static str>,
     instrs: &'static [&'static str],
     file: &'static str,
-    required_const: &'static [usize],
+    legacy_const_generics: &'static [usize],
     has_test: bool,
     doc: &'static str,
 }
@@ -293,7 +293,16 @@ fn verify_all_signatures() {
             "_MM_SHUFFLE" |
             "_xabort_code" |
             // Not listed with intel, but manually verified
-            "cmpxchg16b"
+            "cmpxchg16b" |
+            // Apparently forgotten in the Intel Intrinsics Guide
+            // but present in other Intel documentation and clang,
+            // see https://github.com/rust-lang/rust/issues/158196
+            "_mm_cvtepu32_ps" |
+            "_mm_mask_cvtepu32_ps" |
+            "_mm_maskz_cvtepu32_ps" |
+            "_mm256_cvtepu32_ps" |
+            "_mm256_mask_cvtepu32_ps" |
+            "_mm256_maskz_cvtepu32_ps"
             => continue,
             _ => {}
         }
@@ -546,7 +555,7 @@ fn matches(rust: &Function, intel: &Intrinsic) -> Result<(), String> {
             bail!("wrong number of arguments on {}", rust.name);
         }
         for (i, (a, b)) in intel.parameters.iter().zip(rust.arguments).enumerate() {
-            let is_const = rust.required_const.contains(&i);
+            let is_const = rust.legacy_const_generics.contains(&i);
             equate(b, &a.type_, &a.etype, &intel, is_const)?;
         }
     }

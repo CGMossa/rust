@@ -155,7 +155,7 @@ fn bar() {
 ```
 
 This is likely to change as const generics functionality is improved.
-For example, `feature(associated_const_equality)` and `feature(min_generic_const_args)` both require handling const aliases similarly to types (without an anonymous constant wrapping all const args).
+For example, `feature(associated_const_equality)` and `feature(gca_min_const_items)` both require handling const aliases similarly to types (without an anonymous constant wrapping all const args).
 
 ## What is normalization
 
@@ -214,7 +214,7 @@ and each entry point should only be used in specific parts of the compiler.
 An additional complication is that the compiler is currently undergoing a transition from the old trait solver to the new trait solver.
 As part of this transition, our approach to normalization in the compiler has changed somewhat significantly,
 resulting in some normalization entry points being "old solver only" slated for removal in the long-term once the new solver has stabilized.
-The transition can be tracked via the [WG-trait-system-refactor label] on Github.
+The transition can be tracked via the [WG-trait-system-refactor label] on GitHub.
 
 Here is a rough overview of the different entry points to normalization in the compiler:
 - `infcx.at.structurally_normalize`
@@ -286,7 +286,7 @@ Lints and codegen make heavy use of this entry point as they typically are worki
 (or at least, are not responsible for erroring on).
 
 [`infcx.query_normalize`]: https://doc.rust-lang.org/nightly/nightly-rustc/rustc_trait_selection/infer/at/struct.At.html#method.query_normalize
-[`normalize_erasing_regions`]: https://doc.rust-lang.org/nightly/nightly-rustc/rustc_middle/ty/struct.TyCtxt.html#method.normalize_erasing_regions
+[`normalize_erasing_regions`]: https://doc.rust-lang.org/nightly/nightly-rustc/rustc_middle/ty/context/struct.TyCtxt.html#method.normalize_erasing_regions
 [`normalize`]: https://doc.rust-lang.org/nightly/nightly-rustc/rustc_trait_selection/infer/at/struct.At.html#method.normalize
 [`deeply_normalize`]: https://doc.rust-lang.org/nightly/nightly-rustc/rustc_trait_selection/traits/normalize/trait.NormalizeExt.html#tymethoz
 [structurally_normalize]: https://doc.rust-lang.org/nightly/nightly-rustc/rustc_trait_selection/traits/trait.StructurallyNormalizeExt.html#tymethod.structurally_normalize_ty

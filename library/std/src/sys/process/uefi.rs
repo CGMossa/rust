@@ -8,7 +8,7 @@ use crate::num::{NonZero, NonZeroI32};
 use crate::path::{Path, PathBuf};
 use crate::process::StdioPipes;
 use crate::sys::fs::File;
-use crate::sys::io::error_string;
+use crate::sys::io::format_error;
 use crate::sys::pal::helpers;
 use crate::sys::unsupported;
 use crate::{fmt, io};
@@ -145,7 +145,12 @@ impl Command {
     }
 }
 
-pub fn output(command: &mut Command) -> io::Result<(ExitStatus, Vec<u8>, Vec<u8>)> {
+fn cmd_exec(
+    command: &mut Command,
+    stdout: Stdio,
+    stderr: Stdio,
+    stdin: Stdio,
+) -> io::Result<(ExitStatus, uefi_command_internal::Image)> {
     let prog_path = resolve_program(&command.prog)
         .ok_or(io::const_error!(io::ErrorKind::NotFound, "could not find the program."))?;
     let mut cmd = uefi_command_internal::Image::load_image(prog_path.as_os_str())?;
@@ -157,7 +162,7 @@ pub fn output(command: &mut Command) -> io::Result<(ExitStatus, Vec<u8>, Vec<u8>
     }
 
     // Setup Stdout
-    let stdout = command.stdout.take().unwrap_or(Stdio::MakePipe);
+    let stdout = command.stdout.take().unwrap_or(stdout);
     let stdout = Command::create_pipe(stdout)?;
     if let Some(con) = stdout {
         cmd.stdout_init(con)
@@ -166,7 +171,7 @@ pub fn output(command: &mut Command) -> io::Result<(ExitStatus, Vec<u8>, Vec<u8>
     };
 
     // Setup Stderr
-    let stderr = command.stderr.take().unwrap_or(Stdio::MakePipe);
+    let stderr = command.stderr.take().unwrap_or(stderr);
     let stderr = Command::create_pipe(stderr)?;
     if let Some(con) = stderr {
         cmd.stderr_init(con)
@@ -175,7 +180,7 @@ pub fn output(command: &mut Command) -> io::Result<(ExitStatus, Vec<u8>, Vec<u8>
     };
 
     // Setup Stdin
-    let stdin = command.stdin.take().unwrap_or(Stdio::Null);
+    let stdin = command.stdin.take().unwrap_or(stdin);
     let stdin = Command::create_stdin(stdin)?;
     if let Some(con) = stdin {
         cmd.stdin_init(con)
@@ -195,9 +200,9 @@ pub fn output(command: &mut Command) -> io::Result<(ExitStatus, Vec<u8>, Vec<u8>
         }
     }
 
-    let stat = cmd.start_image()?;
+    let stat = cmd.start_image();
 
-    // Rollback any env changes
+    // Rollback any env changes, even if the image failed to start
     if let Some(e) = env {
         for (k, (v, _)) in e {
             match v {
@@ -207,10 +212,22 @@ pub fn output(command: &mut Command) -> io::Result<(ExitStatus, Vec<u8>, Vec<u8>
         }
     }
 
+    let stat = stat?;
+
+    Ok((ExitStatus(stat), cmd))
+}
+
+pub fn output(command: &mut Command) -> io::Result<(ExitStatus, Vec<u8>, Vec<u8>)> {
+    let (stat, cmd) = cmd_exec(command, Stdio::MakePipe, Stdio::MakePipe, Stdio::Null)?;
+
     let stdout = cmd.stdout()?;
     let stderr = cmd.stderr()?;
 
-    Ok((ExitStatus(stat), stdout, stderr))
+    Ok((stat, stdout, stderr))
+}
+
+pub fn status(command: &mut Command) -> io::Result<ExitStatus> {
+    cmd_exec(command, Stdio::Inherit, Stdio::Inherit, Stdio::Inherit).map(|(x, _)| x)
 }
 
 impl From<ChildPipe> for Stdio {
@@ -247,14 +264,28 @@ impl ExitStatus {
     }
 
     pub fn code(&self) -> Option<i32> {
-        Some(self.0.as_usize() as i32)
+        let code = self.0.as_usize();
+
+        if self.0.is_error() {
+            // UEFI error status codes have the high bit set
+            // (e.g. DEVICE_ERROR is 0x8000000000000007 on 64-bit).
+            // Strip the platform-width high bit and re-set bit 31 to
+            // produce the equivalent 32-bit UEFI error representation.
+            let err_num = code & !(isize::MIN as usize);
+            i32::try_from(err_num).ok().map(|n| n | i32::MIN)
+        } else {
+            i32::try_from(code).ok()
+        }
+    }
+
+    pub fn exit_code(self) -> Option<ExitCode> {
+        if self.exit_ok().is_ok() { Some(ExitCode::SUCCESS) } else { Some(ExitCode::FAILURE) }
     }
 }
 
 impl fmt::Display for ExitStatus {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let err_str = error_string(self.0.as_usize());
-        write!(f, "{}", err_str)
+        format_error(self.0.as_usize(), f)
     }
 }
 
@@ -269,8 +300,7 @@ pub struct ExitStatusError(r_efi::efi::Status);
 
 impl fmt::Debug for ExitStatusError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let err_str = error_string(self.0.as_usize());
-        write!(f, "{}", err_str)
+        format_error(self.0.as_usize(), f)
     }
 }
 
@@ -282,7 +312,16 @@ impl Into<ExitStatus> for ExitStatusError {
 
 impl ExitStatusError {
     pub fn code(self) -> Option<NonZero<i32>> {
-        NonZeroI32::new(self.0.as_usize() as i32)
+        let code = self.0.as_usize();
+
+        if self.0.is_error() {
+            // same as ExitStatus::code(), stripping the platform-width
+            // high bit and re-setting bit 31 for the 32-bit equivalent.
+            let err_num = code & !(isize::MIN as usize);
+            NonZeroI32::new(i32::try_from(err_num).ok()? | i32::MIN)
+        } else {
+            NonZeroI32::new(i32::try_from(code).ok()?)
+        }
     }
 }
 

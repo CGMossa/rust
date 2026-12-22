@@ -1,18 +1,19 @@
 use clippy_utils::diagnostics::span_lint_hir_and_then;
 use clippy_utils::higher::VecArgs;
-use clippy_utils::res::{MaybeDef, MaybeResPath};
+use clippy_utils::res::{MaybeDef as _, MaybeResPath as _};
 use clippy_utils::source::{snippet_opt, snippet_with_applicability};
 use clippy_utils::usage::{local_used_after_expr, local_used_in};
 use clippy_utils::{get_path_from_caller_to_method_type, is_adjusted, is_no_std_crate};
+use rustc_attr_ir::find_attr;
 use rustc_errors::Applicability;
-use rustc_hir::{BindingMode, Expr, ExprKind, FnRetTy, GenericArgs, Param, PatKind, QPath, Safety, TyKind, find_attr};
-use rustc_infer::infer::TyCtxtInferExt;
-use rustc_lint::{LateContext, LateLintPass};
+use rustc_hir::{BindingMode, Expr, ExprKind, FnRetTy, GenericArgs, Param, PatKind, QPath, Safety, TyKind};
+use rustc_infer::infer::TyCtxtInferExt as _;
+use rustc_lint::{LateContext, LateLintPass, declare_lint_pass};
 use rustc_middle::ty::adjustment::{Adjust, DerefAdjustKind};
 use rustc_middle::ty::{
-    self, Binder, ClosureKind, FnSig, GenericArg, GenericArgKind, List, Region, Ty, TypeVisitableExt, TypeckResults,
+    self, Binder, ClosureKind, FnSig, GenericArg, GenericArgKind, List, Region, Ty, TypeVisitableExt as _,
+    TypeckResults,
 };
-use rustc_session::declare_lint_pass;
 use rustc_span::symbol::sym;
 use rustc_trait_selection::error_reporting::InferCtxtErrorExt as _;
 
@@ -152,7 +153,7 @@ fn check_closure<'tcx>(cx: &LateContext<'tcx>, outer_receiver: Option<&Expr<'tcx
             let callee_ty_adjustments = typeck.expr_adjustments(callee);
             let callee_ty_adjusted = callee_ty_adjustments.last().map_or(callee_ty, |a| a.target);
 
-            let sig = match *callee_ty_adjusted.kind() {
+            let sig = match callee_ty_adjusted.kind() {
                 ty::FnDef(def, _) => {
                     // Rewriting `x(|| f())` to `x(f)` where f is marked `#[track_caller]` moves the `Location`
                     if find_attr!(cx.tcx, def, TrackCaller(..)) {
@@ -170,7 +171,7 @@ fn check_closure<'tcx>(cx: &LateContext<'tcx>, outer_receiver: Option<&Expr<'tcx
                     if typeck.type_dependent_def_id(body.value.hir_id).is_some()
                         && let subs = typeck.node_args(body.value.hir_id)
                         && let output = typeck.expr_ty(body.value)
-                        && let ty::Tuple(tys) = *subs.type_at(1).kind()
+                        && let ty::Tuple(tys) = subs.type_at(1).kind()
                     {
                         cx.tcx.mk_fn_sig_safe_rust_abi(tys, output)
                     } else {
@@ -206,7 +207,7 @@ fn check_closure<'tcx>(cx: &LateContext<'tcx>, outer_receiver: Option<&Expr<'tcx
                     .type_implements_fn_trait(
                         cx.param_env,
                         Binder::bind_with_vars(callee_ty_adjusted, List::empty()),
-                        ty::PredicatePolarity::Positive,
+                        ty::ClausePolarity::Positive,
                     )
             {
                 span_lint_hir_and_then(
@@ -247,7 +248,7 @@ fn check_closure<'tcx>(cx: &LateContext<'tcx>, outer_receiver: Option<&Expr<'tcx
                             }
 
                             let replace_with = match callee_ty_adjusted.kind() {
-                                ty::FnDef(def, _) => cx.tcx.def_descr(*def),
+                                ty::FnDef(def, _) => cx.tcx.def_descr(def),
                                 _ => "function",
                             };
                             diag.span_suggestion(
@@ -354,14 +355,14 @@ fn has_late_bound_to_non_late_bound_regions(from_sig: FnSig<'_>, to_sig: FnSig<'
 
     fn check_ty(from_ty: Ty<'_>, to_ty: Ty<'_>) -> bool {
         match (from_ty.kind(), to_ty.kind()) {
-            (&ty::Adt(_, from_subs), &ty::Adt(_, to_subs)) => check_subs(from_subs, to_subs),
-            (&ty::Array(from_ty, _), &ty::Array(to_ty, _)) | (&ty::Slice(from_ty), &ty::Slice(to_ty)) => {
+            (ty::Adt(_, from_subs), ty::Adt(_, to_subs)) => check_subs(from_subs.as_slice(), to_subs.as_slice()),
+            (ty::Array(from_ty, _), ty::Array(to_ty, _)) | (ty::Slice(from_ty), ty::Slice(to_ty)) => {
                 check_ty(from_ty, to_ty)
             },
-            (&ty::Ref(from_region, from_ty, _), &ty::Ref(to_region, to_ty, _)) => {
+            (ty::Ref(from_region, from_ty, _), ty::Ref(to_region, to_ty, _)) => {
                 check_region(from_region, to_region) || check_ty(from_ty, to_ty)
             },
-            (&ty::Tuple(from_tys), &ty::Tuple(to_tys)) => {
+            (ty::Tuple(from_tys), ty::Tuple(to_tys)) => {
                 from_tys.len() != to_tys.len()
                     || from_tys
                         .iter()

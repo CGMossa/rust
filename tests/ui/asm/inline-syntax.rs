@@ -1,12 +1,12 @@
 //@ add-minicore
 //@ revisions: x86_64 arm
-//@[x86_64] compile-flags: --target x86_64-unknown-linux-gnu
+//@[x86_64] compile-flags: --target x86_64-unknown-linux-gnu -Cembed-bitcode=false -Clto=no
 //@[x86_64] check-pass
 //@[x86_64] needs-llvm-components: x86
-// LLVM 19+ has full support for 64-bit cookies.
-//@[arm] compile-flags: --target armv7-unknown-linux-gnueabihf
+//@[arm] compile-flags: --target armv7-unknown-linux-gnueabihf -Cembed-bitcode=false -Clto=no
 //@[arm] build-fail
 //@[arm] needs-llvm-components: arm
+//@[arm] min-llvm-version: 23
 //@ ignore-backends: gcc
 
 #![feature(no_core)]
@@ -49,4 +49,6 @@ global_asm!(".intel_syntax noprefix", "nop");
 // Global assembly errors don't have line numbers, so no error on ARM.
 
 //[arm]~? ERROR unknown directive
-//[arm]~? ERROR unknown directive
+
+//@ reference: asm.directives.subset-supported
+//@ reference: asm.ts-args.llvm-syntax

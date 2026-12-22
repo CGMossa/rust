@@ -2,7 +2,7 @@ use std::borrow::Cow;
 
 use rustc_errors::codes::*;
 use rustc_errors::formatting::DiagMessageAddArg;
-use rustc_errors::{Diag, DiagArgValue, EmissionGuarantee, MultiSpan, Subdiagnostic, msg};
+use rustc_errors::{Diag, DiagArgValue, MultiSpan, Subdiagnostic, msg};
 use rustc_hir::ConstContext;
 use rustc_macros::{Diagnostic, Subdiagnostic};
 use rustc_middle::ty::{Mutability, Ty};
@@ -102,7 +102,7 @@ pub(crate) struct UnstableInStableExposed {
         code = "#[rustc_const_unstable(feature = \"...\", issue = \"...\")]\n",
         applicability = "has-placeholders"
     )]
-    pub attr_span: Span,
+    pub suggest_const_unstable: Option<Span>,
 }
 
 #[derive(Diagnostic)]
@@ -163,11 +163,11 @@ pub(crate) struct UnstableConstTrait {
 }
 
 #[derive(Diagnostic)]
-#[diag("`{$name}` is not yet stable as a const intrinsic")]
+#[diag("`{$def_path}` is not yet stable as a const intrinsic")]
 pub(crate) struct UnstableIntrinsic {
     #[primary_span]
     pub span: Span,
-    pub name: Symbol,
+    pub def_path: String,
     pub feature: Symbol,
     #[suggestion(
         "add `#![feature({$feature})]` to the crate attributes to enable",
@@ -228,22 +228,22 @@ pub(crate) struct NonConstFmtMacroCall {
 }
 
 #[derive(Diagnostic)]
-#[diag(r#"cannot call {$non_or_conditionally}-const {$def_descr} `{$def_path_str}` in {$kind}s"#, code = E0015)]
+#[diag(r#"cannot call {$non_or_conditionally}-const {$def_descr} `{$def_path}` in {$kind}s"#, code = E0015)]
 pub(crate) struct NonConstFnCall {
     #[primary_span]
     pub span: Span,
-    pub def_path_str: String,
+    pub def_path: String,
     pub def_descr: &'static str,
     pub kind: ConstContext,
     pub non_or_conditionally: &'static str,
 }
 
 #[derive(Diagnostic)]
-#[diag(r#"cannot call non-const intrinsic `{$name}` in {$kind}s"#)]
+#[diag(r#"cannot call non-const intrinsic `{$def_path}` in {$kind}s"#)]
 pub(crate) struct NonConstIntrinsic {
     #[primary_span]
     pub span: Span,
-    pub name: Symbol,
+    pub def_path: String,
     pub kind: ConstContext,
 }
 
@@ -300,16 +300,10 @@ pub(crate) struct LongRunningWarn {
     pub item_span: Span,
 }
 
-#[derive(Subdiagnostic)]
-#[note("impl defined here, but it is not `const`")]
-pub(crate) struct NonConstImplNote {
-    #[primary_span]
-    pub span: Span,
-}
-
 #[derive(Clone)]
 pub(crate) struct FrameNote {
     pub span: Span,
+    pub span_context: Vec<Span>,
     pub times: i32,
     pub where_: &'static str,
     pub instance: String,
@@ -317,10 +311,13 @@ pub(crate) struct FrameNote {
 }
 
 impl Subdiagnostic for FrameNote {
-    fn add_to_diag<G: EmissionGuarantee>(self, diag: &mut Diag<'_, G>) {
+    fn add_to_diag(self, diag: &mut Diag<'_>) {
         let mut span: MultiSpan = self.span.into();
         if self.has_label && !self.span.is_dummy() {
             span.push_span_label(self.span, msg!("the failure occurred here"));
+        }
+        for sp in &self.span_context {
+            span.push_span_context(*sp);
         }
         let msg = msg!(
             r#"{$times ->
@@ -493,7 +490,7 @@ pub(crate) struct LiveDrop<'tcx> {
 }
 
 impl rustc_errors::IntoDiagArg for InternKind {
-    fn into_diag_arg(self, _: &mut Option<std::path::PathBuf>) -> DiagArgValue {
+    fn full_string(self) -> DiagArgValue {
         DiagArgValue::Str(Cow::Borrowed(match self {
             InternKind::Static(Mutability::Not) => "static",
             InternKind::Static(Mutability::Mut) => "static_mut",

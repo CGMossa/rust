@@ -16,15 +16,14 @@ use rustc_hir::pat_util::EnumerateAndAdjustIterator;
 use rustc_hir::{self as hir, RangeEnd};
 use rustc_index::Idx;
 use rustc_middle::thir::{
-    Ascription, DerefPatBorrowMode, FieldPat, LocalVarId, Pat, PatKind, PatRange, PatRangeBoundary,
+    Ascription, FieldPat, LocalVarId, Pat, PatKind, PatRange, PatRangeBoundary,
 };
 use rustc_middle::ty::adjustment::{PatAdjust, PatAdjustment};
 use rustc_middle::ty::layout::IntegerExt;
 use rustc_middle::ty::{
     self, CanonicalUserTypeAnnotation, LitToConstInput, Ty, TyCtxt, const_lit_matches_ty,
 };
-use rustc_middle::{bug, span_bug};
-use rustc_span::ErrorGuaranteed;
+use rustc_span::{ErrorGuaranteed, bug, span_bug};
 use tracing::{debug, instrument};
 
 pub(crate) use self::check_match::check_match;
@@ -219,11 +218,11 @@ impl<'tcx, 'ptcx> PatCtxt<'tcx, 'ptcx> {
         };
         let (min, max): (i128, u128) = match ty.kind() {
             ty::Int(ity) => {
-                let size = Integer::from_int_ty(&self.tcx, *ity).size();
+                let size = Integer::from_int_ty(&self.tcx, ity).size();
                 (size.signed_int_min(), size.signed_int_max() as u128)
             }
             ty::Uint(uty) => {
-                let size = Integer::from_uint_ty(&self.tcx, *uty).size();
+                let size = Integer::from_uint_ty(&self.tcx, uty).size();
                 (0, size.unsigned_int_max())
             }
             _ => {
@@ -352,11 +351,6 @@ impl<'tcx, 'ptcx> PatCtxt<'tcx, 'ptcx> {
                 }
                 PatKind::Deref { pin, subpattern }
             }
-            hir::PatKind::Box(subpattern) => PatKind::DerefPattern {
-                subpattern: self.lower_pattern(subpattern),
-                borrow: DerefPatBorrowMode::Box,
-            },
-
             hir::PatKind::Slice(prefix, slice, suffix) => {
                 return self.slice_or_array_pattern(pat, prefix, slice, suffix);
             }
@@ -393,11 +387,11 @@ impl<'tcx, 'ptcx> PatCtxt<'tcx, 'ptcx> {
                     match pinnedness {
                         hir::Pinnedness::Pinned
                             if let Some(pty) = ty.pinned_ty()
-                                && let &ty::Ref(_, rty, _) = pty.kind() =>
+                                && let ty::Ref(_, rty, _) = pty.kind() =>
                         {
                             thir_pat_ty = rty;
                         }
-                        hir::Pinnedness::Not if let &ty::Ref(_, rty, _) = ty.kind() => {
+                        hir::Pinnedness::Not if let ty::Ref(_, rty, _) = ty.kind() => {
                             thir_pat_ty = rty;
                         }
                         _ => bug!("`ref {}` has wrong type {}", ident, ty),
@@ -555,7 +549,7 @@ impl<'tcx, 'ptcx> PatCtxt<'tcx, 'ptcx> {
                             return Box::new(Pat {
                                 ty,
                                 span,
-                                kind: PatKind::Error(*e),
+                                kind: PatKind::Error(e),
                                 extra: None,
                             });
                         }
@@ -641,10 +635,17 @@ impl<'tcx, 'ptcx> PatCtxt<'tcx, 'ptcx> {
         let ty = self.typeck_results.node_type(id);
         let res = self.typeck_results.qpath_res(qpath, id);
 
-        let (def_id, user_ty) = match res {
-            Res::Def(DefKind::Const { .. }, def_id)
-            | Res::Def(DefKind::AssocConst { .. }, def_id) => {
-                (def_id, self.typeck_results.user_provided_types().get(id))
+        let kind = match res {
+            Res::Def(DefKind::Const, def_id) => ty::AliasConstKind::Free { def_id },
+
+            Res::Def(DefKind::AssocConst, def_id) => {
+                if let DefKind::Impl { of_trait: false } =
+                    self.tcx.def_kind(self.tcx.parent(def_id))
+                {
+                    ty::AliasConstKind::InherentImpl { def_id }
+                } else {
+                    ty::AliasConstKind::Projection { def_id }
+                }
             }
 
             _ => {
@@ -656,22 +657,13 @@ impl<'tcx, 'ptcx> PatCtxt<'tcx, 'ptcx> {
 
         // Lower the named constant to a THIR pattern.
         let args = self.typeck_results.node_args(id);
-        // FIXME(mgca): we will need to special case IACs here to have type system compatible
-        // generic args, instead of how we represent them in body expressions.
-        let c = ty::Const::new_alias(
-            self.tcx,
-            ty::IsRigid::No,
-            ty::AliasConst::new(
-                self.tcx,
-                ty::AliasConstKind::new_from_def_id(self.tcx, def_id),
-                args,
-            ),
-        );
+        let alias = ty::AliasConst::new(self.tcx, kind, args);
+        let c = ty::Const::new_alias(self.tcx, ty::IsRigid::No, alias);
         let mut pattern = self.const_to_pat(c, ty, id, span);
 
         // If this is an associated constant with an explicit user-written
         // type, add an ascription node (e.g. `<Foo<'a> as MyTrait>::CONST`).
-        if let Some(&user_ty) = user_ty {
+        if let Some(&user_ty) = self.typeck_results.user_provided_types().get(id) {
             let annotation = CanonicalUserTypeAnnotation {
                 user_ty: Box::new(user_ty),
                 span,

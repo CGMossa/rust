@@ -3,7 +3,6 @@
 
 // See also: repr-c-dead-variants.rs
 
-//@ normalize-stderr: "pref: Align\([1-8] bytes\)" -> "pref: $$SOME_ALIGN"
 //@ normalize-stderr: "randomization_seed: \d+" -> "randomization_seed: $$SEED"
 
 // A simple uninhabited type.
@@ -37,3 +36,5 @@ enum DeadBranchHasOtherFieldU8 { //~ ERROR layout_of
 }
 
 fn main() {}
+
+//@ reference: layout.repr.primitive-c

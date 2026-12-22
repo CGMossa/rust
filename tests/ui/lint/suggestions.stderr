@@ -24,7 +24,7 @@ LL +         let mut registry_no = format!("NX-{}", 74205);
    |
 
 warning: variable does not need to be mutable
-  --> $DIR/suggestions.rs:48:13
+  --> $DIR/suggestions.rs:48:17
    |
 LL |         let mut registry_no = (format!("NX-{}", 74205));
    |             ----^^^^^^^^^^^
@@ -38,27 +38,29 @@ LL | #![warn(unused_mut, unused_parens)] // UI tests pass `-A unused`—see Issu
    |         ^^^^^^^^^^
 
 warning: variable does not need to be mutable
-  --> $DIR/suggestions.rs:54:13
+  --> $DIR/suggestions.rs:54:17
    |
-LL |            let mut
-   |   _____________^
-   |  |_____________|
-LL | ||             b = 1;
-   | ||____________-^
-   | |_____________|
-   |               help: remove this `mut`
+LL |           let mut
+   |  _____________----^
+   | |             |
+   | |             help: remove this `mut`
+LL | |             b = 1;
+   | |_____________^
 
 error: const items should never be `#[no_mangle]`
   --> $DIR/suggestions.rs:6:14
    |
 LL | #[no_mangle] const DISCOVERY: usize = 1;
-   |              ------^^^^^^^^^^^^^^^^^^^^^
-   |              |
-   |              help: try a static value: `pub static`
+   |              ^^^^^^^^^^^^^^^^^^^^^^^^^^^
    |
    = note: `#[deny(no_mangle_const_items)]` on by default
+help: try a static value
+   |
+LL - #[no_mangle] const DISCOVERY: usize = 1;
+LL + #[no_mangle] pub static DISCOVERY: usize = 1;
+   |
 
-warning: functions generic over types or consts must be mangled
+error: functions generic over types or consts must be mangled
   --> $DIR/suggestions.rs:12:1
    |
 LL | #[no_mangle]
@@ -66,11 +68,9 @@ LL | #[no_mangle]
 LL |
 LL | pub fn defiant<T>(_t: T) {}
    | ^^^^^^^^^^^^^^^^^^^^^^^^
-   |
-   = note: `#[warn(no_mangle_generic_items)]` on by default
 
 warning: the `warp_factor:` in this pattern is redundant
-  --> $DIR/suggestions.rs:61:23
+  --> $DIR/suggestions.rs:59:23
    |
 LL |             Equinox { warp_factor: warp_factor } => {}
    |                       ^^^^^^^^^^^^^^^^^^^^^^^^ help: use shorthand field pattern: `warp_factor`
@@ -81,11 +81,15 @@ error: const items should never be `#[no_mangle]`
   --> $DIR/suggestions.rs:22:18
    |
 LL |     #[no_mangle] pub const DAUNTLESS: bool = true;
-   |                  ----------^^^^^^^^^^^^^^^^^^^^^^^
-   |                  |
-   |                  help: try a static value: `pub static`
+   |                  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+help: try a static value
+   |
+LL -     #[no_mangle] pub const DAUNTLESS: bool = true;
+LL +     #[no_mangle] pub static DAUNTLESS: bool = true;
+   |
 
-warning: functions generic over types or consts must be mangled
+error: functions generic over types or consts must be mangled
   --> $DIR/suggestions.rs:26:18
    |
 LL |     #[no_mangle] pub fn val_jean<T>() {}
@@ -97,11 +101,15 @@ error: const items should never be `#[no_mangle]`
   --> $DIR/suggestions.rs:31:18
    |
 LL |     #[no_mangle] pub(crate) const VETAR: bool = true;
-   |                  -----------------^^^^^^^^^^^^^^^^^^^
-   |                  |
-   |                  help: try a static value: `pub static`
+   |                  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+help: try a static value
+   |
+LL -     #[no_mangle] pub(crate) const VETAR: bool = true;
+LL +     #[no_mangle] pub static VETAR: bool = true;
+   |
 
-warning: functions generic over types or consts must be mangled
+error: functions generic over types or consts must be mangled
   --> $DIR/suggestions.rs:35:18
    |
 LL |     #[no_mangle] pub(crate) fn crossfield<T>() {}
@@ -109,5 +117,5 @@ LL |     #[no_mangle] pub(crate) fn crossfield<T>() {}
    |     |
    |     help: remove this attribute
 
-error: aborting due to 3 previous errors; 8 warnings emitted
+error: aborting due to 6 previous errors; 5 warnings emitted
 

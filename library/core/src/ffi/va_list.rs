@@ -7,6 +7,8 @@ use crate::ffi::c_void;
 use crate::fmt;
 use crate::intrinsics::{va_arg, va_copy, va_end};
 use crate::marker::PhantomCovariantLifetime;
+#[allow(unused_imports)]
+use crate::num::Complex;
 
 // There are currently three flavors of how a C `va_list` is implemented for
 // targets that Rust supports:
@@ -43,7 +45,7 @@ crate::cfg_select! {
         target_arch = "aarch64",
         not(target_vendor = "apple"),
         not(target_os = "uefi"),
-        not(windows),
+        not(windows)
     ) => {
         /// AArch64 ABI implementation of a `va_list`.
         ///
@@ -222,13 +224,13 @@ crate::cfg_select! {
 /// terms of layout and ABI.
 #[repr(transparent)]
 #[lang = "va_list"]
-#[stable(feature = "c_variadic", since = "CURRENT_RUSTC_VERSION")]
+#[stable(feature = "c_variadic", since = "1.99.0")]
 pub struct VaList<'a> {
     inner: VaListInner,
     _marker: PhantomCovariantLifetime<'a>,
 }
 
-#[stable(feature = "c_variadic", since = "CURRENT_RUSTC_VERSION")]
+#[stable(feature = "c_variadic", since = "1.99.0")]
 impl fmt::Debug for VaList<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         // No need to include `_marker` in debug output.
@@ -243,7 +245,7 @@ impl VaList<'_> {
     }
 }
 
-#[stable(feature = "c_variadic", since = "CURRENT_RUSTC_VERSION")]
+#[stable(feature = "c_variadic", since = "1.99.0")]
 #[rustc_const_unstable(feature = "const_c_variadic", issue = "151787")]
 const impl<'f> Clone for VaList<'f> {
     /// Clone the [`VaList`], producing a second independent cursor into the variable argument list.
@@ -259,7 +261,7 @@ const impl<'f> Clone for VaList<'f> {
     }
 }
 
-#[stable(feature = "c_variadic", since = "CURRENT_RUSTC_VERSION")]
+#[stable(feature = "c_variadic", since = "1.99.0")]
 #[rustc_const_unstable(feature = "const_c_variadic", issue = "151787")]
 const impl<'f> Drop for VaList<'f> {
     /// Drop the [`VaList`].
@@ -312,22 +314,23 @@ const impl<'f> Drop for VaList<'f> {
 // types with a non-scalar layout. Inline assembly can be used to accept unsupported types in the
 // meantime.
 #[lang = "va_arg_safe"]
-#[stable(feature = "c_variadic", since = "CURRENT_RUSTC_VERSION")]
+#[unstable(feature = "c_variadic_va_arg_safe", issue = "162911", implied_by = "c_variadic")]
+#[rustc_dyn_incompatible_trait]
 pub impl(self) unsafe trait VaArgSafe {}
 
 crate::cfg_select! {
-    any(target_arch = "avr", target_arch = "msp430") => {
-        // c_int/c_uint are i16/u16 on these targets.
+    target_c_int = "i16" => {
+        // When c_int/c_uint are i16/u16:
         //
         // - i8 is implicitly promoted to c_int in C, and cannot implement `VaArgSafe`.
         // - u8 is implicitly promoted to c_uint in C, and cannot implement `VaArgSafe`.
-        #[stable(feature = "c_variadic", since = "CURRENT_RUSTC_VERSION")]
+        #[unstable(feature = "c_variadic_va_arg_safe", issue = "162911", implied_by = "c_variadic")]
         unsafe impl VaArgSafe for i16 {}
-        #[stable(feature = "c_variadic", since = "CURRENT_RUSTC_VERSION")]
+        #[unstable(feature = "c_variadic_va_arg_safe", issue = "162911", implied_by = "c_variadic")]
         unsafe impl VaArgSafe for u16 {}
     }
-    _ => {
-        // c_int/c_uint are i32/u32 on this target.
+    target_c_int = "i32" => {
+        // When c_int/c_uint are i32/u32:
         //
         // - i8 and i16 are implicitly promoted to c_int in C, and cannot implement `VaArgSafe`.
         // - u8 and u16 are implicitly promoted to c_uint in C, and cannot implement `VaArgSafe`.
@@ -337,7 +340,7 @@ crate::cfg_select! {
 crate::cfg_select! {
     target_arch = "avr" => {
         // c_double is f32 on this target.
-        #[stable(feature = "c_variadic", since = "CURRENT_RUSTC_VERSION")]
+        #[unstable(feature = "c_variadic_va_arg_safe", issue = "162911", implied_by = "c_variadic")]
         unsafe impl VaArgSafe for f32 {}
     }
     _ => {
@@ -347,18 +350,18 @@ crate::cfg_select! {
     }
 }
 
-#[stable(feature = "c_variadic", since = "CURRENT_RUSTC_VERSION")]
+#[unstable(feature = "c_variadic_va_arg_safe", issue = "162911", implied_by = "c_variadic")]
 unsafe impl VaArgSafe for i32 {}
-#[stable(feature = "c_variadic", since = "CURRENT_RUSTC_VERSION")]
+#[unstable(feature = "c_variadic_va_arg_safe", issue = "162911", implied_by = "c_variadic")]
 unsafe impl VaArgSafe for i64 {}
-#[stable(feature = "c_variadic", since = "CURRENT_RUSTC_VERSION")]
+#[unstable(feature = "c_variadic_va_arg_safe", issue = "162911", implied_by = "c_variadic")]
 unsafe impl VaArgSafe for isize {}
 
-#[stable(feature = "c_variadic", since = "CURRENT_RUSTC_VERSION")]
+#[unstable(feature = "c_variadic_va_arg_safe", issue = "162911", implied_by = "c_variadic")]
 unsafe impl VaArgSafe for u32 {}
-#[stable(feature = "c_variadic", since = "CURRENT_RUSTC_VERSION")]
+#[unstable(feature = "c_variadic_va_arg_safe", issue = "162911", implied_by = "c_variadic")]
 unsafe impl VaArgSafe for u64 {}
-#[stable(feature = "c_variadic", since = "CURRENT_RUSTC_VERSION")]
+#[unstable(feature = "c_variadic_va_arg_safe", issue = "162911", implied_by = "c_variadic")]
 unsafe impl VaArgSafe for usize {}
 
 // Implement `VaArgSafe` for 128-bit integers on targets where clang provides `__int128`.
@@ -416,12 +419,114 @@ cfg_select! {
     }
 }
 
-#[stable(feature = "c_variadic", since = "CURRENT_RUSTC_VERSION")]
+#[unstable(feature = "c_variadic_va_arg_safe", issue = "162911", implied_by = "c_variadic")]
 unsafe impl VaArgSafe for f64 {}
 
-#[stable(feature = "c_variadic", since = "CURRENT_RUSTC_VERSION")]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[unstable_feature_bound(complex_numbers)]
+#[unstable(feature = "complex_numbers", issue = "154023")]
+unsafe impl VaArgSafe for Complex<f32> {}
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[unstable_feature_bound(complex_numbers)]
+#[unstable(feature = "complex_numbers", issue = "154023")]
+unsafe impl VaArgSafe for Complex<f64> {}
+
+// Implement `VaArgSafe` for f128 on targets where either:
+//
+// - clang provides `__float128`
+// - `long double` is IEEE f128 on the platform.
+//
+// When updating this cfg, also update the tests to match. Currently this condition
+// is duplicated in:
+//
+// - tests/ui/c-variadic/roundtrip.rs
+// - tests/run-make/c-link-to-rust-va-list-fn/checkrust.rs
+//
+// # Known incompatibilities
+//
+// Testing versus clang exposed bugs in clang. GCC has no known incompatibilities.
+//
+// - Clang <= 23 on sparc, see https://github.com/llvm/llvm-project/pull/214981.
+// - Clang <= 23 on x86, see https://github.com/llvm/llvm-project/issues/217747.
+cfg_select! {
+    any(
+        all(target_arch = "x86_64", not(target_vendor = "apple"), not(target_env = "msvc")),
+        all(target_arch = "x86", not(target_vendor = "apple"), not(target_env = "msvc")),
+        // PowerPC requires VSX (only little endian has it enabled by default).
+        all(target_arch = "powerpc64", target_feature = "vsx"),
+        all(
+            not(windows),
+            not(target_vendor = "apple"),
+            any(
+                target_arch = "aarch64",
+                target_arch = "loongarch32",
+                target_arch = "loongarch64",
+                target_arch = "mips64",
+                target_arch = "mips64r6",
+                target_arch = "riscv32",
+                target_arch = "riscv64",
+                target_arch = "s390x",
+                target_arch = "sparc",
+                target_arch = "sparc64",
+                target_arch = "wasm32",
+                target_arch = "wasm64",
+            ),
+        ),
+    ) => {
+        #[unstable_feature_bound(f128)]
+        #[unstable(feature = "f128", issue = "116909")]
+        unsafe impl VaArgSafe for f128 {}
+
+        #[cfg(target_arch = "x86_64")]
+        #[unstable_feature_bound(complex_numbers)]
+        #[unstable(feature = "complex_numbers", issue = "154023")]
+        unsafe impl VaArgSafe for Complex<f128> {}
+    }
+    _ => { /* unsupported */ }
+}
+
+cfg_select! {
+    any(target_os = "android", target_env = "ohos", target_env = "msvc", target_os = "uefi") => {
+        /* x87_f80 is not used as long double */
+    }
+    target_arch = "x86" => {
+        #[unstable_feature_bound(x87_f80)]
+        #[unstable(feature = "x87_f80", issue = "163982")]
+        unsafe impl VaArgSafe for crate::arch::x86::x87_f80 {}
+
+        #[unstable_feature_bound(complex_numbers)]
+        #[unstable(feature = "complex_numbers", issue = "154023")]
+        unsafe impl VaArgSafe for Complex<crate::arch::x86::x87_f80> {}
+    }
+    target_arch = "x86_64" => {
+        #[unstable_feature_bound(x87_f80)]
+        #[unstable(feature = "x87_f80", issue = "163982")]
+        unsafe impl VaArgSafe for crate::arch::x86_64::x87_f80 {}
+
+        #[unstable_feature_bound(complex_numbers)]
+        #[unstable(feature = "complex_numbers", issue = "154023")]
+        unsafe impl VaArgSafe for Complex<crate::arch::x86_64::x87_f80> {}
+    }
+    _ => { /* x87_f80 is not defined */ }
+}
+
+cfg_select! {
+    target_arch = "powerpc" => {
+        #[unstable_feature_bound(powerpc_ppcf128)]
+        #[unstable(feature = "powerpc_ppcf128", issue = "163323")]
+        unsafe impl VaArgSafe for crate::arch::powerpc::ppcf128 {}
+    }
+    target_arch = "powerpc64" => {
+        #[unstable_feature_bound(powerpc_ppcf128)]
+        #[unstable(feature = "powerpc_ppcf128", issue = "163323")]
+        unsafe impl VaArgSafe for crate::arch::powerpc64::ppcf128 {}
+    }
+    _ => { /* ppcf128 is not defined */ }
+}
+
+#[unstable(feature = "c_variadic_va_arg_safe", issue = "162911", implied_by = "c_variadic")]
 unsafe impl<T> VaArgSafe for *mut T {}
-#[stable(feature = "c_variadic", since = "CURRENT_RUSTC_VERSION")]
+#[unstable(feature = "c_variadic_va_arg_safe", issue = "162911", implied_by = "c_variadic")]
 unsafe impl<T> VaArgSafe for *const T {}
 
 // Check that relevant `core::ffi` types implement `VaArgSafe`.
@@ -472,7 +577,7 @@ impl<'f> VaList<'f> {
     ///
     /// [`c_void`]: core::ffi::c_void
     #[inline] // Avoid codegen when not used to help backends that don't support VaList.
-    #[stable(feature = "c_variadic", since = "CURRENT_RUSTC_VERSION")]
+    #[stable(feature = "c_variadic", since = "1.99.0")]
     #[rustc_const_unstable(feature = "const_c_variadic", issue = "151787")]
     #[cfg_attr(miri, track_caller)] // even without panics, this helps for Miri backtraces
     pub const unsafe fn next_arg<T: VaArgSafe>(&mut self) -> T {

@@ -1,9 +1,8 @@
 use rustc_abi::ExternAbi;
 use rustc_ast::InlineAsmOptions;
 use rustc_middle::mir::*;
-use rustc_middle::span_bug;
 use rustc_middle::ty::{self, TyCtxt, layout};
-use rustc_span::sym;
+use rustc_span::{span_bug, sym};
 use rustc_target::spec::PanicStrategy;
 
 use crate::PassPolicy;
@@ -53,7 +52,7 @@ impl<'tcx> crate::MirPass<'tcx> for AbortUnwindingCalls {
         // unwinding or not.
         let body_ty = tcx.type_of(def_id).skip_binder();
         let body_abi = match body_ty.kind() {
-            ty::FnDef(..) => body_ty.fn_sig(tcx).abi(),
+            ty::FnDef(..) => body_ty.fn_sig_abi(tcx),
             ty::Closure(..) => ExternAbi::RustCall,
             ty::CoroutineClosure(..) => ExternAbi::RustCall,
             ty::Coroutine(..) => ExternAbi::Rust,
@@ -67,7 +66,7 @@ impl<'tcx> crate::MirPass<'tcx> for AbortUnwindingCalls {
         // This will filter to functions with `extern "C-unwind"` ABIs, for
         // example.
         for block in body.basic_blocks.as_mut() {
-            let Some(terminator) = &mut block.terminator else { continue };
+            let terminator = &mut block.terminator;
             let span = terminator.source_info.span;
 
             // If we see an `UnwindResume` terminator inside a function then:
@@ -91,13 +90,13 @@ impl<'tcx> crate::MirPass<'tcx> for AbortUnwindingCalls {
             let call_can_unwind = match &terminator.kind {
                 TerminatorKind::Call { func, .. } => {
                     let ty = func.ty(&body.local_decls, tcx);
-                    let sig = ty.fn_sig(tcx);
+                    let abi = ty.fn_sig_abi(tcx);
                     let fn_def_id = match ty.kind() {
                         ty::FnPtr(..) => None,
-                        &ty::FnDef(def_id, _) => Some(def_id),
+                        ty::FnDef(def_id, _) => Some(def_id),
                         _ => span_bug!(span, "invalid callee of type {:?}", ty),
                     };
-                    layout::fn_can_unwind(tcx, fn_def_id, sig.abi())
+                    layout::fn_can_unwind(tcx, fn_def_id, abi)
                 }
                 TerminatorKind::Drop { .. } => {
                     tcx.sess.opts.unstable_opts.panic_in_drop == PanicStrategy::Unwind
@@ -120,7 +119,7 @@ impl<'tcx> crate::MirPass<'tcx> for AbortUnwindingCalls {
                 // support unwinding at all, then there's no need for it
                 // to have a landing pad. This means that we can remove any cleanup
                 // registered for it (and turn it into `UnwindAction::Unreachable`).
-                let cleanup = block.terminator_mut().unwind_mut().unwrap();
+                let cleanup = block.terminator.unwind_mut().unwrap();
                 *cleanup = UnwindAction::Unreachable;
             } else if !body_can_unwind
                 && matches!(terminator.unwind(), Some(UnwindAction::Continue))
@@ -131,7 +130,7 @@ impl<'tcx> crate::MirPass<'tcx> for AbortUnwindingCalls {
                 // is replaced with terminate. For those with `UnwindAction::Cleanup`,
                 // cleanup will still happen, and terminate will happen afterwards handled by
                 // the `UnwindResume` -> `UnwindTerminate` terminator replacement.
-                let cleanup = block.terminator_mut().unwind_mut().unwrap();
+                let cleanup = block.terminator.unwind_mut().unwrap();
                 *cleanup = UnwindAction::Terminate(UnwindTerminateReason::Abi);
             }
         }
@@ -140,7 +139,7 @@ impl<'tcx> crate::MirPass<'tcx> for AbortUnwindingCalls {
         super::simplify::remove_dead_blocks(body);
     }
 
-    fn policy(&self, _sess: &rustc_session::Session) -> PassPolicy {
+    fn policy(&self, _ctx: &crate::PassCtx<'_>) -> PassPolicy {
         // Implements part of MIR semantics, turning effectively implicit aborts into explicit
         // ones.
         PassPolicy::Required

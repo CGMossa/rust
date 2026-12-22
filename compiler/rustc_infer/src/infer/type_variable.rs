@@ -7,9 +7,8 @@ use rustc_data_structures::{snapshot_vec as sv, unify as ut};
 use rustc_hir::HirId;
 use rustc_hir::def_id::DefId;
 use rustc_index::IndexVec;
-use rustc_middle::bug;
 use rustc_middle::ty::{self, Ty, TyVid};
-use rustc_span::Span;
+use rustc_span::{Span, bug};
 use tracing::debug;
 
 use crate::infer::InferCtxtUndoLogs;
@@ -157,6 +156,10 @@ impl<'tcx> TypeVariableStorage<'tcx> {
         debug_assert!(self.values.len() >= self.eq_relations.len());
         self.values.truncate(self.eq_relations.len());
     }
+
+    pub(crate) fn sub_unification_table_ref(&self) -> &ut::UnificationTableStorage<TyVidSubKey> {
+        &self.sub_unification_table
+    }
 }
 
 impl<'tcx> TypeVariableTable<'_, 'tcx> {
@@ -205,11 +208,6 @@ impl<'tcx> TypeVariableTable<'_, 'tcx> {
 
     /// Creates a new type variable.
     ///
-    /// - `diverging`: indicates if this is a "diverging" type
-    ///   variable, e.g.,  one created as the type of a `return`
-    ///   expression. The code in this module doesn't care if a
-    ///   variable is diverging, but the main Rust type-checker will
-    ///   sometimes "unify" such variables with the `!` or `()` types.
     /// - `origin`: indicates *why* the type variable was created.
     ///   The code in this module doesn't care, but it can be useful
     ///   for improving error messages.

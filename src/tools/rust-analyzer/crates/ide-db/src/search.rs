@@ -11,8 +11,8 @@ use base_db::{SourceDatabase, all_crates};
 use either::Either;
 use hir::{
     Adt, AsAssocItem, DefWithBody, EditionedFileId, ExpressionStoreOwner, FileRange,
-    FileRangeWrapper, HasAttrs, HasContainer, HasSource, InFile, InFileWrapper, InRealFile,
-    InlineAsmOperand, ItemContainer, ModuleSource, PathResolution, Semantics, Visibility,
+    FileRangeWrapper, HasContainer, HasSource, InFile, InFileWrapper, InRealFile, InlineAsmOperand,
+    ItemContainer, ModuleSource, PathResolution, Semantics, Visibility,
 };
 use memchr::memmem::Finder;
 use parser::SyntaxKind;
@@ -220,12 +220,14 @@ impl SearchScope {
             }
         };
         entries.entry(file_id).or_insert(range);
+        entries.extend(module.included_files(db).map(|file_id| (file_id, None)));
 
         let mut to_visit: Vec<_> = module.children(db).collect();
         while let Some(module) = to_visit.pop() {
             if let Some(file_id) = module.as_source_file_id(db) {
                 entries.insert(file_id, None);
             }
+            entries.extend(module.included_files(db).map(|file_id| (file_id, None)));
             to_visit.extend(module.children(db));
         }
         SearchScope { entries }
@@ -394,24 +396,6 @@ impl<'db> Definition<'db> {
                     def.as_ref().original_file_range_with_macro_call_input(db),
                 ),
                 None => SearchScope::single_file(file_id),
-            };
-        }
-
-        if let Definition::Macro(macro_def) = self {
-            return match macro_def.kind(db) {
-                hir::MacroKind::Declarative => {
-                    if macro_def.attrs(db).is_macro_export() {
-                        SearchScope::reverse_dependencies(db, module.krate(db))
-                    } else {
-                        SearchScope::krate(db, module.krate(db))
-                    }
-                }
-                hir::MacroKind::AttrBuiltIn
-                | hir::MacroKind::DeriveBuiltIn
-                | hir::MacroKind::DeclarativeBuiltIn => SearchScope::crate_graph(db),
-                hir::MacroKind::Derive | hir::MacroKind::Attr | hir::MacroKind::ProcMacro => {
-                    SearchScope::reverse_dependencies(db, module.krate(db))
-                }
             };
         }
 

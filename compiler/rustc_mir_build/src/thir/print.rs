@@ -301,8 +301,8 @@ impl<'a, 'tcx> ThirPrinter<'a, 'tcx> {
                 self.print_expr(*source, depth_lvl + 2);
                 print_indented!(self, "}", depth_lvl);
             }
-            Use { source } => {
-                print_indented!(self, "Use {", depth_lvl);
+            ValueExpr { source } => {
+                print_indented!(self, "ValueExpr {", depth_lvl);
                 print_indented!(self, "source:", depth_lvl + 1);
                 self.print_expr(*source, depth_lvl + 2);
                 print_indented!(self, "}", depth_lvl);
@@ -608,6 +608,9 @@ impl<'a, 'tcx> ThirPrinter<'a, 'tcx> {
                 print_indented!(self, "ty:", depth_lvl + 1);
                 print_indented!(self, "}", depth_lvl);
             }
+
+            // FIXME(scrabsha):
+            ExprKind::ViewProjection { .. } => unimplemented!(),
         }
     }
 
@@ -703,10 +706,15 @@ impl<'a, 'tcx> ThirPrinter<'a, 'tcx> {
             return;
         };
 
-        let PatExtra { expanded_const, ascriptions } = extra;
+        let PatExtra { expanded_const, expanded_const_value, ascriptions } = extra;
 
         print_indented!(self, "extra: PatExtra {", depth_lvl);
         print_indented!(self, format_args!("expanded_const: {expanded_const:?}"), depth_lvl + 1);
+        print_indented!(
+            self,
+            format_args!("expanded_const_value: {expanded_const_value:?}"),
+            depth_lvl + 1
+        );
         self.print_list(
             "ascriptions",
             ascriptions,
@@ -715,6 +723,14 @@ impl<'a, 'tcx> ThirPrinter<'a, 'tcx> {
                 print_indented!(this, format_args!("{ascription:?}"), depth_lvl);
             },
         );
+        print_indented!(self, "}", depth_lvl);
+    }
+
+    fn print_field_pat(&mut self, field_pat: &FieldPat<'tcx>, depth_lvl: usize) {
+        print_indented!(self, "FieldPat {", depth_lvl);
+        print_indented!(self, format!("field: {}", field_pat.field.as_u32()), depth_lvl + 1);
+        print_indented!(self, "pattern:", depth_lvl + 1);
+        self.print_pat(&field_pat.pattern, depth_lvl + 2);
         print_indented!(self, "}", depth_lvl);
     }
 
@@ -760,7 +776,7 @@ impl<'a, 'tcx> ThirPrinter<'a, 'tcx> {
                 if subpatterns.len() > 0 {
                     print_indented!(self, "subpatterns: [", depth_lvl + 2);
                     for field_pat in subpatterns.iter() {
-                        self.print_pat(&field_pat.pattern, depth_lvl + 3);
+                        self.print_field_pat(field_pat, depth_lvl + 3);
                     }
                     print_indented!(self, "]", depth_lvl + 2);
                 } else {
@@ -773,7 +789,7 @@ impl<'a, 'tcx> ThirPrinter<'a, 'tcx> {
                 print_indented!(self, "Leaf { ", depth_lvl + 1);
                 print_indented!(self, "subpatterns: [", depth_lvl + 2);
                 for field_pat in subpatterns.iter() {
-                    self.print_pat(&field_pat.pattern, depth_lvl + 3);
+                    self.print_field_pat(field_pat, depth_lvl + 3);
                 }
                 print_indented!(self, "]", depth_lvl + 2);
                 print_indented!(self, "}", depth_lvl + 1);

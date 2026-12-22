@@ -1,12 +1,14 @@
 //! Set and unset common attributes on LLVM values.
-use rustc_hir::attrs::{InlineAttr, InstructionSetAttr, OptimizeAttr, RtsanSetting};
+use rustc_attr_ir::{
+    InlineAttr, InstructionSetAttr, InstrumentFnAttr, OptimizeAttr, RtsanSetting, find_attr,
+};
 use rustc_hir::def_id::DefId;
-use rustc_hir::find_attr;
 use rustc_middle::middle::codegen_fn_attrs::{
-    CodegenFnAttrFlags, CodegenFnAttrs, InstrumentFnAttr, PatchableFunctionEntry, SanitizerFnAttrs,
-    TargetFeature,
+    CodegenFnAttrFlags, CodegenFnAttrs, PatchableFunctionEntry, SanitizerFnAttrs, TargetFeature,
 };
 use rustc_middle::ty::{self, Instance, TyCtxt};
+use rustc_sanitizers::ignorelist::SanitizerIgnoreList;
+use rustc_session::Session;
 use rustc_session::config::{
     BranchProtection, FunctionReturn, InstrumentMcount, InstrumentMcountOpts, OptLevel, PAuthKey,
     PacRet,
@@ -22,25 +24,29 @@ use crate::llvm::AttributePlace::Function;
 use crate::llvm::{
     self, AllocKindFlags, Attribute, AttributeKind, AttributePlace, MemoryEffects, Value,
 };
-use crate::{Session, attributes, llvm_util};
+use crate::{attributes, llvm_util};
 
-pub(crate) fn apply_to_llfn(llfn: &Value, idx: AttributePlace, attrs: &[&Attribute]) {
+pub(crate) fn apply_to_llfn<'ll>(llfn: Value<'ll>, idx: AttributePlace, attrs: &[Attribute<'ll>]) {
     if !attrs.is_empty() {
         llvm::AddFunctionAttributes(llfn, idx, attrs);
     }
 }
 
-pub(crate) fn apply_to_callsite(callsite: &Value, idx: AttributePlace, attrs: &[&Attribute]) {
+pub(crate) fn apply_to_callsite<'ll>(
+    callsite: Value<'ll>,
+    idx: AttributePlace,
+    attrs: &[Attribute<'ll>],
+) {
     if !attrs.is_empty() {
         llvm::AddCallSiteAttributes(callsite, idx, attrs);
     }
 }
 
-pub(crate) fn has_string_attr(llfn: &Value, name: &str) -> bool {
+pub(crate) fn has_string_attr<'ll>(llfn: Value<'ll>, name: &str) -> bool {
     llvm::HasStringAttribute(llfn, name)
 }
 
-pub(crate) fn remove_string_attr_from_llfn(llfn: &Value, name: &str) {
+pub(crate) fn remove_string_attr_from_llfn<'ll>(llfn: Value<'ll>, name: &str) {
     llvm::RemoveStringAttrFromFn(llfn, name);
 }
 
@@ -51,7 +57,7 @@ pub(crate) fn inline_attr<'tcx, 'll>(
     tcx: TyCtxt<'tcx>,
     instance: Instance<'tcx>,
     codegen_fn_attrs: &CodegenFnAttrs,
-) -> Option<&'ll Attribute> {
+) -> Option<Attribute<'ll>> {
     if !tcx.sess.opts.unstable_opts.inline_llvm {
         // disable LLVM inlining
         return Some(AttributeKind::NoInline.create_attr(cx.llcx));
@@ -66,6 +72,14 @@ pub(crate) fn inline_attr<'tcx, 'll>(
 
     match inline {
         InlineAttr::Hint => Some(AttributeKind::InlineHint.create_attr(cx.llcx)),
+        // LLVM 22 and older may inline a target-featured function into a caller
+        // that lacks those features. Keep the function inlineable, but do not force it.
+        InlineAttr::Always
+            if !codegen_fn_attrs.target_features.is_empty()
+                && llvm_util::get_version() < (23, 0, 0) =>
+        {
+            Some(AttributeKind::InlineHint.create_attr(cx.llcx))
+        }
         InlineAttr::Always | InlineAttr::Force { .. } => {
             Some(AttributeKind::AlwaysInline.create_attr(cx.llcx))
         }
@@ -85,7 +99,7 @@ fn patchable_function_entry_attrs<'ll>(
     cx: &SimpleCx<'ll>,
     sess: &Session,
     attr: Option<PatchableFunctionEntry>,
-) -> SmallVec<[&'ll Attribute; 2]> {
+) -> SmallVec<[Attribute<'ll>; 2]> {
     let mut attrs = SmallVec::new();
 
     let mut entry = sess.opts.unstable_opts.patchable_function_entry.entry();
@@ -137,9 +151,24 @@ pub(crate) fn sanitize_attrs<'ll, 'tcx>(
     cx: &SimpleCx<'ll>,
     tcx: TyCtxt<'tcx>,
     sanitizer_fn_attr: SanitizerFnAttrs,
-) -> SmallVec<[&'ll Attribute; 4]> {
+    instance: Option<ty::Instance<'tcx>>,
+    sanitizer_ignorelist: Option<&SanitizerIgnoreList>,
+) -> SmallVec<[Attribute<'ll>; 4]> {
     let mut attrs = SmallVec::new();
-    let enabled = tcx.sess.sanitizers() - sanitizer_fn_attr.disabled;
+    let mut enabled = tcx.sess.sanitizers() - sanitizer_fn_attr.disabled;
+    if let Some(ignorelist) = sanitizer_ignorelist {
+        if let Some(instance) = instance {
+            let result = ignorelist.filter_instance_sanitizers(tcx, instance, enabled);
+            enabled = result.enabled;
+            if result.ignore_cfi {
+                attrs.push(llvm::CreateAttrString(cx.llcx, "no-sanitize-cfi"));
+            }
+            if result.ignore_kcfi {
+                attrs.push(llvm::CreateAttrString(cx.llcx, "no-sanitize-kcfi"));
+            }
+        }
+    }
+
     if enabled.contains(SanitizerSet::ADDRESS) || enabled.contains(SanitizerSet::KERNELADDRESS) {
         attrs.push(llvm::AttributeKind::SanitizeAddress.create_attr(cx.llcx));
     }
@@ -158,7 +187,7 @@ pub(crate) fn sanitize_attrs<'ll, 'tcx>(
     }
     if enabled.contains(SanitizerSet::MEMTAG) {
         // Check to make sure the mte target feature is actually enabled.
-        let features = tcx.global_backend_features(());
+        let features = &tcx.sess.backend_target_features;
         let mte_feature =
             features.iter().map(|s| &s[..]).rfind(|n| ["+mte", "-mte"].contains(&&n[..]));
         if let None | Some("-mte") = mte_feature {
@@ -187,7 +216,10 @@ pub(crate) fn sanitize_attrs<'ll, 'tcx>(
 
 /// Tell LLVM to emit or not emit the information necessary to unwind the stack for the function.
 #[inline]
-pub(crate) fn uwtable_attr(llcx: &llvm::Context, use_sync_unwind: Option<bool>) -> &Attribute {
+pub(crate) fn uwtable_attr<'ll>(
+    llcx: llvm::Context<'ll>,
+    use_sync_unwind: Option<bool>,
+) -> Attribute<'ll> {
     // NOTE: We should determine if we even need async unwind tables, as they
     // take have more overhead and if we can use sync unwind tables we
     // probably should.
@@ -205,14 +237,18 @@ pub(crate) fn frame_pointer(sess: &Session) -> FramePointer {
     if let InstrumentMcount::Mcount(_) = opts.unstable_opts.instrument_mcount {
         fp.ratchet(FramePointer::Always);
     }
-    fp.ratchet(opts.cg.force_frame_pointers);
+    // On s390x, `-Cforce-frame-pointers` opts in to the `backchain` LLVM  function attribute
+    // (set in `s390x_fn_attrs`) instead of the generic `frame-pointer` attribute.
+    if !(sess.target.arch == Arch::S390x) {
+        fp.ratchet(opts.cg.force_frame_pointers);
+    }
     fp
 }
 
 pub(crate) fn frame_pointer_type_attr<'ll>(
     cx: &SimpleCx<'ll>,
     sess: &Session,
-) -> Option<&'ll Attribute> {
+) -> Option<Attribute<'ll>> {
     let fp = frame_pointer(sess);
     let attr_value = match fp {
         FramePointer::Always => "all",
@@ -222,7 +258,7 @@ pub(crate) fn frame_pointer_type_attr<'ll>(
     Some(llvm::CreateAttrStringValue(cx.llcx, "frame-pointer", attr_value))
 }
 
-fn function_return_attr<'ll>(cx: &SimpleCx<'ll>, sess: &Session) -> Option<&'ll Attribute> {
+fn function_return_attr<'ll>(cx: &SimpleCx<'ll>, sess: &Session) -> Option<Attribute<'ll>> {
     let function_return_attr = match sess.opts.unstable_opts.function_return {
         FunctionReturn::Keep => return None,
         FunctionReturn::ThunkExtern => AttributeKind::FnRetThunkExtern,
@@ -236,16 +272,16 @@ fn function_return_attr<'ll>(cx: &SimpleCx<'ll>, sess: &Session) -> Option<&'ll 
 fn instrument_function_attr<'ll>(
     cx: &SimpleCx<'ll>,
     sess: &Session,
-    instrument_fn: InstrumentFnAttr,
-) -> SmallVec<[&'ll Attribute; 4]> {
+    instrument_fn: Option<InstrumentFnAttr>,
+) -> SmallVec<[Attribute<'ll>; 4]> {
     let mut attrs = SmallVec::new();
     if sess.opts.unstable_opts.instrument_mcount != InstrumentMcount::Disabled {
         // Similar to `clang -pg` behavior. Handled by the
         // `post-inline-ee-instrument` LLVM pass.
 
         let instrument_entry = match instrument_fn {
-            InstrumentFnAttr::Default | InstrumentFnAttr::On => true,
-            InstrumentFnAttr::Off => false,
+            Some(InstrumentFnAttr::On) | None => true,
+            Some(InstrumentFnAttr::Off) => false,
         };
 
         if instrument_entry {
@@ -290,13 +326,13 @@ fn instrument_function_attr<'ll>(
 
         // always and never may be overridden by the #[instrument_fn = ...] attribute.
         match instrument_fn {
-            InstrumentFnAttr::Default => {}
-            InstrumentFnAttr::On => {
+            Some(InstrumentFnAttr::On) => {
                 always = true;
             }
-            InstrumentFnAttr::Off => {
+            Some(InstrumentFnAttr::Off) => {
                 never = true;
             }
+            None => {}
         }
 
         if never {
@@ -327,7 +363,7 @@ fn instrument_function_attr<'ll>(
     attrs
 }
 
-fn nojumptables_attr<'ll>(cx: &SimpleCx<'ll>, sess: &Session) -> Option<&'ll Attribute> {
+fn nojumptables_attr<'ll>(cx: &SimpleCx<'ll>, sess: &Session) -> Option<Attribute<'ll>> {
     if sess.opts.cg.jump_tables {
         return None;
     }
@@ -335,7 +371,7 @@ fn nojumptables_attr<'ll>(cx: &SimpleCx<'ll>, sess: &Session) -> Option<&'ll Att
     Some(llvm::CreateAttrStringValue(cx.llcx, "no-jump-tables", "true"))
 }
 
-fn probestack_attr<'ll, 'tcx>(cx: &SimpleCx<'ll>, tcx: TyCtxt<'tcx>) -> Option<&'ll Attribute> {
+fn probestack_attr<'ll, 'tcx>(cx: &SimpleCx<'ll>, tcx: TyCtxt<'tcx>) -> Option<Attribute<'ll>> {
     // Currently stack probes seem somewhat incompatible with the address
     // sanitizer and thread sanitizer. With asan we're already protected from
     // stack overflow anyway so we don't really need stack probes regardless.
@@ -368,53 +404,62 @@ fn probestack_attr<'ll, 'tcx>(cx: &SimpleCx<'ll>, tcx: TyCtxt<'tcx>) -> Option<&
     Some(llvm::CreateAttrStringValue(cx.llcx, "probe-stack", attr_value))
 }
 
-fn stackprotector_attr<'ll>(cx: &SimpleCx<'ll>, sess: &Session) -> Option<&'ll Attribute> {
+fn stackprotector_attr<'ll>(cx: &SimpleCx<'ll>, sess: &Session) -> Option<Attribute<'ll>> {
     let sspattr = match sess.stack_protector() {
         StackProtector::None => return None,
         StackProtector::All => AttributeKind::StackProtectReq,
         StackProtector::Strong => AttributeKind::StackProtectStrong,
-        StackProtector::Basic => AttributeKind::StackProtect,
     };
 
     Some(sspattr.create_attr(cx.llcx))
 }
 
-fn packed_stack_attr<'ll>(
+/// s390x specific function attributes
+/// - `-Cforce-frame-pointers` emits "backchain"
+/// - "backchain" + "packed_stack" enforces "softfloat"
+fn s390x_fn_attrs<'ll>(
     cx: &SimpleCx<'ll>,
     sess: &Session,
-    function_attributes: &Vec<TargetFeature>,
-) -> Option<&'ll Attribute> {
+    fn_target_features: &[TargetFeature],
+) -> Vec<Attribute<'ll>> {
     if sess.target.arch != Arch::S390x {
-        return None;
-    }
-    if !sess.opts.unstable_opts.packed_stack {
-        return None;
+        return vec![];
     }
 
-    // The backchain and softfloat flags can be set via -Ctarget-features=...
-    // or via #[target_features(enable = ...)] so we have to check both possibilities
-    let have_backchain = sess.unstable_target_features.contains(&sym::backchain)
-        || function_attributes.iter().any(|feature| feature.name == sym::backchain);
-    let have_softfloat = sess.unstable_target_features.contains(&sym::soft_float)
-        || function_attributes.iter().any(|feature| feature.name == sym::soft_float);
+    let mut attrs = Vec::new();
+
+    // `-Cforce-frame-pointers` enables `backchain`
+    let have_backchain = sess.opts.cg.force_frame_pointers != FramePointer::MayOmit;
+    if have_backchain {
+        attrs.push(llvm::CreateAttrString(cx.llcx, "backchain"));
+    }
+
+    // only continue if we have packed_stack
+    if !sess.opts.unstable_opts.packed_stack {
+        return attrs;
+    }
+
+    let have_softfloat = sess.rust_target_features.contains(&sym::soft_float)
+        || fn_target_features.iter().any(|f| f.name == sym::soft_float);
 
     // If both, backchain and packedstack, are enabled LLVM cannot generate valid function entry points
     // with the default ABI. However if the softfloat flag is set LLVM will switch to the softfloat
     // ABI, where this works.
     if have_backchain && !have_softfloat {
         sess.dcx().emit_err(PackedStackBackchainNeedsSoftfloat);
-        return None;
+        return attrs;
     }
 
-    Some(llvm::CreateAttrString(cx.llcx, "packed-stack"))
+    attrs.push(llvm::CreateAttrString(cx.llcx, "packed-stack"));
+    attrs
 }
 
-pub(crate) fn target_cpu_attr<'ll>(cx: &SimpleCx<'ll>, sess: &Session) -> &'ll Attribute {
+pub(crate) fn target_cpu_attr<'ll>(cx: &SimpleCx<'ll>, sess: &Session) -> Attribute<'ll> {
     let target_cpu = llvm_util::target_cpu(sess);
     llvm::CreateAttrStringValue(cx.llcx, "target-cpu", target_cpu)
 }
 
-pub(crate) fn tune_cpu_attr<'ll>(cx: &SimpleCx<'ll>, sess: &Session) -> Option<&'ll Attribute> {
+pub(crate) fn tune_cpu_attr<'ll>(cx: &SimpleCx<'ll>, sess: &Session) -> Option<Attribute<'ll>> {
     llvm_util::tune_cpu(sess)
         .map(|tune_cpu| llvm::CreateAttrStringValue(cx.llcx, "tune-cpu", tune_cpu))
 }
@@ -424,8 +469,8 @@ pub(crate) fn target_features_attr<'ll, 'tcx>(
     cx: &SimpleCx<'ll>,
     tcx: TyCtxt<'tcx>,
     function_features: Vec<String>,
-) -> Option<&'ll Attribute> {
-    let global_features = tcx.global_backend_features(()).iter().map(String::as_str);
+) -> Option<Attribute<'ll>> {
+    let global_features = tcx.sess.backend_target_features.iter().map(String::as_str);
     let function_features = function_features.iter().map(String::as_str);
     let target_features =
         global_features.chain(function_features).intersperse(",").collect::<String>();
@@ -438,7 +483,7 @@ pub(crate) fn target_features_attr<'ll, 'tcx>(
 pub(crate) fn non_lazy_bind_attr<'ll>(
     cx: &SimpleCx<'ll>,
     sess: &Session,
-) -> Option<&'ll Attribute> {
+) -> Option<Attribute<'ll>> {
     // Don't generate calls through PLT if it's not necessary
     if !sess.needs_plt() { Some(AttributeKind::NonLazyBind.create_attr(cx.llcx)) } else { None }
 }
@@ -448,8 +493,10 @@ pub(crate) fn non_lazy_bind_attr<'ll>(
 pub(crate) fn default_optimisation_attrs<'ll>(
     cx: &SimpleCx<'ll>,
     sess: &Session,
-) -> SmallVec<[&'ll Attribute; 2]> {
+) -> SmallVec<[Attribute<'ll>; 2]> {
     let mut attrs = SmallVec::new();
+    // Either attribute satisfies LLVM's combined size predicate, but the software pipeliner reads
+    // `optsize` alone, so a `z` build needs both.
     match sess.opts.optimize {
         OptLevel::Size => {
             attrs.push(llvm::AttributeKind::OptimizeForSize.create_attr(cx.llcx));
@@ -463,7 +510,7 @@ pub(crate) fn default_optimisation_attrs<'ll>(
     attrs
 }
 
-fn create_alloc_family_attr(llcx: &llvm::Context) -> &llvm::Attribute {
+fn create_alloc_family_attr<'ll>(llcx: llvm::Context<'ll>) -> llvm::Attribute<'ll> {
     llvm::CreateAttrStringValue(llcx, "alloc-family", "__rust_alloc")
 }
 
@@ -473,9 +520,10 @@ fn create_alloc_family_attr(llcx: &llvm::Context) -> &llvm::Attribute {
 pub(crate) fn llfn_attrs_from_instance<'ll, 'tcx>(
     cx: &SimpleCx<'ll>,
     tcx: TyCtxt<'tcx>,
-    llfn: &'ll Value,
+    llfn: Value<'ll>,
     codegen_fn_attrs: &CodegenFnAttrs,
     instance: Option<ty::Instance<'tcx>>,
+    sanitizer_ignorelist: Option<&SanitizerIgnoreList>,
 ) {
     let sess = tcx.sess;
     let mut to_add = SmallVec::<[_; 16]>::new();
@@ -502,7 +550,7 @@ pub(crate) fn llfn_attrs_from_instance<'ll, 'tcx>(
         to_add.push(uwtable_attr(cx.llcx, sess.opts.unstable_opts.use_sync_unwind));
     }
 
-    if sess.opts.unstable_opts.profile_sample_use.is_some() {
+    if sess.opts.cg.profile_sample_use.is_some() {
         to_add.push(llvm::CreateAttrString(cx.llcx, "use-sample-profile"));
     }
 
@@ -537,7 +585,13 @@ pub(crate) fn llfn_attrs_from_instance<'ll, 'tcx>(
         // not used.
     } else {
         // Do not set sanitizer attributes for naked functions.
-        to_add.extend(sanitize_attrs(cx, tcx, codegen_fn_attrs.sanitizers));
+        to_add.extend(sanitize_attrs(
+            cx,
+            tcx,
+            codegen_fn_attrs.sanitizers,
+            instance,
+            sanitizer_ignorelist,
+        ));
 
         // For non-naked functions, set branch protection attributes on aarch64.
         if let Some(BranchProtection { bti, pac_ret, gcs }) = sess.branch_protection() {
@@ -626,9 +680,12 @@ pub(crate) fn llfn_attrs_from_instance<'ll, 'tcx>(
     if let Some(align) = codegen_fn_attrs.alignment {
         llvm::set_alignment(llfn, align);
     }
-    if let Some(packed_stack) = packed_stack_attr(cx, sess, &codegen_fn_attrs.target_features) {
-        to_add.push(packed_stack);
+
+    // Apply and check s390x-specific attributes: backchain and packed-stack.
+    if sess.target.arch == Arch::S390x {
+        to_add.extend(s390x_fn_attrs(cx, sess, &codegen_fn_attrs.target_features));
     }
+
     to_add.extend(patchable_function_entry_attrs(
         cx,
         sess,
@@ -649,7 +706,7 @@ pub(crate) fn llfn_attrs_from_instance<'ll, 'tcx>(
     let function_features = function_features
         .iter()
         // Convert to LLVMFeatures and filter out unavailable ones
-        .flat_map(|feat| llvm_util::to_llvm_features(sess, feat))
+        .flat_map(|feat| llvm_util::to_llvm_features(&sess.target, feat))
         // Convert LLVMFeatures & dependencies to +<feats>s
         .flat_map(|feat| feat.into_iter().map(|f| format!("+{f}")))
         .chain(codegen_fn_attrs.instruction_set.iter().map(|x| match x {

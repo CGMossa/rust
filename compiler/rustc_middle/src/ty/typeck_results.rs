@@ -15,7 +15,7 @@ use rustc_hir::{
 use rustc_index::IndexVec;
 use rustc_macros::{Lift, StableHash, TyDecodable, TyEncodable, TypeFoldable, TypeVisitable};
 use rustc_session::Session;
-use rustc_span::Span;
+use rustc_span::{Span, bug};
 
 use crate::hir::place::Place as HirPlace;
 use crate::infer::canonical::Canonical;
@@ -23,8 +23,8 @@ use crate::mir::FakeReadCause;
 use crate::thir::DerefPatBorrowMode;
 use crate::traits::ObligationCause;
 use crate::ty::{
-    self, BoundVar, CanonicalPolyFnSig, ClosureSizeProfileData, GenericArgKind, GenericArgs,
-    GenericArgsRef, Ty, UserArgs, tls,
+    self, BoundVar, CanonicalPolyFnSig, ClosureSizeProfileData, GenericArgKind, GenericArgs, Ty,
+    UserArgs, tls,
 };
 
 #[derive(TyEncodable, TyDecodable, Debug, StableHash)]
@@ -37,7 +37,7 @@ pub struct TypeckResults<'tcx> {
     type_dependent_defs: ItemLocalMap<Result<(DefKind, DefId), ErrorGuaranteed>>,
 
     /// Resolved definitions for splatted function calls.
-    splatted_defs: ItemLocalMap<Result<SplattedDef, ErrorGuaranteed>>,
+    splatted_defs: ItemLocalMap<Result<SplattedDef<'tcx>, ErrorGuaranteed>>,
 
     /// Resolved field indices for field accesses in expressions (`S { field }`, `obj.field`)
     /// or patterns (`S { field }`). The index is often useful by itself, but to learn more
@@ -48,13 +48,13 @@ pub struct TypeckResults<'tcx> {
     /// Stores the types for various nodes in the AST. Note that this table
     /// is not guaranteed to be populated outside inference. See
     /// typeck::check::fn_ctxt for details.
-    node_types: ItemLocalMap<Ty<'tcx>>,
+    node_types: IndexVec<ItemLocalId, Option<Ty<'tcx>>>,
 
     /// Stores the type parameters which were instantiated to obtain the type
     /// of this node. This only applies to nodes that refer to entities
     /// parameterized by type parameters, such as generic fns, types, or
     /// other items.
-    node_args: ItemLocalMap<GenericArgsRef<'tcx>>,
+    node_args: ItemLocalMap<GenericArgs<'tcx>>,
 
     /// This will either store the canonicalized types provided by the user
     /// or the generic parameters that the user explicitly gave (if any) attached
@@ -101,7 +101,7 @@ pub struct TypeckResults<'tcx> {
     /// leads to a `vec![&Box<Option<i32>>, Box<Option<i32>>]`. Empty vectors are not stored.
     ///
     /// See:
-    /// <https://github.com/rust-lang/rfcs/blob/master/text/2005-match-ergonomics.md#definitions>
+    /// <https://rust-lang.github.io/rfcs/2005-match-ergonomics.html#definitions>
     pat_adjustments: ItemLocalMap<Vec<ty::adjustment::PatAdjustment<'tcx>>>,
 
     /// Set of reference patterns that match against a match-ergonomics inserted reference
@@ -206,7 +206,7 @@ pub struct TypeckResults<'tcx> {
 
     /// Goals proven during HIR typeck which may be potentially region dependent.
     ///
-    /// Borrowck *uniquifies* regions which may cause these goal to be ambiguous in MIR
+    /// Borrowck *uniquifies* regions which may cause these goals to be ambiguous in MIR
     /// type check. We ICE if goals fail in borrowck to detect bugs during MIR building or
     /// missed checks in HIR typeck. To avoid ICE due to region dependence we store all
     /// goals which may be region dependent and reprove them in case borrowck encounters
@@ -228,6 +228,9 @@ pub struct TypeckResults<'tcx> {
 
     /// Container types and field indices of `offset_of!` expressions
     offset_of_data: ItemLocalMap<Vec<(Ty<'tcx>, VariantIdx, FieldIdx)>>,
+
+    /// Resolved root and per-field step information for `raw_handle!` expressions.
+    raw_handle_data: ItemLocalMap<RawHandleData<'tcx>>,
 }
 
 impl<'tcx> TypeckResults<'tcx> {
@@ -261,6 +264,7 @@ impl<'tcx> TypeckResults<'tcx> {
             transmutes_to_check: Default::default(),
             offloads_to_check: Default::default(),
             offset_of_data: Default::default(),
+            raw_handle_data: Default::default(),
         }
     }
 
@@ -282,7 +286,7 @@ impl<'tcx> TypeckResults<'tcx> {
 
     pub fn type_dependent_def(&self, id: HirId) -> Option<(DefKind, DefId)> {
         validate_hir_id_for_typeck_results(self.hir_owner, id);
-        self.type_dependent_defs.get(&id.local_id).cloned().and_then(|r| r.ok())
+        self.type_dependent_defs.get(&id.local_id).copied().and_then(|r| r.ok())
     }
 
     pub fn type_dependent_def_id(&self, id: HirId) -> Option<DefId> {
@@ -295,18 +299,20 @@ impl<'tcx> TypeckResults<'tcx> {
         LocalTableInContextMut { hir_owner: self.hir_owner, data: &mut self.type_dependent_defs }
     }
 
-    pub fn splatted_defs(&self) -> LocalTableInContext<'_, Result<SplattedDef, ErrorGuaranteed>> {
+    pub fn splatted_defs(
+        &self,
+    ) -> LocalTableInContext<'_, Result<SplattedDef<'tcx>, ErrorGuaranteed>> {
         LocalTableInContext { hir_owner: self.hir_owner, data: &self.splatted_defs }
     }
 
-    pub fn splatted_def(&self, id: HirId) -> Option<SplattedDef> {
+    pub fn splatted_def(&self, id: HirId) -> Option<SplattedDef<'tcx>> {
         validate_hir_id_for_typeck_results(self.hir_owner, id);
-        self.splatted_defs.get(&id.local_id).cloned().and_then(|r| r.ok())
+        self.splatted_defs.get(&id.local_id).copied().and_then(|r| r.ok())
     }
 
     pub fn splatted_defs_mut(
         &mut self,
-    ) -> LocalTableInContextMut<'_, Result<SplattedDef, ErrorGuaranteed>> {
+    ) -> LocalTableInContextMut<'_, Result<SplattedDef<'tcx>, ErrorGuaranteed>> {
         LocalTableInContextMut { hir_owner: self.hir_owner, data: &mut self.splatted_defs }
     }
 
@@ -319,11 +325,11 @@ impl<'tcx> TypeckResults<'tcx> {
     }
 
     pub fn field_index(&self, id: HirId) -> FieldIdx {
-        self.field_indices().get(id).cloned().expect("no index for a field")
+        self.field_indices().get(id).copied().expect("no index for a field")
     }
 
     pub fn opt_field_index(&self, id: HirId) -> Option<FieldIdx> {
-        self.field_indices().get(id).cloned()
+        self.field_indices().get(id).copied()
     }
 
     pub fn user_provided_types(&self) -> LocalTableInContext<'_, CanonicalUserType<'tcx>> {
@@ -336,12 +342,16 @@ impl<'tcx> TypeckResults<'tcx> {
         LocalTableInContextMut { hir_owner: self.hir_owner, data: &mut self.user_provided_types }
     }
 
-    pub fn node_types(&self) -> LocalTableInContext<'_, Ty<'tcx>> {
-        LocalTableInContext { hir_owner: self.hir_owner, data: &self.node_types }
+    pub fn node_types(&self) -> DenseLocalTableInContext<'_, Ty<'tcx>> {
+        DenseLocalTableInContext { hir_owner: self.hir_owner, data: &self.node_types }
     }
 
-    pub fn node_types_mut(&mut self) -> LocalTableInContextMut<'_, Ty<'tcx>> {
-        LocalTableInContextMut { hir_owner: self.hir_owner, data: &mut self.node_types }
+    pub fn node_types_mut(&mut self) -> DenseLocalTableInContextMut<'_, Ty<'tcx>> {
+        DenseLocalTableInContextMut { hir_owner: self.hir_owner, data: &mut self.node_types }
+    }
+
+    pub fn reserve_node_types_like(&mut self, other: &TypeckResults<'_>) {
+        self.node_types.raw.reserve(other.node_types.len());
     }
 
     pub fn node_type(&self, id: HirId) -> Ty<'tcx> {
@@ -352,21 +362,21 @@ impl<'tcx> TypeckResults<'tcx> {
 
     pub fn node_type_opt(&self, id: HirId) -> Option<Ty<'tcx>> {
         validate_hir_id_for_typeck_results(self.hir_owner, id);
-        self.node_types.get(&id.local_id).cloned()
+        self.node_types.get(id.local_id).copied().flatten()
     }
 
-    pub fn node_args_mut(&mut self) -> LocalTableInContextMut<'_, GenericArgsRef<'tcx>> {
+    pub fn node_args_mut(&mut self) -> LocalTableInContextMut<'_, GenericArgs<'tcx>> {
         LocalTableInContextMut { hir_owner: self.hir_owner, data: &mut self.node_args }
     }
 
-    pub fn node_args(&self, id: HirId) -> GenericArgsRef<'tcx> {
+    pub fn node_args(&self, id: HirId) -> GenericArgs<'tcx> {
         validate_hir_id_for_typeck_results(self.hir_owner, id);
-        self.node_args.get(&id.local_id).cloned().unwrap_or_else(|| GenericArgs::empty())
+        self.node_args.get(&id.local_id).copied().unwrap_or_else(|| GenericArgs::empty())
     }
 
-    pub fn node_args_opt(&self, id: HirId) -> Option<GenericArgsRef<'tcx>> {
+    pub fn node_args_opt(&self, id: HirId) -> Option<GenericArgs<'tcx>> {
         validate_hir_id_for_typeck_results(self.hir_owner, id);
-        self.node_args.get(&id.local_id).cloned()
+        self.node_args.get(&id.local_id).copied()
     }
 
     /// Returns the type of a pattern as a monotype. Like [`expr_ty`], this function
@@ -431,7 +441,7 @@ impl<'tcx> TypeckResults<'tcx> {
     }
 
     pub fn is_splatted_call(&self, expr: &hir::Expr<'_>) -> bool {
-        matches!(self.splatted_defs().get(expr.hir_id), Some(Ok(SplattedDef { .. })))
+        matches!(self.splatted_defs().get(expr.hir_id), Some(Ok(_)))
     }
 
     /// Returns the computed binding mode for a `PatKind::Binding` pattern
@@ -594,18 +604,74 @@ impl<'tcx> TypeckResults<'tcx> {
     ) -> LocalTableInContextMut<'_, Vec<(Ty<'tcx>, VariantIdx, FieldIdx)>> {
         LocalTableInContextMut { hir_owner: self.hir_owner, data: &mut self.offset_of_data }
     }
+
+    pub fn raw_handle_data(&self) -> LocalTableInContext<'_, RawHandleData<'tcx>> {
+        LocalTableInContext { hir_owner: self.hir_owner, data: &self.raw_handle_data }
+    }
+
+    pub fn raw_handle_data_mut(&mut self) -> LocalTableInContextMut<'_, RawHandleData<'tcx>> {
+        LocalTableInContextMut { hir_owner: self.hir_owner, data: &mut self.raw_handle_data }
+    }
 }
 
 /// A resolved splatted function call.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, StableHash, TyEncodable, TyDecodable)]
-pub struct SplattedDef {
-    /// The function DefId, if available (FnPtrs don't have DefIds)
-    pub def_id: Option<DefId>,
-    /// The index of the first argument in the callee's splatted tuple, and the index of the
-    /// splatted tuple argument in the caller.
-    pub arg_index: u16,
-    /// The number of arguments in the splatted tuple.
-    pub arg_count: u16,
+pub enum SplattedDef<'tcx> {
+    /// A resolved FnDef call.
+    FnDef {
+        /// The DefId of the FnDef (used to look up its type).
+        def_id: DefId,
+
+        /// The index of the first argument in the callee's splatted tuple, and the index of the
+        /// splatted tuple argument in the caller.
+        arg_index: u16,
+
+        /// The number of arguments in the splatted tuple.
+        arg_count: u16,
+    },
+
+    /// A resolved FnPtr Call.
+    FnPtr {
+        /// The resolved type of the FnPtr.
+        fn_ptr_type: Ty<'tcx>,
+
+        /// The index of the first argument in the callee's splatted tuple, and the index of the
+        /// splatted tuple argument in the caller.
+        arg_index: u16,
+
+        /// The number of arguments in the splatted tuple.
+        arg_count: u16,
+    },
+}
+
+impl<'tcx> SplattedDef<'tcx> {
+    pub fn def_id(&self) -> Option<DefId> {
+        match self {
+            SplattedDef::FnDef { def_id, .. } => Some(*def_id),
+            SplattedDef::FnPtr { .. } => None,
+        }
+    }
+
+    pub fn fn_ptr_type(&self) -> Option<Ty<'tcx>> {
+        match self {
+            SplattedDef::FnDef { .. } => None,
+            SplattedDef::FnPtr { fn_ptr_type, .. } => Some(*fn_ptr_type),
+        }
+    }
+
+    pub fn arg_index(&self) -> u16 {
+        match self {
+            SplattedDef::FnDef { arg_index, .. } => *arg_index,
+            SplattedDef::FnPtr { arg_index, .. } => *arg_index,
+        }
+    }
+
+    pub fn arg_count(&self) -> u16 {
+        match self {
+            SplattedDef::FnDef { arg_count, .. } => *arg_count,
+            SplattedDef::FnPtr { arg_count, .. } => *arg_count,
+        }
+    }
 }
 
 /// Validate that the given HirId (respectively its `local_id` part) can be
@@ -708,6 +774,71 @@ impl<'a, V> LocalTableInContextMut<'a, V> {
             validate_hir_id_for_typeck_results(self.hir_owner, id);
             (id.local_id, value)
         }))
+    }
+}
+
+pub struct DenseLocalTableInContext<'a, V> {
+    hir_owner: OwnerId,
+    data: &'a IndexVec<ItemLocalId, Option<V>>,
+}
+
+impl<'a, V> DenseLocalTableInContext<'a, V> {
+    pub fn contains_key(&self, id: HirId) -> bool {
+        validate_hir_id_for_typeck_results(self.hir_owner, id);
+        self.data.contains(id.local_id)
+    }
+
+    pub fn get(&self, id: HirId) -> Option<&'a V> {
+        validate_hir_id_for_typeck_results(self.hir_owner, id);
+        self.data.get(id.local_id).and_then(Option::as_ref)
+    }
+
+    pub fn items(
+        &self,
+    ) -> UnordItems<(hir::ItemLocalId, &'a V), impl Iterator<Item = (hir::ItemLocalId, &'a V)>>
+    {
+        UnordItems::new(self.data.iter_enumerated().filter_map(|(id, v)| Some((id, v.as_ref()?))))
+    }
+
+    pub fn items_in_stable_order(&self) -> Vec<(ItemLocalId, &'a V)> {
+        self.data.iter_enumerated().filter_map(|(id, v)| Some((id, v.as_ref()?))).collect()
+    }
+}
+
+impl<'a, V> ::std::ops::Index<HirId> for DenseLocalTableInContext<'a, V> {
+    type Output = V;
+
+    fn index(&self, key: HirId) -> &V {
+        self.get(key).unwrap_or_else(|| {
+            bug!("LocalTableInContext({:?}): key {:?} not found", self.hir_owner, key)
+        })
+    }
+}
+
+pub struct DenseLocalTableInContextMut<'a, V> {
+    hir_owner: OwnerId,
+    data: &'a mut IndexVec<ItemLocalId, Option<V>>,
+}
+
+impl<'a, V> DenseLocalTableInContextMut<'a, V> {
+    pub fn get_mut(&mut self, id: HirId) -> Option<&mut V> {
+        validate_hir_id_for_typeck_results(self.hir_owner, id);
+        self.data.get_mut(id.local_id).and_then(Option::as_mut)
+    }
+
+    pub fn get(&mut self, id: HirId) -> Option<&V> {
+        validate_hir_id_for_typeck_results(self.hir_owner, id);
+        self.data.get(id.local_id).and_then(Option::as_ref)
+    }
+
+    pub fn insert(&mut self, id: HirId, val: V) -> Option<V> {
+        validate_hir_id_for_typeck_results(self.hir_owner, id);
+        self.data.insert(id.local_id, val)
+    }
+
+    pub fn remove(&mut self, id: HirId) -> Option<V> {
+        validate_hir_id_for_typeck_results(self.hir_owner, id);
+        self.data.remove(id.local_id)
     }
 }
 
@@ -830,12 +961,12 @@ impl<'tcx> IsIdentity for CanonicalUserType<'tcx> {
                     return false;
                 }
 
-                iter::zip(user_args.args, BoundVar::ZERO..).all(|(arg, cvar)| {
+                iter::zip(user_args.args.as_slice(), BoundVar::ZERO..).all(|(arg, cvar)| {
                     match arg.kind() {
                         GenericArgKind::Type(ty) => match ty.kind() {
                             ty::Bound(debruijn, b) => {
                                 // We only allow a `ty::BoundVarIndexKind::Canonical` index in generic parameters.
-                                assert_eq!(*debruijn, ty::BoundVarIndexKind::Canonical);
+                                assert_eq!(debruijn, ty::BoundVarIndexKind::Canonical);
                                 cvar == b.var
                             }
                             _ => false,
@@ -890,4 +1021,20 @@ pub struct Rust2024IncompatiblePatInfo {
     pub bad_ref_pats: bool,
     /// If `true`, we can give a simpler suggestion solely by eliding explicit binding modifiers.
     pub suggest_eliding_modes: bool,
+}
+
+/// Resolved root and per-field step information for a `raw_handle!(..)` expression.
+#[derive(Clone, Debug, TyEncodable, TyDecodable, StableHash)]
+pub struct RawHandleData<'tcx> {
+    pub root_ty: Ty<'tcx>,
+    pub mutability: Mutability,
+    /// One entry per `PlaceExprKind::Field` in `PlaceExpr::projections`, in inner-to-outer order.
+    pub fields: Vec<RawHandleField<'tcx>>,
+}
+
+#[derive(Copy, Clone, Debug, TyEncodable, TyDecodable, StableHash)]
+pub struct RawHandleField<'tcx> {
+    pub adjusted_base_ty: Ty<'tcx>,
+    pub field_idx: FieldIdx,
+    pub autoderefs: u32,
 }

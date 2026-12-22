@@ -18,38 +18,38 @@ use rustc_attr_parsing::eval_config_entry;
 use rustc_data_structures::fx::{FxHashSet, FxIndexSet};
 use rustc_data_structures::jobserver;
 use rustc_data_structures::memmap::Mmap;
-use rustc_data_structures::temp_dir::MaybeTempDir;
 use rustc_errors::DiagCtxtHandle;
 use rustc_fs_util::{TempDirBuilder, fix_windows_verbatim_for_gcc, try_canonicalize};
-use rustc_hir::attrs::NativeLibKind;
 use rustc_hir::def_id::{CrateNum, LOCAL_CRATE};
-use rustc_lint_defs::builtin::LINKER_INFO;
+use rustc_lint_defs::builtin::{LINKER_INFO, LINKER_MESSAGES};
 use rustc_macros::Diagnostic;
 use rustc_metadata::EncodedMetadata;
 use rustc_metadata::fs::{METADATA_FILENAME, copy_to_stdout, emit_wrapper_file};
-use rustc_middle::bug;
-use rustc_middle::error::DuplicateEiiImpls;
+use rustc_middle::diagnostics::DuplicateEiiImpls;
 use rustc_middle::lint::emit_lint_base;
 use rustc_middle::middle::debugger_visualizer::DebuggerVisualizerFile;
 use rustc_middle::middle::dependency_format::Linkage;
 use rustc_middle::middle::exported_symbols::SymbolExportKind;
 use rustc_session::config::{
-    self, CFGuard, CrateType, DebugInfo, InstrumentMcount, LinkerFeaturesCli, LinkerJobs,
-    OutFileName, OutputFilenames, OutputType, PrintKind, SplitDwarfKind, Strip,
+    self, CFGuard, DebugInfo, InstrumentMcount, JobsMode, LinkerFeaturesCli, LinkerJobs,
+    OutFileName, OutputFilenames, PrintKind, SplitDwarfKind, Strip,
 };
-use rustc_session::lint::builtin::LINKER_MESSAGES;
-use rustc_session::output::{check_file_is_writeable, invalid_output_for_target, out_filename};
+use rustc_session::output::{
+    OutputType, check_file_is_writeable, invalid_output_for_target, out_filename,
+};
 use rustc_session::search_paths::PathKind;
 /// For all the linkers we support, and information they might
 /// need out of the shared crate context before we get rid of it.
 use rustc_session::{Session, filesearch};
-use rustc_span::Symbol;
+use rustc_span::{Symbol, bug};
+use rustc_structures::{CrateType, NativeLibKind};
 use rustc_target::spec::crt_objects::CrtObjects;
 use rustc_target::spec::{
     Arch, BinaryFormat, Cc, CfgAbi, Env, LinkOutputKind, LinkSelfContainedComponents,
     LinkSelfContainedDefault, LinkerFeatures, LinkerFlavor, LinkerFlavorCli, Lld, Os, RelocModel,
     RelroLevel, SanitizerSet, SplitDebuginfo,
 };
+use tempfile::TempDir;
 use tracing::{debug, info, warn};
 
 use super::archive::{
@@ -60,7 +60,7 @@ use super::linker::{self, Linker};
 use super::metadata::{MetadataPosition, create_wrapper_file};
 use super::rmeta_link::RmetaLinkCache;
 use super::rpath::{self, RPathConfig};
-use super::{apple, rmeta_link, versioned_llvm_target};
+use super::{apple, rmeta_link, symbol_export, versioned_llvm_target};
 use crate::base::needs_allocator_shim_for_linking;
 use crate::{
     CodegenLintLevelSpecs, CompiledModule, CompiledModules, CrateInfo, NativeLib, SymbolExport,
@@ -312,23 +312,18 @@ pub fn link_binary(
     codegen_backend: &'static str,
 ) {
     let _timer = sess.timer("link_binary");
-    let output_metadata = sess.opts.output_types.contains_key(&OutputType::Metadata);
     let mut tempfiles_for_stdout_output: Vec<PathBuf> = Vec::new();
     let mut rmeta_link_cache = RmetaLinkCache::default();
 
-    if outputs.outputs.should_link() {
-        sess.time("check_externally_implementable_item_linkage", || {
-            check_externally_implementable_item_linkage(sess, &crate_info);
-        });
-        sess.dcx().abort_if_errors();
-    }
+    sess.time("check_externally_implementable_item_linkage", || {
+        check_externally_implementable_item_linkage(sess, &crate_info);
+    });
+
+    sess.dcx().abort_if_errors();
 
     for &crate_type in &crate_info.crate_types {
         // Ignore executable crates if we have -Z no-codegen, as they will error.
-        if (sess.opts.unstable_opts.no_codegen || !sess.opts.output_types.should_codegen())
-            && !output_metadata
-            && crate_type == CrateType::Executable
-        {
+        if sess.opts.unstable_opts.no_codegen && crate_type == CrateType::Executable {
             continue;
         }
 
@@ -349,13 +344,13 @@ pub fn link_binary(
 
         if outputs.outputs.should_link() {
             let output = out_filename(sess, crate_type, outputs, crate_info.local_crate_name);
-            let tmpdir = TempDirBuilder::new()
+            let mut tmpdir = TempDirBuilder::new()
                 .prefix("rustc")
                 .tempdir_in(output.parent().unwrap_or_else(|| Path::new(".")))
                 .unwrap_or_else(|error| {
                     sess.dcx().emit_fatal(diagnostics::CreateTempDir { error })
                 });
-            let path = MaybeTempDir::new(tmpdir, sess.opts.cg.save_temps);
+            tmpdir.disable_cleanup(sess.opts.cg.save_temps);
 
             let crate_name = format!("{}", crate_info.local_crate_name);
             let out_filename = output.file_for_writing(outputs, OutputType::Exe, &crate_name);
@@ -370,7 +365,7 @@ pub fn link_binary(
                         &crate_info,
                         &metadata,
                         RlibFlavor::Normal,
-                        &path,
+                        &tmpdir,
                     )
                     .build(&out_filename, None);
                 }
@@ -383,7 +378,7 @@ pub fn link_binary(
                         &crate_info,
                         &metadata,
                         &out_filename,
-                        &path,
+                        &tmpdir,
                     );
                 }
                 _ => {
@@ -396,7 +391,8 @@ pub fn link_binary(
                         &compiled_modules,
                         &crate_info,
                         &metadata,
-                        path.as_ref(),
+                        tmpdir.as_ref(),
+                        outputs,
                         codegen_backend,
                     );
                 }
@@ -551,7 +547,7 @@ fn link_rlib<'a>(
     crate_info: &CrateInfo,
     metadata: &EncodedMetadata,
     flavor: RlibFlavor,
-    tmpdir: &MaybeTempDir,
+    tmpdir: &TempDir,
 ) -> Box<dyn ArchiveBuilder + 'a> {
     let mut ab = archive_builder_builder.new_archive_builder(sess);
 
@@ -761,7 +757,7 @@ fn link_staticlib(
     crate_info: &CrateInfo,
     metadata: &EncodedMetadata,
     out_filename: &Path,
-    tempdir: &MaybeTempDir,
+    tempdir: &TempDir,
 ) {
     info!("preparing staticlib to {:?}", out_filename);
     let mut ab = link_rlib(
@@ -836,24 +832,33 @@ fn link_staticlib(
     let hide = sess.opts.unstable_opts.staticlib_hide_internal_symbols;
     let rename = sess.opts.unstable_opts.staticlib_rename_internal_symbols;
 
+    let hide_supported =
+        matches!(sess.target.binary_format, BinaryFormat::Elf | BinaryFormat::MachO);
+    // Rename only rewrites symbol names, so it also works on COFF; hide
+    // needs a visibility concept COFF lacks.
+    let rename_supported = matches!(
+        sess.target.binary_format,
+        BinaryFormat::Elf | BinaryFormat::MachO | BinaryFormat::Coff
+    );
+
     let exported_symbols = if hide || rename {
-        if !matches!(sess.target.binary_format, BinaryFormat::Elf | BinaryFormat::MachO) {
-            if hide {
-                sess.dcx().emit_warn(diagnostics::StaticlibHideInternalSymbolsUnsupported {
-                    binary_format: sess.target.archive_format.to_string(),
-                });
-            }
-            if rename {
-                sess.dcx().emit_warn(diagnostics::StaticlibRenameInternalSymbolsUnsupported {
-                    binary_format: sess.target.archive_format.to_string(),
-                });
-            }
-            None
-        } else {
+        if hide && !hide_supported {
+            sess.dcx().emit_warn(diagnostics::StaticlibHideInternalSymbolsUnsupported {
+                binary_format: sess.target.archive_format.to_string(),
+            });
+        }
+        if rename && !rename_supported {
+            sess.dcx().emit_warn(diagnostics::StaticlibRenameInternalSymbolsUnsupported {
+                binary_format: sess.target.archive_format.to_string(),
+            });
+        }
+        if (hide && hide_supported) || (rename && rename_supported) {
             crate_info
                 .exported_symbols
                 .get(&CrateType::StaticLib)
                 .map(|symbols| symbols.iter().map(|symbol| symbol.name.clone()).collect())
+        } else {
+            None
         }
     } else {
         None
@@ -861,8 +866,11 @@ fn link_staticlib(
 
     let symbols = exported_symbols.map(|exported| ArchiveSymbols {
         exported,
-        rename_suffix: rename.then(|| crate_info.symbol_rename_suffix.clone()),
-        hide,
+        rename_suffix: (rename && rename_supported)
+            .then(|| crate_info.symbol_rename_suffix.clone()),
+        // A warning was already emitted above if hiding was requested for an
+        // unsupported format; don't also ask the backend to hide there.
+        hide: hide && hide_supported,
     });
 
     ab.build(out_filename, symbols);
@@ -1073,27 +1081,43 @@ fn report_linker_output(
         escape_string(output.trim().as_bytes())
     }
 
+    fn has_lnk_code(line: &str) -> bool {
+        // link.exe diagnostics are structured as `LINK : warning LNK####:` or
+        // `LINK : fatal error LNK####:`. The code is always followed by a `:`
+        // that is the second colon in the line, so matching that structure
+        // instead of scanning for `LNK####` anywhere avoids false positives on
+        // file names.
+        let Some((code_colon, _)) = line.match_indices(':').nth(1) else {
+            return false;
+        };
+        let Some(code) = code_colon.checked_sub(7) else {
+            return false;
+        };
+        let code = &line.as_bytes()[code..code_colon];
+        code.starts_with(b"LNK") && code[3..].iter().all(u8::is_ascii_digit)
+    }
+
     if is_msvc_link_exe(sess) {
         info!("inferred MSVC link.exe");
 
         escaped_stdout = for_each(&stdout, |line, output| {
-            // Hide some progress messages from link.exe that we don't care about.
-            // See https://github.com/chromium/chromium/blob/bfa41e41145ffc85f041384280caf2949bb7bd72/build/toolchain/win/tool_wrapper.py#L144-L146
-            // When incremental linking is enabled and an .ilk exists, but its associated .exe is
-            // missing, link.exe prints the path of the missing .exe followed by:
+            // Hide progress messages from link.exe that we don't care about.
+            // These include localized variants of the English messages (e.g.
+            // "Creating library ..."), which rustc cannot recognize by text
+            // without the English language pack.
+            // See https://github.com/rust-lang/rust/issues/159133
+            // When incremental linking is enabled and an .ilk exists, but its
+            // associated .exe is missing, link.exe prints the path of the
+            // missing .exe followed by:
             let ilk_but_no_exe =
                 "not found or not built by the last incremental link; performing full link";
-            let trimmed = line.trim_start();
-            if trimmed.starts_with("Creating library")
-                || trimmed.starts_with("Generating code")
-                || trimmed.starts_with("Finished generating code")
-                || trimmed.ends_with(ilk_but_no_exe)
-            {
-                linker_info += line;
-                linker_info += "\r\n";
-            } else {
+            // LNK6004 is the one code-bearing line that is still informational.
+            if has_lnk_code(line) && !line.ends_with(ilk_but_no_exe) {
                 *output += line;
                 *output += "\r\n"
+            } else {
+                linker_info += line;
+                linker_info += "\r\n";
             }
         });
     } else if is_macos_linker(sess) {
@@ -1213,6 +1237,7 @@ fn link_natively(
     crate_info: &CrateInfo,
     metadata: &EncodedMetadata,
     tmpdir: &Path,
+    outputs: &OutputFilenames,
     codegen_backend: &'static str,
 ) {
     info!("preparing {:?} to {:?}", crate_type, out_filename);
@@ -1228,6 +1253,18 @@ fn link_natively(
         should_archive.then(|| tmpdir.join(out_filename.file_name().unwrap()).with_extension("so"));
     let temp_filename = archive_member.as_deref().unwrap_or(out_filename);
 
+    // Follow the same naming convention as regular codegen objects.
+    let metadata_object = outputs.temp_path_for_cgu(OutputType::Object, "rustc_link_metadata");
+    let symbols_object = outputs.temp_path_for_cgu(OutputType::Object, "rustc_link_symbols");
+
+    // Clean up the generated linker inputs even if linking fails.
+    let _cleanup = rustc_data_structures::defer(|| {
+        if !sess.opts.cg.save_temps {
+            ensure_removed(sess.dcx(), &metadata_object);
+            ensure_removed(sess.dcx(), &symbols_object);
+        }
+    });
+
     let (mut cmd, jobserver_tokens) = linker_with_args(
         &linker_path,
         flavor,
@@ -1236,6 +1273,8 @@ fn link_natively(
         rmeta_link_cache,
         crate_type,
         tmpdir,
+        &metadata_object,
+        &symbols_object,
         temp_filename,
         compiled_modules,
         crate_info,
@@ -1310,12 +1349,12 @@ fn link_natively(
         if matches!(flavor, LinkerFlavor::Gnu(Cc::Yes, Lld::Yes))
             && unknown_arg_regex.is_match(&out)
             && out.contains("-fuse-ld=lld")
-            && cmd.get_args().iter().any(|e| e.to_string_lossy() == "-fuse-ld=lld")
+            && cmd.get_args().iter().any(|e| e == "-fuse-ld=lld")
         {
             info!("linker output: {:?}", out);
             info!("The linker driver does not support `-fuse-ld=lld`. Retrying without it.");
             for arg in cmd.take_args() {
-                if arg.to_string_lossy() != "-fuse-ld=lld" {
+                if arg != "-fuse-ld=lld" {
                     cmd.arg(arg);
                 }
             }
@@ -1323,17 +1362,69 @@ fn link_natively(
             continue;
         }
 
-        // Detect '-static-pie' used with an older version of gcc or clang not supporting it.
-        // Fallback from '-static-pie' to '-static' in that case.
+        // Check if linking failed with an error message that the linker doesn't recognise the
+        // cortex-a53 mitigation. We pass `-mfix-cortex-a53-843419` to CC-based linker drivers,
+        // which forward `--fix-cortex-a53-843419` to the linker itself, but either component may
+        // not recognise each flag. Notably this was only added to Clang in version 21.
         if matches!(flavor, LinkerFlavor::Gnu(Cc::Yes, _))
             && unknown_arg_regex.is_match(&out)
-            && (out.contains("-static-pie") || out.contains("--no-dynamic-linker"))
-            && cmd.get_args().iter().any(|e| e == "-static-pie")
+            && out.contains("fix-cortex-a53-843419")
+            && cmd.get_args().iter().any(|e| e == "-mfix-cortex-a53-843419")
         {
             info!("linker output: {:?}", out);
-            warn!(
-                "Linker does not support -static-pie command line option. Retrying with -static instead."
+            info!(
+                "The linker or linker driver do not support `fix-cortex-a53-843419`. Retrying without it."
             );
+            for arg in cmd.take_args() {
+                if arg != "-mfix-cortex-a53-843419" {
+                    cmd.arg(arg);
+                }
+            }
+            info!("{cmd:?}");
+            continue;
+        }
+
+        // Check if linking failed with an error message that indicates the linker doesn't
+        // recognize the `--no-rosegment` option. Some targets (e.g. LoongArch) pass it by default,
+        // but older GNU ld and some other linkers do not support it. If so, re-perform the link
+        // step without it.
+        let is_no_rosegment_arg =
+            |arg: &OsString| arg == "-Wl,--no-rosegment" || arg == "--no-rosegment";
+        if matches!(flavor, LinkerFlavor::Gnu(..))
+            && unknown_arg_regex.is_match(&out)
+            && out.contains("no-rosegment")
+            && cmd.get_args().iter().any(is_no_rosegment_arg)
+        {
+            info!("linker output: {:?}", out);
+            info!("The linker does not support `--no-rosegment`. Retrying without it.");
+            for arg in cmd.take_args() {
+                if !is_no_rosegment_arg(&arg) {
+                    cmd.arg(arg);
+                }
+            }
+            info!("{cmd:?}");
+            continue;
+        }
+
+        // Detect '-static-pie' used with an older version of gcc or clang not supporting it,
+        // or with glibc that's missing crt objects, e.g. for arches that don't support it.
+        // Fallback from '-static-pie' to '-static' in either case.
+        let mut static_pie_message = None;
+        if matches!(flavor, LinkerFlavor::Gnu(Cc::Yes, _))
+            && cmd.get_args().iter().any(|e| e == "-static-pie")
+        {
+            if unknown_arg_regex.is_match(&out)
+                && (out.contains("-static-pie") || out.contains("--no-dynamic-linker"))
+            {
+                static_pie_message =
+                    Some("Linker does not support -static-pie command line option.");
+            } else if Regex::new(r"cannot (find|open) g?rcrt1\.o:").unwrap().is_match(&out) {
+                static_pie_message = Some("C library is missing static-PIE startup objects.");
+            }
+        }
+        if let Some(message) = static_pie_message {
+            info!("linker output: {:?}", out);
+            warn!("{message} Retrying with -static instead.");
             // Mirror `add_(pre,post)_link_objects` to replace CRT objects.
             let self_contained_crt_objects = self_contained_components.is_crt_objects_enabled();
             let opts = &sess.target;
@@ -1750,7 +1841,11 @@ fn add_sanitizer_libraries(
         && (sess.opts.unstable_opts.sanitizer_cfi_diag.unwrap_or(false)
             || sess.opts.unstable_opts.sanitizer_cfi_recover.unwrap_or(false))
     {
-        link_sanitizer_runtime(sess, flavor, linker, "ubsan");
+        if sess.is_sanitizer_cfi_minimal_runtime_enabled() {
+            link_sanitizer_runtime(sess, flavor, linker, "ubsan_minimal");
+        } else {
+            link_sanitizer_runtime(sess, flavor, linker, "ubsan");
+        }
     }
 }
 
@@ -1853,7 +1948,13 @@ pub fn linker_and_flavor(sess: &Session) -> (PathBuf, LinkerFlavor) {
                     }
                     LinkerFlavor::Msvc(..) => "link.exe",
                     LinkerFlavor::EmCc => {
-                        if cfg!(windows) {
+                        // Newer Emscripten releases have `emcc.exe` on Windows
+                        // rather than `emcc.bat`, which `emcc` finds.
+                        if cfg!(windows)
+                            && !env::var_os("PATH").is_some_and(|path| {
+                                env::split_paths(&path).any(|dir| dir.join("emcc.exe").is_file())
+                            })
+                        {
                             "emcc.bat"
                         } else {
                             "emcc"
@@ -2367,6 +2468,16 @@ fn add_post_link_objects(
 /// Add arbitrary "pre-link" args defined by the target spec or from command line.
 /// FIXME: Determine where exactly these args need to be inserted.
 fn add_pre_link_args(cmd: &mut dyn Linker, sess: &Session, flavor: LinkerFlavor) {
+    // Emit the CC flag for the A53 mitigation early, as later linker args can override it if
+    // required with `-mno-fix-cortex-a53-843419`
+    if sess.target.arch == Arch::AArch64
+        && !sess.target.is_like_darwin
+        && sess.target.os != Os::Windows
+        && matches!(flavor, LinkerFlavor::Gnu(Cc::Yes, ..))
+    {
+        cmd.cc_arg("-mfix-cortex-a53-843419");
+    }
+
     if let Some(args) = sess.target.pre_link_args.get(&flavor) {
         cmd.verbatim_args(args.iter().map(Deref::deref));
     }
@@ -2467,7 +2578,7 @@ fn add_post_link_args(cmd: &mut dyn Linker, sess: &Session, flavor: LinkerFlavor
 fn add_linked_symbol_object(
     cmd: &mut dyn Linker,
     sess: &Session,
-    tmpdir: &Path,
+    symbols_path: &Path,
     crate_type: CrateType,
     linked_symbols: &[(String, SymbolExportKind)],
     exported_symbols: &[SymbolExport],
@@ -2602,12 +2713,11 @@ fn add_linked_symbol_object(
         file.append_section_data(section, drectve.as_bytes(), 1);
     }
 
-    let path = tmpdir.join("symbols.o");
-    let result = std::fs::write(&path, file.write().unwrap());
-    if let Err(error) = result {
-        sess.dcx().emit_fatal(diagnostics::FailedToWrite { path, error });
-    }
-    cmd.add_object(&path);
+    fs::write(symbols_path, file.write().unwrap()).unwrap_or_else(|error| {
+        sess.dcx()
+            .emit_fatal(diagnostics::FailedToWrite { path: symbols_path.to_path_buf(), error })
+    });
+    cmd.add_object(symbols_path);
 }
 
 /// Add object files containing code from the current crate.
@@ -2647,7 +2757,7 @@ fn add_local_crate_metadata_objects(
     sess: &Session,
     archive_builder_builder: &dyn ArchiveBuilderBuilder,
     crate_type: CrateType,
-    tmpdir: &Path,
+    metadata_path: &Path,
     crate_info: &CrateInfo,
     metadata: &EncodedMetadata,
 ) {
@@ -2660,9 +2770,11 @@ fn add_local_crate_metadata_objects(
             &metadata,
             &crate_info.metadata_symbol,
         );
-        let obj = emit_wrapper_file(sess, &data, tmpdir, "rmeta.o");
-
-        cmd.add_object(&obj);
+        fs::write(metadata_path, data).unwrap_or_else(|error| {
+            sess.dcx()
+                .emit_fatal(diagnostics::FailedToWrite { path: metadata_path.to_path_buf(), error })
+        });
+        cmd.add_object(metadata_path);
     }
 }
 
@@ -2729,10 +2841,6 @@ fn add_rpath_args(
     }
 }
 
-fn strip_numeric_suffix<'a>(base: &'a str, suffix: impl AsRef<str>, fallback: &'a str) -> &'a str {
-    if suffix.as_ref().parse::<u32>().is_ok() { base } else { fallback }
-}
-
 fn undecorate_c_symbol<'a>(
     name: &'a str,
     sess: &Session,
@@ -2745,47 +2853,11 @@ fn undecorate_c_symbol<'a>(
             name.strip_prefix('_')
         }
         BinaryFormat::Coff => {
-            // MSVC C++ mangled names start with '?' and use a completely different
-            // decorating scheme that includes '@@' as structural delimiters.
-            // They must not be subjected to C calling-convention undecoration.
-            if name.starts_with('?') {
-                return Some(name);
+            // COFF undecoration is shared with `symbol_edit`'s binary-level matching.
+            match symbol_export::coff_machine_for_arch(&sess.target.arch) {
+                Some(machine) => Some(symbol_export::undecorate_coff_symbol(name, machine, kind)),
+                None => Some(name),
             }
-            Some(match sess.target.arch {
-                Arch::X86 => {
-                    // COFF 32-bit: strip calling-convention decorations.
-                    if let Some(rest) = name.strip_prefix('@') {
-                        // fastcall: @foo@N -> foo
-                        rest.rsplit_once('@')
-                            .map(|(base, suffix)| strip_numeric_suffix(base, suffix, name))
-                            .unwrap_or(name)
-                    } else if let Some(stripped) = name.strip_prefix('_') {
-                        if let Some((base, suffix)) = stripped.rsplit_once('@') {
-                            // stdcall: _foo@N -> foo
-                            strip_numeric_suffix(base, suffix, stripped)
-                        } else {
-                            // cdecl: _foo -> foo
-                            stripped
-                        }
-                    } else {
-                        // vectorcall: foo@@N -> foo
-                        name.rsplit_once("@@")
-                            .map(|(base, suffix)| strip_numeric_suffix(base, suffix, name))
-                            .unwrap_or(name)
-                    }
-                }
-                Arch::X86_64 => {
-                    // COFF 64-bit: vectorcall mangling (foo@@N -> foo) also applies on x86_64.
-                    name.rsplit_once("@@")
-                        .map(|(base, suffix)| strip_numeric_suffix(base, suffix, name))
-                        .unwrap_or(name)
-                }
-                Arch::Arm64EC if kind == SymbolExportKind::Text => {
-                    // Arm64EC: `#` prefix distinguishes ARM64EC text symbols from x64 thunks.
-                    name.strip_prefix('#').unwrap_or(name)
-                }
-                _ => name,
-            })
         }
         // ELF: no decoration
         _ => Some(name),
@@ -2885,6 +2957,8 @@ fn linker_with_args(
     rmeta_link_cache: &mut RmetaLinkCache,
     crate_type: CrateType,
     tmpdir: &Path,
+    metadata_object: &Path,
+    symbols_object: &Path,
     out_filename: &Path,
     compiled_modules: &CompiledModules,
     crate_info: &CrateInfo,
@@ -2945,7 +3019,7 @@ fn linker_with_args(
     add_linked_symbol_object(
         cmd,
         sess,
-        tmpdir,
+        symbols_object,
         crate_type,
         &crate_info.linked_symbols[&crate_type],
         &export_symbols,
@@ -2987,7 +3061,7 @@ fn linker_with_args(
         sess,
         archive_builder_builder,
         crate_type,
-        tmpdir,
+        metadata_object,
         crate_info,
         metadata,
     );
@@ -3013,6 +3087,19 @@ fn linker_with_args(
         tmpdir,
         link_output_kind,
     );
+
+    let offload_flags = &sess.opts.unstable_opts.offload;
+    if offload_flags.contains(&config::Offload::Host) {
+        if offload_flags.contains(&config::Offload::LibOffload) {
+            cmd.link_dylib_by_name("LLVMOffload", false, true);
+        } else {
+            cmd.link_dylib_by_name("omptarget", false, true);
+            cmd.link_dylib_by_name("omp", false, true);
+        }
+        cmd.link_args(["-z", "nostart-stop-gc"]);
+        cmd.link_arg("-rpath");
+        cmd.link_arg(std::path::absolute(&*sess.target_tlib_path.dir).unwrap());
+    }
 
     // Upstream rust crates and their non-dynamic native libraries.
     add_upstream_rust_crates(
@@ -3169,32 +3256,37 @@ fn linker_with_args(
 
     // Only LLD supports controlling parallelism at the moment.
     let mut tokens = Vec::new();
-    if let LinkerJobs::Explicit(limit) = sess.opts.jobs.linker
+    if let LinkerJobs::Explicit(mode) = sess.opts.jobs.linker
         && flavor.uses_lld()
     {
-        // Try obtaining as many jobserver tokens as possible (within the limit) to run parallel
-        // linking. One token is available implicitly since we are running on the main thread.
-        let client = jobserver::client();
+        let threads = if let JobsMode::Parallel(limit) = mode {
+            // Try obtaining as many jobserver tokens as possible (within the limit) to run parallel
+            // linking. One token is available implicitly since we are running on the main thread.
+            let client = jobserver::client();
 
-        let mut unsupported = false;
-        for _ in 0..limit.get() - 1 {
-            match client.try_acquire() {
-                Ok(Some(token)) => tokens.push(token),
-                Ok(None) => {}
-                Err(e) if e.kind() == io::ErrorKind::Unsupported => {
-                    assert!(tokens.is_empty());
-                    unsupported = true;
-                    break;
+            let mut unsupported = false;
+            for _ in 0..limit.get() - 1 {
+                match client.try_acquire() {
+                    Ok(Some(token)) => tokens.push(token),
+                    Ok(None) => {}
+                    Err(e) if e.kind() == io::ErrorKind::Unsupported => {
+                        assert!(tokens.is_empty());
+                        unsupported = true;
+                        break;
+                    }
+                    Err(e) => bug!("IO error when acquiring jobserver token: {e}"),
                 }
-                Err(e) => bug!("IO error when acquiring jobserver token: {e}"),
             }
-        }
+
+            // Error on the side of oversubscription if non-blocking token acquiring is unsupported.
+            // Linking is typically the last step in a multi-crate project build,
+            // so the resources should usually be free.
+            if unsupported { limit.get() } else { 1 + tokens.len() }
+        } else {
+            1
+        };
 
         let prefix = if sess.target.is_like_windows { "/threads:" } else { "--threads=" };
-        // Error on the side of oversubscription if non-blocking token acquiring is unsupported.
-        // Linking is typically the last step in a multi-crate project build,
-        // so the resources should usually be free.
-        let threads = if unsupported { limit.get() } else { 1 + tokens.len() };
         cmd.link_arg(format!("{prefix}{threads}"));
     }
 
@@ -3249,8 +3341,11 @@ fn add_order_independent_options(
             "--target-cpu",
             &crate_info.target_cpu,
         ]);
-        if crate_info.target_features.len() > 0 {
-            cmd.link_arg(&format!("--target-feature={}", &crate_info.target_features.join(",")));
+        if crate_info.backend_target_features.len() > 0 {
+            cmd.link_arg(&format!(
+                "--target-feature={}",
+                &crate_info.backend_target_features.join(",")
+            ));
         }
     } else if flavor == LinkerFlavor::Bpf {
         cmd.link_args(&["--cpu", &crate_info.target_cpu]);
@@ -4114,7 +4209,7 @@ fn add_lld_args(
     // `lld` as the linker.
     //
     // Note that wasm targets skip this step since the only option there anyway
-    // is to use LLD but the `wasm32-wasip2` target relies on a wrapper around
+    // is to use LLD but component-producing targets rely on a wrapper around
     // this, `wasm-component-ld`, which is overridden if this option is passed.
     if !sess.target.is_like_wasm {
         cmd.cc_arg("-fuse-ld=lld");

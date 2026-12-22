@@ -1,16 +1,16 @@
 pub fn f( //~ NOTE function defined here
     /// Comment
-    //~^ ERROR documentation comments cannot be applied to function parameters
-    //~| NOTE doc comments are not allowed here
+    //~^ ERROR unused doc comment
+    //~| NOTE rustdoc does not generate documentation for function params
     id: u8,
     /// Other
-    //~^ ERROR documentation comments cannot be applied to function parameters
-    //~| NOTE doc comments are not allowed here
+    //~^ ERROR unused doc comment
+    //~| NOTE rustdoc does not generate documentation for function params
     a: u8,
 ) {}
 
 fn bar(id: #[allow(dead_code)] i32) {}
-//~^ ERROR attributes cannot be applied to a function parameter's type
+//~^ ERROR attributes cannot be applied to types
 //~| NOTE attributes are not allowed here
 //~| NOTE function defined here
 

@@ -3,6 +3,8 @@
 // Run-time:
 //   status: 0
 
+#![feature(asm_goto_with_outputs)]
+
 #[cfg(target_arch = "x86_64")]
 use std::arch::{asm, global_asm};
 
@@ -30,6 +32,87 @@ pub unsafe fn mem_cpy(dst: *mut u8, src: *const u8, len: usize) {
         inout("rcx") len => _,
         options(preserves_flags, nostack)
     );
+}
+
+#[cfg(target_arch = "x86_64")]
+#[unsafe(no_mangle)]
+pub fn asm_goto_test(mut a: i16) -> i16 {
+    unsafe {
+        std::arch::asm!(
+            "jmp {op}",
+            inout("eax") a,
+            op = label { a = 7; },
+            options(nostack,nomem)
+        );
+        a
+    }
+}
+
+// The label block reads the asm output: a backend that stores outputs only in the fallthrough
+// block returns an uninitialized value.
+#[cfg(target_arch = "x86_64")]
+#[inline(never)]
+fn asm_goto_output_in_label() -> usize {
+    unsafe {
+        let out: usize;
+        asm!(
+            "lea {}, [{} + 1]",
+            "jmp {}",
+            out(reg) out,
+            in(reg) 0x12345678usize,
+            label {
+                return out;
+            }
+        );
+        0
+    }
+}
+
+// With `noreturn`, the asm goto has no reachable fallthrough block to store the output in.
+#[cfg(target_arch = "x86_64")]
+#[inline(never)]
+fn asm_goto_output_noreturn() -> usize {
+    unsafe {
+        let out: usize;
+        asm!(
+            "lea {}, [{} + 1]",
+            "jmp {}",
+            out(reg) out,
+            in(reg) 0x87654321usize,
+            label {
+                return out;
+            },
+            options(noreturn)
+        );
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(never)]
+fn overwritten_input_gpr(x: u64) -> u64 {
+    let one: u64;
+    unsafe {
+        asm!("mov rdi, 0", "mov {0}, 1", out(reg) one, in("rdi") x, lateout("rdi") _);
+    }
+    one + x
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(never)]
+fn overwritten_input_xmm(x: f64) -> f64 {
+    let one: f64;
+    unsafe {
+        asm!(
+            "xorpd xmm0, xmm0",
+            "mov {tmp}, 0x3ff0000000000000",
+            "movq {0}, {tmp}",
+            out(xmm_reg) one,
+            tmp = out(reg) _,
+            in("xmm0") x,
+            lateout("xmm0") _,
+        );
+    }
+    one + x
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -95,6 +178,22 @@ fn asm() {
         );
     }
     assert_eq!(x, 84);
+
+    // Explicit XMM registers need a floating-point constraint even for scalar operands.
+    let mut sum = 20.0f64;
+    let copy: f64;
+    unsafe {
+        asm!(
+            "addsd xmm0, xmm1",
+            "movapd xmm2, xmm0",
+            inout("xmm0") sum,
+            in("xmm1") 22.0f64,
+            lateout("xmm1") _,
+            out("xmm2") copy,
+        );
+    }
+    assert_eq!(sum, 42.0);
+    assert_eq!(copy, 42.0);
 
     // check a mix of
     // in("reg")
@@ -167,6 +266,21 @@ fn asm() {
     }
     assert_eq!(x, 42);
 
+    // check sym static used twice in the same template
+    let x: u64;
+    let y: u64;
+    unsafe {
+        asm!(
+            "mov {1}, qword ptr [rip + {0}]",
+            "mov {2}, qword ptr [rip + {0}]",
+            sym FOO,
+            lateout(reg) x,
+            lateout(reg) y,
+        );
+    }
+    assert_eq!(x, 42);
+    assert_eq!(y, 42);
+
     assert_eq!(unsafe { add_asm(40, 2) }, 42);
 
     let array1 = [1u8, 2, 3];
@@ -189,6 +303,18 @@ fn asm() {
         );
     }
     assert_eq!((x, y), (8, 8));
+
+    // A discarded lateout can overwrite the input register while x is still live.
+    assert_eq!(overwritten_input_gpr(std::hint::black_box(41)), 42);
+    assert_eq!(overwritten_input_xmm(std::hint::black_box(41.0)), 42.0);
+
+    // Regression test for <https://github.com/rust-lang/rustc_codegen_gcc/issues/792>
+    // typed pointer inputs to explicit registers need a cast.
+    let mut x = 123_i32;
+    unsafe {
+        asm!("", in("rdi") &mut x, options(nostack, preserves_flags));
+    }
+    assert_eq!(x, 123);
 
     // sysv64 is the default calling convention on unix systems. The rdi register is
     // used to pass arguments in the sysv64 calling convention, so this register will be clobbered
@@ -227,6 +353,26 @@ fn asm() {
             out("r15b") _,
         );
     }
+
+    // Make sure the input value from inout is assigned to the input value
+    unsafe {
+        // Use a very distinctive value unlikely to live in any register.
+        let input: u64 = 0x1234567890ABCDEF;
+        let mut output: u64;
+
+        asm!(
+            "push {1}",
+            "pop   {0}",
+            out(reg) output,
+            inout(reg) input => _,
+        );
+
+        assert_eq!(output, 0x1234567890ABCDEF);
+    }
+
+    asm_goto_test(0);
+    assert_eq!(asm_goto_output_in_label(), 0x12345679);
+    assert_eq!(asm_goto_output_noreturn(), 0x87654322);
 }
 
 #[cfg(not(target_arch = "x86_64"))]

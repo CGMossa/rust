@@ -87,6 +87,8 @@ pub fn on_all_children_bits<'tcx, F>(
     on_all_children_bits(move_data, move_path_index, &mut each_child);
 }
 
+/// Calls `callback` for each child move path of the function's arguments. Note the move paths'
+/// `DropFlagState` argument to the callback will always be `DropFlagState::Present`.
 pub fn drop_flag_effects_for_function_entry<'tcx, F>(
     body: &Body<'tcx>,
     move_data: &MoveData<'tcx>,
@@ -141,16 +143,8 @@ where
     for ii in &move_data.init_loc_map[loc] {
         let init = move_data.inits[*ii];
         match init.kind {
-            InitKind::Deep => {
-                let path = init.path;
-
-                on_all_children_bits(move_data, path, &mut callback)
-            }
-            InitKind::Shallow => {
-                let mpi = init.path;
-                callback(mpi);
-            }
-            InitKind::NonPanicPathOnly => (),
+            InitKind::Unconditional => on_all_children_bits(move_data, init.path, &mut callback),
+            InitKind::OnReturn => (),
         }
     }
 }

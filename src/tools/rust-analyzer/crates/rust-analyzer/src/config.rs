@@ -259,7 +259,7 @@ config_data! {
         inlayHints_genericParameterHints_type_enable: bool = false,
 
         /// Show implicit drop hints.
-        inlayHints_implicitDrops_enable: bool = false,
+        inlayHints_implicitDrops_enable: ImplicitDropDef = ImplicitDropDef::Never,
 
         /// Show inlay hints for the implied type parameter `Sized` bound.
         inlayHints_implicitSizedBoundHints_enable: bool = false,
@@ -623,10 +623,6 @@ config_data! {
         /// Prefer to use `Self` over the type name when inserting a type (e.g. in "fill match arms" assist).
         assist_preferSelf: bool = false,
 
-        /// Enable borrow checking for term search code assists. If set to false, also there will be
-        /// more suggestions, but some of them may not borrow-check.
-        assist_termSearch_borrowcheck: bool = true,
-
         /// Term search fuel in "units of work" for assists (Defaults to 1800).
         assist_termSearch_fuel: usize = 1800,
 
@@ -643,6 +639,9 @@ config_data! {
         /// Show method calls and field accesses completions with `await` prefixed to them when
         /// completing on a future.
         completion_autoAwait_enable: bool = true,
+
+        /// Complete traits with `dyn` prefixed to them when completing in a type position.
+        completion_autoDyn_enable: bool = true,
 
         /// Show method call completions with `iter()` or `into_iter()` prefixed to them when
         /// completing on a type that has them.
@@ -715,6 +714,9 @@ config_data! {
 
         /// Term search fuel in "units of work" for autocompletion (Defaults to 1000).
         completion_termSearch_fuel: usize = 1000,
+
+        /// Complete turbofish (`::<>`) at the call site (if needed).
+        completion_turbofish_enable: bool = true,
 
         /// List of rust-analyzer diagnostics to disable.
         diagnostics_disabled: FxHashSet<String> = FxHashSet::default(),
@@ -1868,7 +1870,6 @@ impl Config {
             prefer_prelude: self.imports_preferPrelude(source_root).to_owned(),
             prefer_absolute: self.imports_prefixExternPrelude(source_root).to_owned(),
             term_search_fuel: self.assist_termSearch_fuel(source_root).to_owned() as u64,
-            term_search_borrowck: self.assist_termSearch_borrowcheck(source_root).to_owned(),
             code_action_grouping: self.code_action_group(),
             expr_fill_default: match self.assist_expressionFillDefault(source_root) {
                 ExprFillDefaultDef::Todo => ExprFillDefaultMode::Todo,
@@ -1913,6 +1914,7 @@ impl Config {
             enable_self_on_the_fly: self.completion_autoself_enable(source_root).to_owned(),
             enable_auto_iter: *self.completion_autoIter_enable(source_root),
             enable_auto_await: *self.completion_autoAwait_enable(source_root),
+            enable_auto_dyn: *self.completion_autoDyn_enable(source_root),
             enable_private_editable: self.completion_privateEditable_enable(source_root).to_owned(),
             full_function_signatures: self
                 .completion_fullFunctionSignatures_enable(source_root)
@@ -1933,6 +1935,7 @@ impl Config {
             limit: self.completion_limit(source_root).to_owned(),
             enable_term_search: self.completion_termSearch_enable(source_root).to_owned(),
             term_search_fuel: self.completion_termSearch_fuel(source_root).to_owned() as u64,
+            enable_turbofish: self.completion_turbofish_enable(source_root).to_owned(),
             fields_to_resolve: if self.client_is_neovim() {
                 CompletionFieldsToResolve::empty()
             } else {
@@ -1998,7 +2001,6 @@ impl Config {
             prefer_absolute: self.imports_prefixExternPrelude(source_root).to_owned(),
             style_lints: self.diagnostics_styleLints_enable(source_root).to_owned(),
             term_search_fuel: self.assist_termSearch_fuel(source_root).to_owned() as u64,
-            term_search_borrowck: self.assist_termSearch_borrowcheck(source_root).to_owned(),
             show_rename_conflicts: *self.rename_showConflicts(source_root),
         }
     }
@@ -2170,7 +2172,11 @@ impl Config {
             fields_to_resolve: InlayFieldsToResolve::from_client_capabilities(
                 &client_capability_fields,
             ),
-            implicit_drop_hints: self.inlayHints_implicitDrops_enable().to_owned(),
+            implicit_drop_hints: match self.inlayHints_implicitDrops_enable() {
+                ImplicitDropDef::Always => ide::ImplicitDropHints::Always,
+                ImplicitDropDef::WithDropGlue => ide::ImplicitDropHints::WithDropGlue,
+                ImplicitDropDef::Never => ide::ImplicitDropHints::Never,
+            },
             implied_dyn_trait_hints: self.inlayHints_impliedDynTraitHints_enable().to_owned(),
             range_exclusive_hints: self.inlayHints_rangeExclusiveHints_enable().to_owned(),
             ra_fixture: self.ra_fixture(minicore),
@@ -2288,7 +2294,7 @@ impl Config {
         };
 
         projects
-            .iter()
+            .into_iter()
             .filter_map(|linked_project| match linked_project {
                 ManifestOrProjectJson::Manifest(it) => {
                     let path = self.root_path.join(it);
@@ -2300,10 +2306,10 @@ impl Config {
                 ManifestOrProjectJson::DiscoveredProjectJson { data, buildfile } => {
                     let root_path = buildfile.parent().expect("Unable to get parent of buildfile");
 
-                    Some(ProjectJson::new(None, root_path, data.clone()).into())
+                    Some(ProjectJson::new(None, root_path, data).into())
                 }
                 ManifestOrProjectJson::ProjectJson(it) => {
-                    Some(ProjectJson::new(None, &self.root_path, it.clone()).into())
+                    Some(ProjectJson::new(None, &self.root_path, it).into())
                 }
             })
             .collect()
@@ -3124,6 +3130,18 @@ enum LifetimeElisionDef {
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(rename_all = "snake_case")]
+enum ImplicitDropDef {
+    WithDropGlue,
+    #[serde(with = "true_or_always")]
+    #[serde(untagged)]
+    Always,
+    #[serde(with = "false_or_never")]
+    #[serde(untagged)]
+    Never,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(rename_all = "snake_case")]
 enum ClosureReturnTypeHintsDef {
     WithBlock,
     #[serde(with = "true_or_always")]
@@ -3890,6 +3908,19 @@ fn field_props(field: &str, ty: &str, doc: &[&str], default: &str) -> serde_json
                 "Only show lifetime elision hints if a return type is involved."
             ]
         },
+        "ImplicitDropDef" => set! {
+            "type":"string",
+            "enum": [
+                "always",
+                "never",
+                "with_drop_glue"
+            ],
+            "enumDescriptions": [
+                "Always show drop hints.",
+                "Never show drop hints.",
+                "Only show drop hints for values with drop glue."
+            ]
+        },
         "ClosureReturnTypeHintsDef" => set! {
             "type": "string",
             "enum": [
@@ -4034,7 +4065,9 @@ fn field_props(field: &str, ty: &str, doc: &[&str], default: &str) -> serde_json
             "enum": ["per_workspace", "once"],
             "enumDescriptions": [
                 "The command will be executed for each Rust workspace with the workspace as the working directory.",
-                "The command will be executed once with the opened project as the working directory."
+                "The command will be executed once with the opened project as the working directory.\
+                \n\n**Warning:** This can cause errors when the Cargo configuration of the opened workspaces is different \
+                or even only different than the default. Enabling this is not recommended."
             ],
         },
         "Option<CheckOnSaveTargets>" => set! {

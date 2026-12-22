@@ -4,6 +4,7 @@
 //! or remove the test.
 
 //@only-target: linux # We only support tokio on Linux
+//@run-native
 
 use std::fs::File;
 use std::io::{ErrorKind, Read, Write};
@@ -91,8 +92,8 @@ fn main() {
 
 async fn the_test() {
     let (a, b) = socketpair();
-    let afd_a = Arc::new(AsyncFd::new(a).unwrap());
-    let afd_b = Arc::new(AsyncFd::new(b).unwrap());
+    let afd_a = Arc::new(unsafe { AsyncFd::register(a) }.unwrap());
+    let afd_b = Arc::new(unsafe { AsyncFd::register(b) }.unwrap());
 
     // Fill up the write side of A
     let mut bytes = 0;

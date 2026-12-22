@@ -1,5 +1,6 @@
 use bitflags::bitflags;
 use rustc_abi::{BackendRepr, TyAbiInterface};
+use rustc_span::sym;
 use rustc_target::callconv::ArgAbi;
 
 use crate::ty::{self, PseudoCanonicalInput, Ty, TyCtxt, TypingEnv};
@@ -75,6 +76,25 @@ impl OffloadMetadata {
     where
         Ty<'tcx>: TyAbiInterface<'tcx, C>,
     {
+        if let Some(elem_ty) = region_element_ty(tcx, ty) {
+            let ptr = OffloadMetadata::from_ty(tcx, Ty::new_slice(tcx, elem_ty));
+            let len = OffloadMetadata::from_ty(tcx, tcx.types.usize);
+            // `Region` is a `{ ptr, len }` pair, but field order is not guaranteed.
+            return arg_abi
+                .layout
+                .fields
+                .index_by_increasing_offset()
+                .filter(|&i| arg_abi.layout.field(cx, i).size.bytes() != 0)
+                .map(|i| {
+                    if arg_abi.layout.field(cx, i).ty == tcx.types.usize {
+                        (len, tcx.types.usize)
+                    } else {
+                        (ptr, Ty::new_mut_ptr(tcx, elem_ty))
+                    }
+                })
+                .collect();
+        }
+
         match arg_abi.layout.backend_repr {
             BackendRepr::ScalarPair { a: _, b: _, b_offset: _ } => (0..2)
                 .map(|i| {
@@ -87,25 +107,33 @@ impl OffloadMetadata {
     }
 }
 
+pub fn is_region_ty<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
+    matches!(
+        ty.kind(),
+        ty::Adt(def, _) if Some(def.did()) == tcx.get_diagnostic_item(sym::offload_region)
+    )
+}
+
+fn region_element_ty<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
+    if is_region_ty(tcx, ty) {
+        let ty::Adt(_, args) = ty.kind() else { unreachable!() };
+        Some(args.type_at(1))
+    } else {
+        None
+    }
+}
+
 // FIXME(Sa4dUs): implement a solid logic to determine the payload size
 fn get_payload_size<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> OffloadSize {
+    let typing_env = TypingEnv::fully_monomorphized();
     match ty.kind() {
         ty::Slice(elem_ty) => {
-            let layout = tcx.layout_of(PseudoCanonicalInput {
-                typing_env: TypingEnv::fully_monomorphized(),
-                value: *elem_ty,
-            });
+            let layout = tcx.layout_of(PseudoCanonicalInput { typing_env, value: elem_ty });
             OffloadSize::Slice { element_size: layout.unwrap().size.bytes() }
         }
-        ty::RawPtr(inner, _) | ty::Ref(_, inner, _) => get_payload_size(tcx, *inner),
+        ty::RawPtr(inner, _) | ty::Ref(_, inner, _) => get_payload_size(tcx, inner),
         _ => OffloadSize::Static(
-            tcx.layout_of(PseudoCanonicalInput {
-                typing_env: TypingEnv::fully_monomorphized(),
-                value: ty,
-            })
-            .unwrap()
-            .size
-            .bytes(),
+            tcx.layout_of(PseudoCanonicalInput { typing_env, value: ty }).unwrap().size.bytes(),
         ),
     }
 }
@@ -149,6 +177,9 @@ impl MappingFlags {
                     .span_err(rustc_span::DUMMY_SP, format!("type `{ty:?}` cannot be offloaded"));
                 MappingFlags::empty()
             }
+
+            // FIXME(scrabsha)
+            ty::View(..) => unimplemented!(),
         }
     }
 }

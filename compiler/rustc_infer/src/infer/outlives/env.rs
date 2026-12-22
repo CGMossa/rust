@@ -1,6 +1,7 @@
 use rustc_data_structures::fx::{FxHashSet, FxIndexSet};
 use rustc_data_structures::transitive_relation::TransitiveRelationBuilder;
-use rustc_middle::{bug, ty};
+use rustc_middle::ty;
+use rustc_span::bug;
 use tracing::debug;
 
 use super::explicit_outlives_bounds;
@@ -18,7 +19,7 @@ use crate::traits::query::OutlivesBound;
 ///
 /// Other code at present does not typically take a
 /// `&OutlivesEnvironment`, but rather takes some of its fields (e.g.,
-/// `process_registered_region_obligations` wants the
+/// `process_registered_type_outlives_constraints` wants the
 /// region-bound-pairs). There is no mistaking it: the current setup
 /// of tracking region information is quite scattered! The
 /// `OutlivesEnvironment`, for example, needs to sometimes be combined

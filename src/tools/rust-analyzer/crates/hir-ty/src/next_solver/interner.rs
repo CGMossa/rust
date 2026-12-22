@@ -12,8 +12,8 @@ pub use tls_db::{attach_db, attach_db_allow_change, with_attached_db};
 
 use base_db::Crate;
 use hir_def::{
-    AdtId, CallableDefId, EnumId, HasModule, ItemContainerId, StructId, TraitId, TypeAliasId,
-    UnionId, VariantId,
+    AdtId, CallableDefId, EnumId, GenericDefId, GenericParamId, HasModule, ItemContainerId,
+    StructId, UnionId, VariantId,
     attrs::AttrFlags,
     expr_store::{ExpressionStore, StoreVisitor},
     hir::{ClosureKind as HirClosureKind, CoroutineKind as HirCoroutineKind, ExprId, PatId},
@@ -24,18 +24,20 @@ use hir_def::{
     },
 };
 use rustc_abi::ExternAbi;
-use rustc_hash::FxHashSet;
 use rustc_index::bit_set::DenseBitSet;
 use rustc_type_ir::{
     AliasTy, BoundVar, CoroutineWitnessTypes, DebruijnIndex, EarlyBinder, FlagComputation, Flags,
     FnSigKind, GenericArgKind, GenericTypeVisitable, ImplPolarity, InferTy, Interner, TraitRef,
-    TypeFlags, TypeVisitableExt, Upcast, Variance, VisitorResult,
-    elaborate::elaborate,
+    TypeFlags, TypeVisitableExt, Variance, VisitorResult,
     error::TypeError,
     fast_reject,
-    inherent::{self, Const as _, GenericsOf, IntoKind, SliceLike as _, Span as _, Ty as _},
+    inherent::{
+        self, Const as _, GenericArgs as _, GenericsOf, IntoKind, SliceLike as _, Span as _,
+        Ty as _,
+    },
     lang_items::{SolverAdtLangItem, SolverProjectionLangItem, SolverTraitLangItem},
     solve::{AdtDestructorKind, SizedTraitKind},
+    try_visit,
 };
 
 use crate::{
@@ -51,10 +53,9 @@ use crate::{
         ImplOrTraitAssocTyId, InherentAssocConstId, InherentAssocTermId, InherentAssocTyId,
         LateParamRegion, OpaqueTyIdWrapper, OpaqueTypeKey, RegionAssumptions, ScalarInt,
         SimplifiedType, SolverContext, SolverDefIds, TermId, TraitAssocConstId, TraitAssocTermId,
-        TraitAssocTyId, TraitIdWrapper, TypeAliasIdWrapper, UnevaluatedConst, Unnormalized,
-        util::{explicit_item_bounds, explicit_item_self_bounds},
+        TraitAssocTyId, TraitIdWrapper, TypeAliasIdWrapper, UnevaluatedConst, UnevaluatedConstKind,
+        util::{ItemBounds, impl_super_outlives},
     },
-    ret,
 };
 
 use super::{
@@ -90,18 +91,30 @@ macro_rules! interned_slice {
 
         impl<'db> $name<'db> {
             #[inline]
-            pub fn empty(interner: DbInterner<'db>) -> Self {
-                interner.default_types().empty.$default_types_field
+            pub fn empty() -> Self {
+                $crate::next_solver::default_types().empty.$default_types_field
             }
 
             #[inline]
             pub fn new_from_slice(slice: &[$ty_db]) -> Self {
+                if slice.is_empty() {
+                    // Common case: avoid looking up the empty slice.
+                    Self::empty()
+                } else {
+                    Self::new_from_slice_no_empty_check(slice)
+                }
+            }
+
+            /// Same as [`Self::new_from_slice()`] but won't use the global empty slice `slice.is_empty()`, because someone
+            /// needs to intern the global slice as well.
+            #[inline]
+            pub(crate) fn new_from_slice_no_empty_check(slice: &[$ty_db]) -> Self {
                 let slice = unsafe { ::std::mem::transmute::<&[$ty_db], &[$ty_static]>(slice) };
                 Self { interned: ::intern::InternedSlice::from_header_and_slice((), slice) }
             }
 
             #[inline]
-            pub fn new_from_iter<I, T>(_interner: DbInterner<'db>, args: I) -> T::Output
+            pub fn new_from_iter<I, T>(args: I) -> T::Output
             where
                 I: IntoIterator<Item = T>,
                 T: ::rustc_type_ir::CollectAndApply<$ty_db, Self>,
@@ -168,12 +181,13 @@ macro_rules! interned_slice {
         impl<'db> Default for $name<'db> {
             #[inline]
             fn default() -> Self {
-                $name::empty(DbInterner::conjure())
+                $name::empty()
             }
         }
 
 
-        impl<'db, V: $crate::next_solver::interner::WorldExposer>
+        // SAFETY: manual impl is required in order to handle interned type
+        unsafe impl<'db, V: $crate::next_solver::interner::WorldExposer>
             rustc_type_ir::GenericTypeVisitable<V> for $name<'db>
         {
             #[inline]
@@ -211,12 +225,7 @@ macro_rules! impl_stored_interned_slice {
         }
 
         // SAFETY: It is safe to store this type in queries (but not `$name`).
-        unsafe impl salsa::Update for $stored_name {
-            unsafe fn maybe_update(old_pointer: *mut Self, new_value: Self) -> bool {
-                // SAFETY: Comparing by (pointer) equality is safe.
-                unsafe { salsa::update_fallback(old_pointer, new_value) }
-            }
-        }
+        unsafe impl salsa::SalsaValue for $stored_name {}
 
         impl std::fmt::Debug for $stored_name {
             fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -252,13 +261,13 @@ macro_rules! impl_foldable_for_interned_slice {
                 self,
                 folder: &mut F,
             ) -> Result<Self, F::Error> {
-                Self::new_from_iter(folder.cx(), self.iter().map(|it| it.try_fold_with(folder)))
+                Self::new_from_iter(self.iter().map(|it| it.try_fold_with(folder)))
             }
             fn fold_with<F: rustc_type_ir::TypeFolder<DbInterner<'db>>>(
                 self,
                 folder: &mut F,
             ) -> Self {
-                Self::new_from_iter(folder.cx(), self.iter().map(|it| it.fold_with(folder)))
+                Self::new_from_iter(self.iter().map(|it| it.fold_with(folder)))
             }
         }
     };
@@ -296,7 +305,7 @@ pub(crate) use impl_foldable_for_stored_type;
 
 macro_rules! impl_stored_interned {
     ( $storage:ident, $name:ident, $stored_name:ident $(,)? ) => {
-        #[derive(Clone, PartialEq, Eq, Hash)]
+        #[derive(Clone, PartialEq, Eq, Hash, ::salsa::SalsaValue)]
         pub struct $stored_name {
             interned: ::intern::Interned<$storage>,
         }
@@ -311,12 +320,6 @@ macro_rules! impl_stored_interned {
             pub fn as_ref<'a, 'db>(&'a self) -> $name<'db> {
                 let it = $name { interned: self.interned.as_ref() };
                 unsafe { std::mem::transmute::<$name<'a>, $name<'db>>(it) }
-            }
-        }
-
-        unsafe impl salsa::Update for $stored_name {
-            unsafe fn maybe_update(old_pointer: *mut Self, new_value: Self) -> bool {
-                unsafe { salsa::update_fallback(old_pointer, new_value) }
             }
         }
 
@@ -351,7 +354,7 @@ pub trait WorldExposer {
 
 #[derive(Debug, Copy, Clone)]
 pub struct DbInterner<'db> {
-    pub(crate) db: &'db dyn HirDatabase,
+    pub db: &'db dyn HirDatabase,
     krate: Option<Crate>,
     lang_items: Option<&'db LangItems>,
 }
@@ -361,17 +364,6 @@ unsafe impl Send for DbInterner<'_> {}
 unsafe impl Sync for DbInterner<'_> {}
 
 impl<'db> DbInterner<'db> {
-    // FIXME(next-solver): remove this method
-    #[doc(hidden)]
-    pub fn conjure() -> DbInterner<'db> {
-        // Here we can not reinit the cache since we do that when we attach the db.
-        crate::with_attached_db(|db| DbInterner {
-            db: unsafe { std::mem::transmute::<&dyn HirDatabase, &'db dyn HirDatabase>(db) },
-            krate: None,
-            lang_items: None,
-        })
-    }
-
     /// Creates a new interner without an active crate. Good only for interning things, not for trait solving etc..
     /// As a rule of thumb, when you create an `InferCtxt`, you need to provide the crate (and the block).
     ///
@@ -410,7 +402,7 @@ impl<'db> DbInterner<'db> {
 
     #[inline]
     pub fn default_types(&self) -> &'db crate::next_solver::DefaultAny<'db> {
-        crate::next_solver::default_types(self.db)
+        crate::next_solver::default_types()
     }
 
     #[inline]
@@ -435,6 +427,15 @@ interned_slice!(
 );
 
 pub type BoundVariableKind<'db> = rustc_type_ir::BoundVariableKind<DbInterner<'db>>;
+
+impl<'db> rustc_type_ir::inherent::BoundVarKinds<DbInterner<'db>> for BoundVarKinds<'db> {
+    fn from_vars(
+        _cx: DbInterner<'db>,
+        iter: impl IntoIterator<Item = BoundVariableKind<'db>>,
+    ) -> Self {
+        Self::new_from_iter(iter)
+    }
+}
 
 interned_slice!(
     CanonicalVarsStorage,
@@ -657,7 +658,7 @@ impl<'db> inherent::AdtDef<DbInterner<'db>> for AdtDef {
     }
 
     fn destructor(self, interner: DbInterner<'db>) -> Option<AdtDestructorKind> {
-        crate::drop::destructor(interner.db, self.def_id()).map(|_| AdtDestructorKind::NotConst)
+        interner.db.destructor(self.def_id()).map(|_| AdtDestructorKind::NotConst)
     }
 
     fn field_representing_type_info(
@@ -816,7 +817,8 @@ impl<'db> rustc_type_ir::TypeVisitable<DbInterner<'db>> for Pattern<'db> {
     }
 }
 
-impl<'db, V: WorldExposer> rustc_type_ir::GenericTypeVisitable<V> for Pattern<'db> {
+// SAFETY: manual impl is required in order to handle interned type
+unsafe impl<'db, V: WorldExposer> rustc_type_ir::GenericTypeVisitable<V> for Pattern<'db> {
     fn generic_visit_with(&self, visitor: &mut V) {
         if visitor.on_interned(self.interned).is_continue() {
             self.kind().generic_visit_with(visitor);
@@ -858,7 +860,6 @@ impl<'db> rustc_type_ir::relate::Relate<DbInterner<'db>> for Pattern<'db> {
                     return Err(TypeError::Mismatch);
                 }
                 let pats = PatList::new_from_iter(
-                    relation.cx(),
                     std::iter::zip(a.iter(), b.iter()).map(|(a, b)| relation.relate(a, b)),
                 )?;
                 Ok(Pattern::new(tcx, PatternKind::Or(pats)))
@@ -873,40 +874,6 @@ impl<'db> rustc_type_ir::relate::Relate<DbInterner<'db>> for Pattern<'db> {
 
 interned_slice!(PatListStorage, PatList, StoredPatList, pat_list, Pattern<'db>, Pattern<'static>);
 impl_foldable_for_interned_slice!(PatList);
-
-macro_rules! as_lang_item {
-    (
-        $solver_enum:ident, $self:ident, $def_id:expr, $id_ty:ty;
-
-        $( $variant:ident ),* $(,)?
-    ) => {{
-        let lang_items = $self.lang_items();
-        // Ensure exhaustiveness.
-        if let Some(it) = None::<$solver_enum> {
-            match it {
-                $( $solver_enum::$variant => {} )*
-            }
-        }
-        match $def_id {
-            $( def_id if let Some(it) = lang_items.$variant && <$id_ty>::from(it) == def_id => Some($solver_enum::$variant), )*
-            _ => None
-        }
-    }};
-}
-
-macro_rules! is_lang_item {
-    (
-        $solver_enum:ident, $self:ident, $def_id:expr, $expected_variant:ident;
-
-        $( $variant:ident ),* $(,)?
-    ) => {{
-        let lang_items = $self.lang_items();
-        let def_id = $def_id;
-        match $expected_variant {
-            $( $solver_enum::$variant => lang_items.$variant.is_some_and(|it| it == def_id), )*
-        }
-    }};
-}
 
 impl<'db> Interner for DbInterner<'db> {
     type DefId = SolverDefId<'db>;
@@ -1025,7 +992,7 @@ impl<'db> Interner for DbInterner<'db> {
         I: Iterator<Item = T>,
         T: rustc_type_ir::CollectAndApply<Self::GenericArg, Self::GenericArgs>,
     {
-        GenericArgs::new_from_iter(self, args)
+        GenericArgs::new_from_iter(args)
     }
 
     type UnsizingParams = UnsizingParams;
@@ -1064,7 +1031,8 @@ impl<'db> Interner for DbInterner<'db> {
     }
 
     fn assert_evaluation_is_concurrent(&self) {
-        panic!("evaluation shouldn't be concurrent yet")
+        // Turns out, the assumption for this function isn't perfect.
+        // See https://github.com/rust-lang/trait-system-refactor-initiative/issues/234
     }
 
     fn expand_abstract_consts<T: rustc_type_ir::TypeFoldable<Self>>(self, _: T) -> T {
@@ -1086,7 +1054,6 @@ impl<'db> Interner for DbInterner<'db> {
                 // We compute them based on the only `Ty` level info in rustc,
                 // move `variances_of_opaque` into `rustc_next_trait_solver` for reuse.
                 return VariancesOf::new_from_iter(
-                    self,
                     (0..self.generics_of(def_id).count()).map(|_| Variance::Invariant),
                 );
             }
@@ -1103,7 +1070,7 @@ impl<'db> Interner for DbInterner<'db> {
             | SolverDefId::InternedCoroutineId(_)
             | SolverDefId::InternedCoroutineClosureId(_)
             | SolverDefId::AnonConstId(_) => {
-                return VariancesOf::empty(self);
+                return VariancesOf::empty();
             }
         };
         self.db.variances_of(generic_def)
@@ -1152,16 +1119,22 @@ impl<'db> Interner for DbInterner<'db> {
                 }
                 _ => AliasTermKind::FreeTy { def_id: type_alias.into() },
             },
-            // rustc creates an `AnonConst` for consts, and evaluates them with CTFE (normalizing projections
-            // via selection, similar to ours `find_matching_impl()`, and not with the trait solver), so mimic it.
-            SolverDefId::ConstId(def_id) => {
-                AliasTermKind::UnevaluatedConst { def_id: GeneralConstIdWrapper(def_id.into()) }
-            }
+            SolverDefId::ConstId(def_id) => match def_id.loc(self.db).container {
+                ItemContainerId::ImplId(impl_)
+                    if ImplSignature::of(self.db, impl_).target_trait.is_none() =>
+                {
+                    AliasTermKind::InherentConst { def_id: def_id.into() }
+                }
+                ItemContainerId::TraitId(_) | ItemContainerId::ImplId(_) => {
+                    AliasTermKind::ProjectionConst { def_id: def_id.into() }
+                }
+                _ => AliasTermKind::FreeConst { def_id: def_id.into() },
+            },
             SolverDefId::StaticId(def_id) => {
-                AliasTermKind::UnevaluatedConst { def_id: GeneralConstIdWrapper(def_id.into()) }
+                AliasTermKind::AnonConst { def_id: GeneralConstIdWrapper(def_id.into()) }
             }
             SolverDefId::AnonConstId(def_id) => {
-                AliasTermKind::UnevaluatedConst { def_id: GeneralConstIdWrapper(def_id.into()) }
+                AliasTermKind::AnonConst { def_id: GeneralConstIdWrapper(def_id.into()) }
             }
             _ => unimplemented!("Unexpected alias: {:?}", def_id),
         }
@@ -1172,17 +1145,22 @@ impl<'db> Interner for DbInterner<'db> {
         def_id: Self::TraitAssocTermId,
         args: Self::GenericArgs,
     ) -> (rustc_type_ir::TraitRef<Self>, Self::GenericArgsSlice) {
-        let trait_def_id = self.projection_parent(def_id).0;
-        let trait_generics = crate::generics::generics(self.db, trait_def_id.into());
-        let trait_generics_len = trait_generics.len(true);
-        let trait_args = GenericArgs::new_from_slice(&args.as_slice()[..trait_generics_len]);
-        let alias_args = &args.as_slice()[trait_generics_len..];
-        (TraitRef::new_from_args(self, trait_def_id.into(), trait_args), alias_args)
+        let trait_def_id = self.projection_parent(def_id);
+        let trait_ref = TraitRef::from_assoc(self, trait_def_id, args);
+        (trait_ref, &args.as_slice()[trait_ref.args.len()..])
     }
 
-    fn check_args_compatible(self, _def_id: Self::DefId, _args: Self::GenericArgs) -> bool {
-        // FIXME
-        true
+    fn check_args_compatible(self, def_id: Self::DefId, args: Self::GenericArgs) -> bool {
+        let generics = self.generics_of(def_id);
+        generics.count() == args.len()
+            && std::iter::zip(generics.iter(), args).all(|((param, _), arg)| {
+                matches!(
+                    (param, arg.kind()),
+                    (GenericParamId::LifetimeParamId(_), GenericArgKind::Lifetime(_))
+                        | (GenericParamId::TypeParamId(_), GenericArgKind::Type(_))
+                        | (GenericParamId::ConstParamId(_), GenericArgKind::Const(_))
+                )
+            })
     }
 
     fn debug_assert_args_compatible(self, _def_id: Self::DefId, _args: Self::GenericArgs) {}
@@ -1199,7 +1177,7 @@ impl<'db> Interner for DbInterner<'db> {
         I: Iterator<Item = T>,
         T: rustc_type_ir::CollectAndApply<Self::Ty, Self::Tys>,
     {
-        Tys::new_from_iter(self, args)
+        Tys::new_from_iter(args)
     }
 
     fn projection_parent(self, def_id: Self::TraitAssocTermId) -> Self::TraitId {
@@ -1254,6 +1232,11 @@ impl<'db> Interner for DbInterner<'db> {
         Features
     }
 
+    fn assumptions_on_binders(self) -> bool {
+        // FIXME(-Zassumptions-on-binders)
+        false
+    }
+
     fn fn_sig(
         self,
         def_id: Self::FunctionId,
@@ -1294,33 +1277,10 @@ impl<'db> Interner for DbInterner<'db> {
     }
 
     fn generics_require_sized_self(self, def_id: Self::DefId) -> bool {
-        let sized_trait = self.lang_items().Sized;
-        let Some(sized_id) = sized_trait else {
-            return false; /* No Sized trait, can't require it! */
-        };
-        let sized_def_id = sized_id.into();
-
-        // Search for a predicate like `Self : Sized` amongst the trait bounds.
-        let predicates = self.predicates_of(def_id);
-        elaborate(self, predicates.iter_identity().map(Unnormalized::skip_norm_wip)).any(|pred| {
-            match pred.kind().skip_binder() {
-                ClauseKind::Trait(ref trait_pred) => {
-                    trait_pred.def_id() == sized_def_id
-                        && matches!(
-                            trait_pred.self_ty().kind(),
-                            TyKind::Param(ParamTy { index: 0, .. })
-                        )
-                }
-                ClauseKind::RegionOutlives(_)
-                | ClauseKind::TypeOutlives(_)
-                | ClauseKind::Projection(_)
-                | ClauseKind::ConstArgHasType(_, _)
-                | ClauseKind::WellFormed(_)
-                | ClauseKind::ConstEvaluatable(_)
-                | ClauseKind::HostEffect(..)
-                | ClauseKind::UnstableFeature(_) => false,
-            }
-        })
+        match GenericDefId::try_from(def_id) {
+            Ok(def_id) => self.db.generics_require_sized_self(def_id),
+            Err(_) => false,
+        }
     }
 
     #[tracing::instrument(skip(self))]
@@ -1328,7 +1288,7 @@ impl<'db> Interner for DbInterner<'db> {
         self,
         def_id: Self::DefId,
     ) -> EarlyBinder<Self, impl IntoIterator<Item = Self::Clause>> {
-        explicit_item_bounds(self, def_id).map_bound(|bounds| elaborate(self, bounds))
+        ItemBounds::of_solver_def(self.db, def_id).all_bounds()
     }
 
     #[tracing::instrument(skip(self))]
@@ -1336,25 +1296,14 @@ impl<'db> Interner for DbInterner<'db> {
         self,
         def_id: Self::DefId,
     ) -> EarlyBinder<Self, impl IntoIterator<Item = Self::Clause>> {
-        explicit_item_self_bounds(self, def_id)
-            .map_bound(|bounds| elaborate(self, bounds).filter_only_self())
+        ItemBounds::of_solver_def(self.db, def_id).self_bounds()
     }
 
     fn item_non_self_bounds(
         self,
         def_id: Self::DefId,
     ) -> EarlyBinder<Self, impl IntoIterator<Item = Self::Clause>> {
-        let all_bounds: FxHashSet<_> = self.item_bounds(def_id).skip_binder().into_iter().collect();
-        let own_bounds: FxHashSet<_> =
-            self.item_self_bounds(def_id).skip_binder().into_iter().collect();
-        if all_bounds.len() == own_bounds.len() {
-            EarlyBinder::bind(Clauses::empty(self))
-        } else {
-            EarlyBinder::bind(Clauses::new_from_iter(
-                self,
-                all_bounds.difference(&own_bounds).cloned(),
-            ))
-        }
+        ItemBounds::of_solver_def(self.db, def_id).non_self_bounds()
     }
 
     fn predicates_of(
@@ -1414,16 +1363,15 @@ impl<'db> Interner for DbInterner<'db> {
         self,
         impl_id: Self::ImplId,
     ) -> EarlyBinder<Self, impl IntoIterator<Item = Self::Clause>> {
-        let trait_ref = self.impl_trait_ref(impl_id);
-        trait_ref.map_bound(|trait_ref| {
-            let clause: Clause<'_> = trait_ref.upcast(self);
-            elaborate(self, [clause]).filter(|clause| {
-                matches!(
-                    clause.kind().skip_binder(),
-                    ClauseKind::TypeOutlives(_) | ClauseKind::RegionOutlives(_)
-                )
-            })
-        })
+        let bounds = match impl_id {
+            AnyImplId::ImplId(id) => {
+                impl_super_outlives(self.db, id).get().map_bound(|it| it.as_slice())
+            }
+            AnyImplId::BuiltinDeriveImplId(id) => {
+                crate::builtin_derive::impl_super_outlives(self, id)
+            }
+        };
+        bounds.map_bound(|it| it.iter().copied())
     }
 
     #[expect(unreachable_code)]
@@ -1445,66 +1393,24 @@ impl<'db> Interner for DbInterner<'db> {
         self,
         lang_item: SolverProjectionLangItem,
     ) -> Self::TraitAssocTyId {
-        let lang_items = self.lang_items();
-        let lang_item = match lang_item {
-            SolverProjectionLangItem::AsyncFnKindUpvars => lang_items.AsyncFnKindUpvars,
-            SolverProjectionLangItem::AsyncFnOnceOutput => lang_items.AsyncFnOnceOutput,
-            SolverProjectionLangItem::CallOnceFuture => lang_items.CallOnceFuture,
-            SolverProjectionLangItem::CallRefFuture => lang_items.CallRefFuture,
-            SolverProjectionLangItem::CoroutineReturn => lang_items.CoroutineReturn,
-            SolverProjectionLangItem::CoroutineYield => lang_items.CoroutineYield,
-            SolverProjectionLangItem::FutureOutput => lang_items.FutureOutput,
-            SolverProjectionLangItem::Metadata => lang_items.Metadata,
-            SolverProjectionLangItem::FieldBase => lang_items.FieldBase,
-            SolverProjectionLangItem::FieldType => lang_items.FieldType,
-        };
-        lang_item.expect("Lang item required but not found.").into()
+        self.lang_items()
+            .get_solver_projection(lang_item)
+            .expect("Lang item required but not found.")
+            .into()
     }
 
     fn require_trait_lang_item(self, lang_item: SolverTraitLangItem) -> TraitIdWrapper {
-        let lang_items = self.lang_items();
-        let lang_item = match lang_item {
-            SolverTraitLangItem::AsyncFn => lang_items.AsyncFn,
-            SolverTraitLangItem::AsyncFnKindHelper => lang_items.AsyncFnKindHelper,
-            SolverTraitLangItem::AsyncFnMut => lang_items.AsyncFnMut,
-            SolverTraitLangItem::AsyncFnOnce => lang_items.AsyncFnOnce,
-            SolverTraitLangItem::AsyncIterator => lang_items.AsyncIterator,
-            SolverTraitLangItem::Clone => lang_items.Clone,
-            SolverTraitLangItem::Copy => lang_items.Copy,
-            SolverTraitLangItem::Coroutine => lang_items.Coroutine,
-            SolverTraitLangItem::Destruct => lang_items.Destruct,
-            SolverTraitLangItem::DiscriminantKind => lang_items.DiscriminantKind,
-            SolverTraitLangItem::Drop => lang_items.Drop,
-            SolverTraitLangItem::Fn => lang_items.Fn,
-            SolverTraitLangItem::FnMut => lang_items.FnMut,
-            SolverTraitLangItem::FnOnce => lang_items.FnOnce,
-            SolverTraitLangItem::FnPtrTrait => lang_items.FnPtrTrait,
-            SolverTraitLangItem::FusedIterator => lang_items.FusedIterator,
-            SolverTraitLangItem::Future => lang_items.Future,
-            SolverTraitLangItem::Iterator => lang_items.Iterator,
-            SolverTraitLangItem::PointeeTrait => lang_items.PointeeTrait,
-            SolverTraitLangItem::Sized => lang_items.Sized,
-            SolverTraitLangItem::MetaSized => lang_items.MetaSized,
-            SolverTraitLangItem::PointeeSized => lang_items.PointeeSized,
-            SolverTraitLangItem::TransmuteTrait => lang_items.TransmuteTrait,
-            SolverTraitLangItem::Tuple => lang_items.Tuple,
-            SolverTraitLangItem::Unpin => lang_items.Unpin,
-            SolverTraitLangItem::Unsize => lang_items.Unsize,
-            SolverTraitLangItem::BikeshedGuaranteedNoDrop => lang_items.BikeshedGuaranteedNoDrop,
-            SolverTraitLangItem::TrivialClone => lang_items.TrivialClone,
-            SolverTraitLangItem::Field => lang_items.Field,
-        };
-        lang_item.expect("Lang item required but not found.").into()
+        self.lang_items()
+            .get_solver_trait(lang_item)
+            .expect("Lang item required but not found.")
+            .into()
     }
 
     fn require_adt_lang_item(self, lang_item: SolverAdtLangItem) -> AdtIdWrapper {
-        let lang_items = self.lang_items();
-        let lang_item = match lang_item {
-            SolverAdtLangItem::Option => lang_items.Option.map(Into::into),
-            SolverAdtLangItem::Poll => lang_items.Poll.map(Into::into),
-            SolverAdtLangItem::DynMetadata => lang_items.DynMetadata.map(Into::into),
-        };
-        AdtIdWrapper(lang_item.expect("Lang item required but not found."))
+        self.lang_items()
+            .get_solver_adt(lang_item)
+            .expect("Lang item required but not found.")
+            .into()
     }
 
     fn is_projection_lang_item(
@@ -1512,116 +1418,30 @@ impl<'db> Interner for DbInterner<'db> {
         def_id: Self::TraitAssocTyId,
         lang_item: SolverProjectionLangItem,
     ) -> bool {
-        self.as_projection_lang_item(def_id)
-            .map_or(false, |l| std::mem::discriminant(&l) == std::mem::discriminant(&lang_item))
+        self.lang_items().get_solver_projection(lang_item) == Some(def_id.0)
     }
 
     fn is_trait_lang_item(self, def_id: Self::TraitId, lang_item: SolverTraitLangItem) -> bool {
-        is_lang_item!(
-            SolverTraitLangItem, self, def_id.0, lang_item;
-
-            Sized,
-            MetaSized,
-            PointeeSized,
-            Unsize,
-            Copy,
-            Clone,
-            DiscriminantKind,
-            PointeeTrait,
-            FnPtrTrait,
-            Drop,
-            Destruct,
-            TransmuteTrait,
-            Fn,
-            FnMut,
-            FnOnce,
-            Future,
-            Coroutine,
-            Unpin,
-            Tuple,
-            Iterator,
-            AsyncFn,
-            AsyncFnMut,
-            AsyncFnOnce,
-            TrivialClone,
-            AsyncFnKindHelper,
-            AsyncIterator,
-            BikeshedGuaranteedNoDrop,
-            FusedIterator,
-            Field,
-        )
+        self.lang_items().get_solver_trait(lang_item) == Some(def_id.0)
     }
 
     fn is_adt_lang_item(self, def_id: Self::AdtId, lang_item: SolverAdtLangItem) -> bool {
-        // FIXME: derive PartialEq on SolverTraitLangItem
-        self.as_adt_lang_item(def_id)
-            .map_or(false, |l| std::mem::discriminant(&l) == std::mem::discriminant(&lang_item))
+        self.lang_items().get_solver_adt(lang_item) == Some(def_id.0)
     }
 
     fn as_projection_lang_item(
         self,
         def_id: Self::TraitAssocTyId,
     ) -> Option<SolverProjectionLangItem> {
-        as_lang_item!(
-            SolverProjectionLangItem, self, def_id.0, TypeAliasId;
-
-            Metadata,
-            CoroutineReturn,
-            CoroutineYield,
-            FutureOutput,
-            CallRefFuture,
-            CallOnceFuture,
-            AsyncFnOnceOutput,
-            AsyncFnKindUpvars,
-            FieldBase,
-            FieldType,
-        )
+        self.lang_items().get_reverse_solver_projection(def_id.0)
     }
 
     fn as_trait_lang_item(self, def_id: Self::TraitId) -> Option<SolverTraitLangItem> {
-        as_lang_item!(
-            SolverTraitLangItem, self, def_id.0, TraitId;
-
-            Sized,
-            MetaSized,
-            PointeeSized,
-            Unsize,
-            Copy,
-            Clone,
-            DiscriminantKind,
-            PointeeTrait,
-            FnPtrTrait,
-            Drop,
-            Destruct,
-            TransmuteTrait,
-            Fn,
-            FnMut,
-            FnOnce,
-            Future,
-            Coroutine,
-            Unpin,
-            Tuple,
-            Iterator,
-            AsyncFn,
-            AsyncFnMut,
-            AsyncFnOnce,
-            TrivialClone,
-            AsyncFnKindHelper,
-            AsyncIterator,
-            BikeshedGuaranteedNoDrop,
-            FusedIterator,
-            Field,
-        )
+        self.lang_items().get_reverse_solver_trait(def_id.0)
     }
 
     fn as_adt_lang_item(self, def_id: Self::AdtId) -> Option<SolverAdtLangItem> {
-        as_lang_item!(
-            SolverAdtLangItem, self, def_id.0, AdtId;
-
-            Option,
-            Poll,
-            DynMetadata,
-        )
+        self.lang_items().get_reverse_solver_adt(def_id.0)
     }
 
     fn associated_type_def_ids(
@@ -1639,6 +1459,14 @@ impl<'db> Interner for DbInterner<'db> {
     ) -> R {
         let krate = self.krate.expect("trait solving requires setting `DbInterner::krate`");
         let trait_block = trait_def_id.0.loc(self.db).container.block(self.db);
+        let mut in_self_and_deps = None;
+        let mut in_self_and_deps = || {
+            in_self_and_deps
+                .get_or_insert_with(|| {
+                    TraitImpls::for_crate_and_deps_for_trait(self.db, krate, trait_def_id.0)
+                })
+                .clone()
+        };
         let mut consider_impls_for_simplified_type = |simp: SimplifiedType<'_>| {
             let type_block = simp.def().and_then(|def_id| {
                 let module = match def_id {
@@ -1664,17 +1492,17 @@ impl<'db> Interner for DbInterner<'db> {
             });
             TraitImpls::for_each_crate_and_block_trait_and_type(
                 self.db,
-                krate,
+                in_self_and_deps(),
                 type_block,
                 trait_block,
                 &mut |impls| {
                     let (regular_impls, builtin_derive_impls) =
                         impls.for_trait_and_self_ty(trait_def_id.0, &simp);
                     for &impl_ in regular_impls {
-                        ret!(f(impl_.into()));
+                        try_visit!(f(impl_.into()));
                     }
                     for &impl_ in builtin_derive_impls {
-                        ret!(f(impl_.into()));
+                        try_visit!(f(impl_.into()));
                     }
                     R::output()
                 },
@@ -1707,7 +1535,7 @@ impl<'db> Interner for DbInterner<'db> {
                 let simp =
                     fast_reject::simplify_type(self, self_ty, fast_reject::TreatParams::AsRigid)
                         .unwrap();
-                ret!(consider_impls_for_simplified_type(simp));
+                try_visit!(consider_impls_for_simplified_type(simp));
             }
 
             // HACK: For integer and float variables we have to manually look at all impls
@@ -1735,7 +1563,7 @@ impl<'db> Interner for DbInterner<'db> {
                     SimplifiedType::Uint(Usize),
                 ];
                 for simp in possible_integers {
-                    ret!(consider_impls_for_simplified_type(simp));
+                    try_visit!(consider_impls_for_simplified_type(simp));
                 }
             }
 
@@ -1750,7 +1578,7 @@ impl<'db> Interner for DbInterner<'db> {
                 ];
 
                 for simp in possible_floats {
-                    ret!(consider_impls_for_simplified_type(simp));
+                    try_visit!(consider_impls_for_simplified_type(simp));
                 }
             }
 
@@ -1776,7 +1604,13 @@ impl<'db> Interner for DbInterner<'db> {
             | TyKind::Bound(_, _) => panic!("unexpected self type: {self_ty:?}"),
         }
 
-        self.for_each_blanket_impl(trait_def_id, f)
+        TraitImpls::for_each_blanket_impl(
+            self.db,
+            trait_def_id.0,
+            trait_block,
+            in_self_and_deps,
+            |impl_| f(impl_.into()),
+        )
     }
 
     fn for_each_blanket_impl<R: VisitorResult>(
@@ -1789,12 +1623,13 @@ impl<'db> Interner for DbInterner<'db> {
         };
         let block = trait_def_id.0.loc(self.db).container.block(self.db);
 
-        TraitImpls::for_each_crate_and_block(self.db, krate, block, &mut |impls| {
-            for &impl_ in impls.blanket_impls(trait_def_id.0) {
-                ret!(f(impl_.into()));
-            }
-            R::output()
-        })
+        TraitImpls::for_each_blanket_impl(
+            self.db,
+            trait_def_id.0,
+            block,
+            || TraitImpls::for_crate_and_deps_for_trait(self.db, krate, trait_def_id.0),
+            |impl_| f(impl_.into()),
+        )
     }
 
     fn has_item_definition(self, _def_id: Self::ImplOrTraitAssocTermId) -> bool {
@@ -1850,7 +1685,7 @@ impl<'db> Interner for DbInterner<'db> {
     }
 
     fn trait_is_dyn_compatible(self, trait_: Self::TraitId) -> bool {
-        crate::dyn_compatibility::dyn_compatibility(self.db(), trait_.0).is_none()
+        self.db.trait_is_dyn_compatible(trait_.0)
     }
 
     fn trait_is_fundamental(self, trait_: Self::TraitId) -> bool {
@@ -1863,8 +1698,8 @@ impl<'db> Interner for DbInterner<'db> {
         false
     }
 
-    fn delay_bug(self, msg: impl ToString) -> Self::ErrorGuaranteed {
-        panic!("Bug encountered in next-trait-solver: {}", msg.to_string())
+    fn delay_bug(self, _msg: impl ToString) -> Self::ErrorGuaranteed {
+        ErrorGuaranteed
     }
 
     fn is_general_coroutine(self, def_id: Self::CoroutineId) -> bool {
@@ -1981,7 +1816,7 @@ impl<'db> Interner for DbInterner<'db> {
         let mut map = Default::default();
         let delegate = Anonymize { interner: self, map: &mut map };
         let inner = self.replace_escaping_bound_vars_uncached(value.skip_binder(), delegate);
-        let bound_vars = BoundVarKinds::new_from_iter(self, map.into_values());
+        let bound_vars = BoundVarKinds::new_from_iter(map.into_values());
         Binder::bind_with_vars(inner, bound_vars)
     }
 
@@ -2139,7 +1974,7 @@ impl<'db> Interner for DbInterner<'db> {
             // No builtin derive allow specialization currently.
             return false;
         };
-        crate::specialization::specializes(self.db, specializing_impl_def_id, parent_impl_def_id)
+        self.db.specializes(specializing_impl_def_id, parent_impl_def_id)
     }
 
     fn next_trait_solver_globally(self) -> bool {
@@ -2168,14 +2003,13 @@ impl<'db> Interner for DbInterner<'db> {
     }
 
     fn const_of_item(self, def_id: Self::DefId) -> rustc_type_ir::EarlyBinder<Self, Self::Const> {
-        let id = match def_id {
-            SolverDefId::StaticId(id) => id.into(),
-            SolverDefId::ConstId(id) => id.into(),
-            _ => unreachable!(),
-        };
         EarlyBinder::bind(Const::new_unevaluated(
             self,
-            UnevaluatedConst { def: GeneralConstIdWrapper(id), args: GenericArgs::empty(self) },
+            UnevaluatedConst::new(
+                self,
+                self.unevaluated_const_kind_from_def_id(def_id),
+                GenericArgs::identity_for_item(self, def_id),
+            ),
         ))
     }
 
@@ -2199,6 +2033,29 @@ impl<'db> Interner for DbInterner<'db> {
                 AliasTyKind::Opaque { def_id: def_id.into() }
             }
             _ => unreachable!(),
+        }
+    }
+
+    fn unevaluated_const_kind_from_def_id(self, def_id: Self::DefId) -> UnevaluatedConstKind<'db> {
+        match def_id {
+            SolverDefId::ConstId(def_id) => match def_id.loc(self.db).container {
+                ItemContainerId::ImplId(impl_)
+                    if ImplSignature::of(self.db, impl_).target_trait.is_none() =>
+                {
+                    UnevaluatedConstKind::Inherent { def_id: def_id.into() }
+                }
+                ItemContainerId::TraitId(_) | ItemContainerId::ImplId(_) => {
+                    UnevaluatedConstKind::Projection { def_id: def_id.into() }
+                }
+                _ => UnevaluatedConstKind::Free { def_id: def_id.into() },
+            },
+            SolverDefId::StaticId(def_id) => {
+                UnevaluatedConstKind::Anon { def_id: GeneralConstIdWrapper(def_id.into()) }
+            }
+            SolverDefId::AnonConstId(def_id) => {
+                UnevaluatedConstKind::Anon { def_id: GeneralConstIdWrapper(def_id.into()) }
+            }
+            kind => panic!("unexpected SolverDefId in UnevaluatedConst: {kind:?}"),
         }
     }
 
@@ -2295,7 +2152,6 @@ impl<'db> DbInterner<'db> {
     {
         FnSig {
             inputs_and_output: Tys::new_from_iter(
-                self,
                 inputs.into_iter().chain(std::iter::once(output)),
             ),
             fn_sig_kind: FnSigKind::new(abi, safety, c_variadic),
@@ -2360,7 +2216,9 @@ macro_rules! TrivialTypeTraversalImpls {
                 }
             }
 
-            impl<V> rustc_type_ir::GenericTypeVisitable<V> for $ty {
+            // SAFETY: the type doesn't contain interned data, and so the impl
+            // can be a no-op
+            unsafe impl<V> rustc_type_ir::GenericTypeVisitable<V> for $ty {
                 #[inline]
                 fn generic_visit_with(&self, _visitor: &mut V) {}
             }
@@ -2487,7 +2345,7 @@ mod tls_db {
 
         #[inline]
         fn with<R>(&self, op: impl FnOnce(&dyn HirDatabase) -> R) -> R {
-            let db = self.database.get().expect("Try to use attached db, but not db is attached");
+            let db = self.database.get().expect("Tried to use attached db, but no db is attached");
 
             // SAFETY: The db is attached, so it must be valid.
             op(unsafe { db.as_ref() })

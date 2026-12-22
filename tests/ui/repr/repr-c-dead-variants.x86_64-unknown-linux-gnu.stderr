@@ -1,8 +1,6 @@
 error: layout_of(Univariant) = Layout {
            size: Size(4 bytes),
-           align: AbiAlign {
-               abi: Align(4 bytes),
-           },
+           align: Align(4 bytes),
            backend_repr: Scalar(
                u32 is 0..=0,
            ),
@@ -28,10 +26,6 @@ error: layout_of(Univariant) = Layout {
                tag_field: 0,
                variants: [
                    VariantLayout {
-                       size: Size(4 bytes),
-                       backend_repr: Scalar(
-                           u32 is 0..=0,
-                       ),
                        field_offsets: [
                            Size(4 bytes),
                        ],
@@ -45,18 +39,17 @@ error: layout_of(Univariant) = Layout {
            },
            max_repr_align: None,
            unadjusted_abi_align: Align(4 bytes),
+           trivial_abi: false,
            randomization_seed: $SEED,
        }
-  --> $DIR/repr-c-dead-variants.rs:44:1
+  --> $DIR/repr-c-dead-variants.rs:43:1
    |
 LL | enum Univariant {
    | ^^^^^^^^^^^^^^^
 
 error: layout_of(TwoVariants) = Layout {
            size: Size(8 bytes),
-           align: AbiAlign {
-               abi: Align(4 bytes),
-           },
+           align: Align(4 bytes),
            backend_repr: ScalarPair {
                a: u32 is 0..=1,
                b: union u8,
@@ -84,12 +77,6 @@ error: layout_of(TwoVariants) = Layout {
                tag_field: 0,
                variants: [
                    VariantLayout {
-                       size: Size(8 bytes),
-                       backend_repr: ScalarPair {
-                           a: u32 is 0..=1,
-                           b: union u8,
-                           b_offset: Size(4 bytes),
-                       },
                        field_offsets: [
                            Size(4 bytes),
                        ],
@@ -100,12 +87,6 @@ error: layout_of(TwoVariants) = Layout {
                        uninhabited: true,
                    },
                    VariantLayout {
-                       size: Size(8 bytes),
-                       backend_repr: ScalarPair {
-                           a: u32 is 0..=1,
-                           b: union u8,
-                           b_offset: Size(4 bytes),
-                       },
                        field_offsets: [
                            Size(4 bytes),
                        ],
@@ -119,18 +100,17 @@ error: layout_of(TwoVariants) = Layout {
            },
            max_repr_align: None,
            unadjusted_abi_align: Align(4 bytes),
+           trivial_abi: false,
            randomization_seed: $SEED,
        }
-  --> $DIR/repr-c-dead-variants.rs:51:1
+  --> $DIR/repr-c-dead-variants.rs:50:1
    |
 LL | enum TwoVariants {
    | ^^^^^^^^^^^^^^^^
 
 error: layout_of(DeadBranchHasOtherField) = Layout {
            size: Size(16 bytes),
-           align: AbiAlign {
-               abi: Align(8 bytes),
-           },
+           align: Align(8 bytes),
            backend_repr: Memory {
                sized: true,
            },
@@ -156,10 +136,6 @@ error: layout_of(DeadBranchHasOtherField) = Layout {
                tag_field: 0,
                variants: [
                    VariantLayout {
-                       size: Size(16 bytes),
-                       backend_repr: Memory {
-                           sized: true,
-                       },
                        field_offsets: [
                            Size(8 bytes),
                            Size(8 bytes),
@@ -172,10 +148,6 @@ error: layout_of(DeadBranchHasOtherField) = Layout {
                        uninhabited: true,
                    },
                    VariantLayout {
-                       size: Size(16 bytes),
-                       backend_repr: Memory {
-                           sized: true,
-                       },
                        field_offsets: [
                            Size(8 bytes),
                        ],
@@ -191,9 +163,10 @@ error: layout_of(DeadBranchHasOtherField) = Layout {
                Align(8 bytes),
            ),
            unadjusted_abi_align: Align(8 bytes),
+           trivial_abi: false,
            randomization_seed: $SEED,
        }
-  --> $DIR/repr-c-dead-variants.rs:63:1
+  --> $DIR/repr-c-dead-variants.rs:62:1
    |
 LL | enum DeadBranchHasOtherField {
    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^

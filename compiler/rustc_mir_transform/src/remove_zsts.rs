@@ -9,8 +9,8 @@ use crate::PassPolicy;
 pub(super) struct RemoveZsts;
 
 impl<'tcx> crate::MirPass<'tcx> for RemoveZsts {
-    fn policy(&self, sess: &rustc_session::Session) -> PassPolicy {
-        PassPolicy::optional_non_optimization(sess.mir_opt_level() > 0)
+    fn policy(&self, ctx: &crate::PassCtx<'_>) -> PassPolicy {
+        PassPolicy::optional(ctx.mir_opt_level() >= 1)
     }
 
     fn run_pass(&self, tcx: TyCtxt<'tcx>, body: &mut Body<'tcx>) {
@@ -60,7 +60,7 @@ fn trivially_zst<'tcx>(ty: Ty<'tcx>, tcx: TyCtxt<'tcx>) -> Option<bool> {
         ty::Coroutine(def_id, _) => {
             // For async_drop_in_place::{closure} this is load bearing, not just a perf fix,
             // because we don't want to compute the layout before mir analysis is done
-            if tcx.is_async_drop_in_place_coroutine(*def_id) { Some(false) } else { None }
+            if tcx.is_async_drop_in_place_coroutine(def_id) { Some(false) } else { None }
         }
         // check `layout_of` to see (including unreachable things we won't actually see)
         _ => None,
@@ -126,17 +126,25 @@ impl<'tcx> MutVisitor<'tcx> for Replacer<'_, 'tcx> {
                 Some(place)
             }
             StatementKind::StorageLive(local) | StatementKind::StorageDead(local) => {
-                Some(local.into())
+                if self.known_to_be_zst(self.local_decls[local].ty) {
+                    statement.make_nop(true);
+                }
+                return;
             }
             StatementKind::Coverage(_)
             | StatementKind::Intrinsic(_)
+            | StatementKind::StorageAlloc(_)
             | StatementKind::Nop
             | StatementKind::BackwardIncompatibleDropHint { .. }
             | StatementKind::ConstEvalCounter => None,
         };
+        // Under move-elimination semantics, direct ZST writes still serve to
+        // allocate the base local and give it an address. Genuinely unused
+        // assignments are later deleted by DSE.
         if let Some(place_for_ty) = place_for_ty
             && let ty = place_for_ty.ty(self.local_decls, self.tcx).ty
             && self.known_to_be_zst(ty)
+            && place_for_ty.is_indirect()
         {
             statement.make_nop(true);
         } else {

@@ -1,5 +1,6 @@
 use rustc_abi::Integer;
 use rustc_const_eval::const_eval::mk_eval_cx_for_const_val;
+use rustc_index::bit_set::DenseBitSet;
 use rustc_middle::mir::*;
 use rustc_middle::ty::layout::{IntegerExt, TyAndLayout};
 use rustc_middle::ty::util::Discr;
@@ -14,9 +15,9 @@ use crate::unreachable_prop::remove_successors_from_switch;
 pub(super) struct MatchBranchSimplification;
 
 impl<'tcx> crate::MirPass<'tcx> for MatchBranchSimplification {
-    fn policy(&self, sess: &rustc_session::Session) -> PassPolicy {
+    fn policy(&self, ctx: &crate::PassCtx<'_>) -> PassPolicy {
         // Enable only under -Zmir-opt-level=2 as this can make programs less debuggable.
-        PassPolicy::optimization(sess.mir_opt_level() >= 2)
+        PassPolicy::optional(ctx.mir_opt_level() >= 2)
     }
 
     fn run_pass(&self, tcx: TyCtxt<'tcx>, body: &mut Body<'tcx>) {
@@ -44,13 +45,14 @@ struct SimplifyMatch<'tcx, 'a> {
     discr: &'a Operand<'tcx>,
     discr_local: Option<Local>,
     discr_ty: Ty<'tcx>,
+    borrowed_locals: Option<DenseBitSet<Local>>,
 }
 
 impl<'tcx, 'a> SimplifyMatch<'tcx, 'a> {
     fn discr_local(&mut self) -> Local {
         *self.discr_local.get_or_insert_with(|| {
             // Introduce a temporary for the discriminant value.
-            let source_info = self.body.basic_blocks[self.switch_bb].terminator().source_info;
+            let source_info = self.body.basic_blocks[self.switch_bb].terminator.source_info;
             self.patch.new_temp(self.discr_ty, source_info.span)
         })
     }
@@ -63,9 +65,10 @@ impl<'tcx, 'a> SimplifyMatch<'tcx, 'a> {
         otherwise: Option<&ConstOperand<'tcx>>,
     ) -> Option<StatementKind<'tcx>> {
         let (_, first_const, mut others) = split_first_case(consts, otherwise);
-        let first_scalar_int = first_const.const_.try_eval_scalar_int(self.tcx, self.typing_env)?;
+        let first_value =
+            first_const.const_.eval(self.tcx, self.typing_env, first_const.span).ok()?;
         if others.all(|const_| {
-            const_.const_.try_eval_scalar_int(self.tcx, self.typing_env) == Some(first_scalar_int)
+            const_.const_.eval(self.tcx, self.typing_env, const_.span).ok() == Some(first_value)
         }) {
             Some(StatementKind::Assign(Box::new((
                 dest,
@@ -228,7 +231,7 @@ impl<'tcx, 'a> SimplifyMatch<'tcx, 'a> {
     /// ```
     /// This will simplify into a copy statement.
     fn unify_by_copy(
-        &self,
+        &mut self,
         dest: Place<'tcx>,
         rvals: &[(u128, &Rvalue<'tcx>)],
     ) -> Option<StatementKind<'tcx>> {
@@ -257,6 +260,20 @@ impl<'tcx, 'a> SimplifyMatch<'tcx, 'a> {
         let ty::Adt(def, _) = dest_ty.ty.kind() else {
             return None;
         };
+
+        if copy_src_place.is_indirect() {
+            // If the src place is indirect, only permit generating the copy when the dest place is
+            // never borrowed.
+            let borrowed_locals = self
+                .borrowed_locals
+                .get_or_insert_with(|| rustc_mir_dataflow::impls::borrowed_locals(self.body));
+            if borrowed_locals.contains(dest.local) {
+                return None;
+            }
+        } else if copy_src_place.local == dest.local {
+            // Also forbid the case where the source and dest are fields of the same local
+            return None;
+        }
 
         for &(case, rvalue) in rvals.iter() {
             match rvalue {
@@ -341,7 +358,7 @@ impl<'tcx, 'a> SimplifyMatch<'tcx, 'a> {
 /// Returns the first case target if all targets have an equal number of statements and identical destination.
 fn candidate_match<'tcx>(body: &Body<'tcx>, switch_bb: BasicBlock) -> bool {
     use itertools::Itertools;
-    let targets = match &body.basic_blocks[switch_bb].terminator().kind {
+    let targets = match &body.basic_blocks[switch_bb].terminator.kind {
         TerminatorKind::SwitchInt {
             discr: Operand::Copy(_) | Operand::Move(_), targets, ..
         } => targets,
@@ -362,7 +379,7 @@ fn candidate_match<'tcx>(body: &Body<'tcx>, switch_bb: BasicBlock) -> bool {
         .iter()
         .map(|&bb| &body.basic_blocks[bb])
         .filter(|bb| !bb.is_empty_unreachable())
-        .map(|bb| (bb.statements.len(), &bb.terminator().kind))
+        .map(|bb| (bb.statements.len(), &bb.terminator.kind))
         .all_equal()
 }
 
@@ -372,7 +389,7 @@ fn simplify_match<'tcx>(
     body: &mut Body<'tcx>,
     switch_bb: BasicBlock,
 ) -> bool {
-    let (discr, targets) = match &body.basic_blocks[switch_bb].terminator().kind {
+    let (discr, targets) = match &body.basic_blocks[switch_bb].terminator.kind {
         TerminatorKind::SwitchInt { discr, targets, .. } => (discr, targets),
         _ => unreachable!(),
     };
@@ -385,6 +402,7 @@ fn simplify_match<'tcx>(
         discr,
         discr_local: None,
         discr_ty: discr.ty(body.local_decls(), tcx),
+        borrowed_locals: None,
     };
     let reachable_cases: Vec<_> =
         targets.iter().filter(|&(_, bb)| !body.basic_blocks[bb].is_empty_unreachable()).collect();
@@ -439,7 +457,7 @@ fn simplify_match<'tcx>(
     if let Some(discr_local) = simplify_match.discr_local {
         patch.add_statement(parent_end, StatementKind::StorageDead(discr_local));
     }
-    patch.patch_terminator(switch_bb, body.basic_blocks[first_case_bb].terminator().kind.clone());
+    patch.patch_terminator(switch_bb, body.basic_blocks[first_case_bb].terminator.kind.clone());
     patch.apply(body);
     true
 }
@@ -460,7 +478,7 @@ fn can_cast(
         // although this may not be practical in real-world scenarios.
         _ => return false,
     };
-    let size = match *cast_ty.kind() {
+    let size = match cast_ty.kind() {
         ty::Int(t) => Integer::from_int_ty(&tcx, t).size(),
         ty::Uint(t) => Integer::from_uint_ty(&tcx, t).size(),
         _ => return false,

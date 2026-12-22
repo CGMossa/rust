@@ -2,7 +2,7 @@
 //@require-annotations-for-level: WARN
 
 #![warn(clippy::single_match_else)]
-#![allow(unused, clippy::needless_return, clippy::no_effect, clippy::uninlined_format_args)]
+#![expect(clippy::needless_return)]
 extern crate proc_macros;
 use proc_macros::with_span;
 
@@ -112,8 +112,19 @@ fn main() {
     //~| NOTE: you might want to preserve the comments from inside the `match`
 
     // lint here
-    use std::convert::Infallible;
-    match Result::<i32, &Infallible>::Ok(1) {
+    match Result::<i32, &!>::Ok(1) {
+        Ok(a) => println!("${:?}", a),
+        Err(_) => {
+            println!("else block");
+            return;
+        }
+    }
+    //~^^^^^^^ single_match_else
+
+    enum Uninhabited {}
+
+    // lint here
+    match Result::<i32, &Uninhabited>::Ok(1) {
         Ok(a) => println!("${:?}", a),
         Err(_) => {
             println!("else block");
@@ -230,4 +241,30 @@ fn irrefutable_match() -> Option<&'static ExprNode> {
         },
     }
     //~^^^^^^^ single_match_else
+}
+
+mod issue_16579 {
+    fn normal(opt: Option<u8>) {
+        let mut result: Vec<u8> = Vec::new();
+        match opt {
+            Some(n) => result.push(n),
+            None => {
+                result.push(0_u8);
+                result.push(1_u8);
+            },
+        }
+        //~^^^^^^^ single_match_else
+    }
+
+    // When the arm value is not (), lint won't add trailing `;`.
+    fn return_value(opt: Option<u8>) -> u8 {
+        match opt {
+            Some(n) => n + 1,
+            None => {
+                let _ = "placeholder";
+                0
+            },
+        }
+        //~^^^^^^^ single_match_else
+    }
 }

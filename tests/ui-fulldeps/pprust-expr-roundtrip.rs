@@ -34,8 +34,8 @@ extern crate thin_vec;
 extern crate rustc_driver;
 
 use parser::parse_expr;
-use rustc_ast::mut_visit::MutVisitor;
-use rustc_ast::*;
+use rustc_ast::mut_visit::{self, MutVisitor};
+use rustc_ast::ast::*;
 use rustc_ast_pretty::pprust;
 use rustc_session::parse::ParseSess;
 use rustc_span::symbol::Ident;
@@ -124,7 +124,7 @@ fn iter_exprs(depth: usize, f: &mut dyn FnMut(Box<Expr>)) {
                         binder: ClosureBinder::NotPresent,
                         capture_clause: CaptureBy::Value { move_kw: DUMMY_SP },
                         constness: Const::No,
-                        coroutine_kind: None,
+                        coroutine_marker: None,
                         movability: Movability::Movable,
                         fn_decl: decl.clone(),
                         body: e,

@@ -1,6 +1,5 @@
 use std::mem;
 
-use ast::token::IdentIsRaw;
 use rustc_ast::token::{self, MetaVarKind, Token, TokenKind};
 use rustc_ast::{
     self as ast, AngleBracketedArg, AngleBracketedArgs, AnonConst, AssocItemConstraint,
@@ -16,14 +15,11 @@ use super::ty::{AllowPlus, RecoverQPath, RecoverReturnSign};
 use super::{Parser, Restrictions, TokenType};
 use crate::ast::{PatKind, TyKind};
 use crate::diagnostics::{
-    self, AttributeOnEmptyType, AttributeOnGenericArg, ConstGenericWithoutBraces,
-    ConstGenericWithoutBracesSugg, FnPathFoundNamedParams, PathFoundAttributeInParams,
-    PathFoundCVariadicParams, PathSingleColon, PathTripleColon,
+    self, ConstGenericWithoutBraces, ConstGenericWithoutBracesSugg, PathSingleColon,
+    PathTripleColon,
 };
 use crate::exp;
-use crate::parser::{
-    CommaRecoveryMode, Expr, ExprKind, FnContext, FnParseMode, RecoverColon, RecoverComma,
-};
+use crate::parser::{CommaRecoveryMode, Expr, FnContext, FnParseMode, RecoverColon, RecoverComma};
 
 /// Specifies how to parse a path.
 #[derive(Copy, Clone, PartialEq)]
@@ -78,8 +74,9 @@ impl<'a> Parser<'a> {
     /// `<T as U>::F::a<S>` (without disambiguator)
     /// `<T as U>::F::a::<S>` (with disambiguator)
     pub(super) fn parse_qpath(&mut self, style: PathStyle) -> PResult<'a, (Box<QSelf>, Path)> {
-        let lo = self.prev_token.span;
+        let mut qpath_span = Some(self.prev_token.span);
         let ty = self.parse_ty()?;
+        chain_span(&mut qpath_span, ty.span);
 
         // `path` will contain the prefix of the path up to the `>`,
         // if any (e.g., `U` in the `<T as U>::*` examples
@@ -87,16 +84,18 @@ impl<'a> Parser<'a> {
         // span in the case of something like `<T>::Bar`.
         let (mut path, path_span);
         if self.eat_keyword(exp!(As)) {
-            let path_lo = self.token.span;
+            chain_span(&mut qpath_span, self.prev_token.span);
             path = self.parse_path(PathStyle::Type)?;
-            path_span = path_lo.to(self.prev_token.span);
+            path_span = path.span;
+            chain_span(&mut qpath_span, path_span);
         } else {
-            path_span = self.token.span.to(self.token.span);
+            path_span = self.token.span; // `>`
             path = ast::Path { segments: ThinVec::new(), span: path_span };
         }
 
         // See doc comment for `unmatched_angle_bracket_count`.
         self.expect(exp!(Gt))?;
+        chain_span(&mut qpath_span, self.prev_token.span);
         if self.unmatched_angle_bracket_count > 0 {
             self.unmatched_angle_bracket_count -= 1;
             debug!("parse_qpath: (decrement) count={:?}", self.unmatched_angle_bracket_count);
@@ -109,10 +108,16 @@ impl<'a> Parser<'a> {
 
         let qself = Box::new(QSelf { ty, path_span, position: path.segments.len() });
         if !is_import_coupler {
-            self.parse_path_segments(&mut path.segments, style, None)?;
+            chain_span(&mut qpath_span, self.prev_token.span); // `::`
+            self.parse_path_segments_with_path_span(
+                &mut path.segments,
+                style,
+                None,
+                &mut qpath_span,
+            )?;
         }
 
-        Ok((qself, Path { segments: path.segments, span: lo.to(self.prev_token.span) }))
+        Ok((qself, Path { segments: path.segments, span: qpath_span.unwrap() }))
     }
 
     /// Recover from an invalid single colon, when the user likely meant a qualified path.
@@ -137,7 +142,7 @@ impl<'a> Parser<'a> {
                 self.prev_token.span,
                 "found single colon before projection in qualified path",
             )
-            .with_span_suggestion(
+            .with_span_suggestion_short(
                 self.prev_token.span,
                 "use double colon",
                 "::",
@@ -212,13 +217,15 @@ impl<'a> Parser<'a> {
         }
 
         let lo = self.token.span;
+        let mut path_span = None;
         let mut segments = ThinVec::new();
         let mod_sep_ctxt = self.token.span.ctxt();
         if self.eat_path_sep() {
+            chain_span(&mut path_span, self.prev_token.span);
             segments.push(PathSegment::path_root(lo.shrink_to_lo().with_ctxt(mod_sep_ctxt)));
         }
-        self.parse_path_segments(&mut segments, style, ty_generics)?;
-        Ok(Path { segments, span: lo.to(self.prev_token.span) })
+        self.parse_path_segments_with_path_span(&mut segments, style, ty_generics, &mut path_span)?;
+        Ok(Path { segments, span: path_span.unwrap() })
     }
 
     pub(super) fn parse_path_segments(
@@ -227,8 +234,18 @@ impl<'a> Parser<'a> {
         style: PathStyle,
         ty_generics: Option<&Generics>,
     ) -> PResult<'a, ()> {
+        self.parse_path_segments_with_path_span(segments, style, ty_generics, &mut None)
+    }
+
+    fn parse_path_segments_with_path_span(
+        &mut self,
+        segments: &mut ThinVec<PathSegment>,
+        style: PathStyle,
+        ty_generics: Option<&Generics>,
+        path_span: &mut Option<Span>,
+    ) -> PResult<'a, ()> {
         loop {
-            let segment = self.parse_path_segment(style, ty_generics)?;
+            let segment = self.parse_path_segment_with_path_span(style, ty_generics, path_span)?;
             if style.has_generic_ambiguity() {
                 // In order to check for trailing angle brackets, we must have finished
                 // recursing (`parse_path_segment` can indirectly call this function),
@@ -267,6 +284,7 @@ impl<'a> Parser<'a> {
                         && self.look_ahead(1, |token| self.token.span.hi() == token.span.lo())
                     {
                         self.bump(); // bump past the colon
+                        chain_span(path_span, self.prev_token.span);
                         self.dcx().emit_err(PathSingleColon {
                             span: self.prev_token.span,
                             suggestion: self.prev_token.span.shrink_to_hi(),
@@ -277,6 +295,7 @@ impl<'a> Parser<'a> {
 
                 return Ok(());
             }
+            chain_span(path_span, self.prev_token.span); // `::`
         }
     }
 
@@ -297,7 +316,17 @@ impl<'a> Parser<'a> {
         style: PathStyle,
         ty_generics: Option<&Generics>,
     ) -> PResult<'a, PathSegment> {
+        self.parse_path_segment_with_path_span(style, ty_generics, &mut None)
+    }
+
+    fn parse_path_segment_with_path_span(
+        &mut self,
+        style: PathStyle,
+        ty_generics: Option<&Generics>,
+        path_span: &mut Option<Span>,
+    ) -> PResult<'a, PathSegment> {
         let ident = self.parse_path_segment_ident()?;
+        chain_span(path_span, self.prev_token.span);
         let is_args_start = |token: &Token| {
             matches!(token.kind, token::Lt | token::Shl | token::OpenParen | token::LArrow)
         };
@@ -307,9 +336,20 @@ impl<'a> Parser<'a> {
             is_args_start(&this.token)
         };
 
+        // A lifetime followed by `>` or `,` can never start a valid expression, so `<` here
+        // must be the start of generic arguments with a missing `::`.
+        let is_missing_turbofish_for_lifetime = |this: &mut Self| {
+            this.token == token::Lt
+                && this.may_recover()
+                && style == PathStyle::Expr
+                && this.look_ahead(1, |t| t.is_lifetime())
+                && this.look_ahead(2, |t| matches!(t.kind, token::Gt | token::Comma))
+        };
+
         Ok(
             if style == PathStyle::Type && check_args_start(self)
                 || style != PathStyle::Mod && self.check_path_sep_and_look_ahead(is_args_start)
+                || is_missing_turbofish_for_lifetime(self)
             {
                 // We use `style == PathStyle::Expr` to check if this is in a recursion or not. If
                 // it isn't, then we reset the unmatched angle bracket count as we're about to start
@@ -318,12 +358,20 @@ impl<'a> Parser<'a> {
                     self.unmatched_angle_bracket_count = 0;
                 }
 
+                let missing_turbofish =
+                    style == PathStyle::Expr && !self.check_path_sep_and_look_ahead(is_args_start);
+
                 // Generic arguments are found - `<`, `(`, `::<` or `::(`.
                 // First, eat `::` if it exists.
-                let _ = self.eat_path_sep();
+                if self.eat_path_sep() {
+                    chain_span(path_span, self.prev_token.span);
+                }
 
                 let lo = self.token.span;
                 let args = if self.eat_lt() {
+                    if missing_turbofish {
+                        self.recover_missing_turbofish_for_lifetimes(lo);
+                    }
                     // `<'a, T, A = U>`
                     let args = self.parse_angle_args_with_leading_angle_bracket_recovery(
                         style,
@@ -399,31 +447,33 @@ impl<'a> Parser<'a> {
                         snapshot = Some(self.create_snapshot_for_diagnostic());
                     }
 
-                    let dcx = self.dcx();
+                    let mut first_param = true;
                     let parse_params_result = self.parse_paren_comma_seq(|p| {
                         // Inside parenthesized type arguments, we want types only, not names.
                         let mode = FnParseMode {
-                            context: FnContext::Free,
+                            context: FnContext::ParenthesizedArgumentList,
                             req_name: |_, _| false,
                             req_body: false,
+                            allow_const_params: false,
                         };
-                        let param = p.parse_param_general(&mode, false, false);
-                        param.map(move |param| {
-                            if !matches!(param.pat.kind, PatKind::Missing) {
-                                dcx.emit_err(FnPathFoundNamedParams {
-                                    named_param_span: param.pat.span,
-                                });
-                            }
-                            if matches!(param.ty.kind, TyKind::CVarArgs) {
-                                dcx.emit_err(PathFoundCVariadicParams { span: param.pat.span });
-                            }
-                            if !param.attrs.is_empty() {
-                                dcx.emit_err(PathFoundAttributeInParams {
-                                    span: param.attrs[0].span,
-                                });
-                            }
-                            param.ty
-                        })
+                        let param = p.parse_param_general(&mode, first_param)?;
+                        first_param = false;
+                        if !matches!(param.pat.kind, PatKind::Missing) {
+                            self.psess
+                                .gated_spans
+                                .gate(sym::named_fn_trait_parameters, param.pat.span);
+                        }
+                        if matches!(param.ty.kind, TyKind::CVarArgs) {
+                            self.psess
+                                .gated_spans
+                                .gate(sym::named_fn_trait_parameters, param.ty.span);
+                        }
+                        if !param.attrs.is_empty() {
+                            self.psess
+                                .gated_spans
+                                .gate(sym::named_fn_trait_parameters, param.attrs[0].span);
+                        }
+                        Ok(param)
                     });
 
                     let (inputs, _) = match parse_params_result {
@@ -447,11 +497,18 @@ impl<'a> Parser<'a> {
                         Err(error) => return Err(error),
                     };
                     let inputs_span = lo.to(self.prev_token.span);
+                    let mut span = inputs_span;
+                    if self.token == token::RArrow {
+                        span = span.to(self.token.span);
+                    }
                     let output =
                         self.parse_ret_ty(AllowPlus::No, RecoverQPath::No, RecoverReturnSign::No)?;
-                    let span = ident.span.to(self.prev_token.span);
+                    if let ast::FnRetTy::Ty(ret_ty) = &output {
+                        span = span.to(ret_ty.span);
+                    }
                     ParenthesizedArgs { span, inputs, inputs_span, output }.into()
                 };
+                chain_span(path_span, args.span());
 
                 PathSegment { ident, args: Some(args), id: ast::DUMMY_NODE_ID }
             } else {
@@ -462,12 +519,13 @@ impl<'a> Parser<'a> {
     }
 
     pub(super) fn parse_path_segment_ident(&mut self) -> PResult<'a, Ident> {
-        match self.token.ident() {
-            Some((ident, IdentIsRaw::No)) if ident.is_path_segment_keyword() => {
-                self.bump();
-                Ok(ident)
-            }
-            _ => self.parse_ident(),
+        if let Some(ident) = self.token.non_raw_ident()
+            && ident.is_path_segment_keyword()
+        {
+            self.bump();
+            Ok(ident)
+        } else {
+            self.parse_ident()
         }
     }
 
@@ -631,7 +689,7 @@ impl<'a> Parser<'a> {
                 // When encountering severely malformed code where there are several levels of
                 // nested unclosed angle args (`f::<f::<f::<f::<...`), we avoid severe O(n^2)
                 // behavior by bailing out earlier (#117080).
-                e.emit().raise_fatal();
+                e.emit_err().raise_fatal();
             }
             Err(e) if is_first_invocation && self.unmatched_angle_bracket_count > 0 => {
                 self.angle_bracket_nesting -= 1;
@@ -710,12 +768,16 @@ impl<'a> Parser<'a> {
                     err.emit();
                     continue;
                 }
-                if !self.token.kind.should_end_const_arg()
-                    && self.handle_ambiguous_unbraced_const_arg(&mut args)?
-                {
-                    // We've managed to (partially) recover, so continue trying to parse
-                    // arguments.
-                    continue;
+                if !self.token.kind.should_end_const_arg() {
+                    if let Some(arg @ AngleBracketedArg::Arg(GenericArg::Lifetime(_))) = args.last()
+                    {
+                        self.handle_lifetime_arg_preceding_type(arg.span())?;
+                    }
+                    if self.handle_ambiguous_unbraced_const_arg(&mut args)? {
+                        // We've managed to (partially) recover, so continue trying to parse
+                        // arguments.
+                        continue;
+                    }
                 }
                 break;
             }
@@ -795,6 +857,10 @@ impl<'a> Parser<'a> {
         let span = ident.span.to(self.prev_token.span);
         let term = match arg {
             Some(GenericArg::Type(ty)) => ty.into(),
+            // The const argument was recovered from a parse error that was already reported.
+            Some(GenericArg::Const(c)) if let ast::ExprKind::Err(guar) = c.value.kind => {
+                self.mk_ty(c.value.span, ast::TyKind::Err(guar)).into()
+            }
             Some(GenericArg::Const(c)) => {
                 self.psess.gated_spans.gate(sym::associated_const_equality, span);
                 c.into()
@@ -864,7 +930,7 @@ impl<'a> Parser<'a> {
                 true
             }
             ast::ExprKind::ConstBlock(_) => {
-                self.psess.gated_spans.gate(sym::min_generic_const_args, expr.span);
+                self.psess.gated_spans.gate(sym::gca_min_const_items, expr.span);
                 true
             }
             _ => false,
@@ -892,15 +958,13 @@ impl<'a> Parser<'a> {
     /// wrapped in braces.
     pub(super) fn parse_unambiguous_unbraced_const_arg(&mut self) -> PResult<'a, Box<Expr>> {
         let start = self.token.span;
-        let attrs = self.parse_outer_attributes()?;
-        let (expr, _) =
-            self.parse_expr_res(Restrictions::CONST_EXPR, attrs).map_err(|mut err| {
-                err.span_label(
-                    start.shrink_to_lo(),
-                    "while parsing a const generic argument starting here",
-                );
-                err
-            })?;
+        let expr = self.parse_expr_res(Restrictions::CONST_EXPR).map_err(|mut err| {
+            err.span_label(
+                start.shrink_to_lo(),
+                "while parsing a const generic argument starting here",
+            );
+            err
+        })?;
         if !self.expr_is_valid_const_arg(&expr) {
             return Err(self.dcx().create_err(ConstGenericWithoutBraces {
                 span: expr.span,
@@ -920,12 +984,8 @@ impl<'a> Parser<'a> {
         &mut self,
         ty_generics: Option<&Generics>,
     ) -> PResult<'a, Option<GenericArg>> {
-        let mut attr_span: Option<Span> = None;
-        if self.token == token::Pound && self.look_ahead(1, |t| *t == token::OpenBracket) {
-            let attrs_wrapper = self.parse_outer_attributes()?;
-            let raw_attrs = attrs_wrapper.take_for_recovery(self.psess);
-            attr_span = Some(raw_attrs[0].span.to(raw_attrs.last().unwrap().span));
-        }
+        self.recover_from_outer_attributes("generic arguments")?;
+
         let start = self.token.span;
         let arg = if self.check_lifetime() && self.look_ahead(1, |t| !t.is_like_plus()) {
             // Parse lifetime argument.
@@ -945,33 +1005,9 @@ impl<'a> Parser<'a> {
             }
 
             match self.parse_ty() {
-                Ok(ty) => {
-                    // Since the type parser recovers from some malformed slice and array types and
-                    // successfully returns a type, we need to look for `TyKind::Err`s in the
-                    // type to determine if error recovery has occurred and if the input is not a
-                    // syntactically valid type after all.
-                    if let ast::TyKind::Slice(inner_ty) | ast::TyKind::Array(inner_ty, _) = &ty.kind
-                        && let ast::TyKind::Err(_) = inner_ty.kind
-                        && let Some(snapshot) = snapshot
-                        && let Some(expr) =
-                            self.recover_unbraced_const_arg_that_can_begin_ty(snapshot)
-                    {
-                        return Ok(Some(
-                            self.dummy_const_arg_needs_braces(
-                                self.dcx()
-                                    .struct_span_err(expr.span, "invalid const generic expression"),
-                                expr.span,
-                            ),
-                        ));
-                    }
-
-                    GenericArg::Type(ty)
-                }
+                Ok(ty) => GenericArg::Type(ty),
                 Err(err) => {
-                    let stopped_at_doc_comment = matches!(self.token.kind, token::DocComment(..));
-
-                    if !stopped_at_doc_comment
-                        && let Some(snapshot) = snapshot
+                    if let Some(snapshot) = snapshot
                         && let Some(expr) =
                             self.recover_unbraced_const_arg_that_can_begin_ty(snapshot)
                     {
@@ -983,16 +1019,12 @@ impl<'a> Parser<'a> {
             }
         } else if self.token.is_keyword(kw::Const) {
             return self.recover_const_param_declaration(ty_generics);
-        } else if let Some(attr_span) = attr_span {
-            let diag = self.dcx().create_err(AttributeOnEmptyType { span: attr_span });
-            return Err(diag);
         } else {
             // Fall back by trying to parse a const-expr expression. If we successfully do so,
             // then we should report an error that it needs to be wrapped in braces.
             let snapshot = self.create_snapshot_for_diagnostic();
-            let attrs = self.parse_outer_attributes()?;
-            match self.parse_expr_res(Restrictions::CONST_EXPR, attrs) {
-                Ok((expr, _)) => {
+            match self.parse_expr_res(Restrictions::CONST_EXPR) {
+                Ok(expr) => {
                     return Ok(Some(self.dummy_const_arg_needs_braces(
                         self.dcx().struct_span_err(expr.span, "invalid const generic expression"),
                         expr.span,
@@ -1005,21 +1037,6 @@ impl<'a> Parser<'a> {
                 }
             }
         };
-
-        if let Some(attr_span) = attr_span {
-            let guar = self.dcx().emit_err(AttributeOnGenericArg {
-                span: attr_span,
-                fix_span: attr_span.until(arg.span()),
-            });
-            return Ok(Some(match arg {
-                GenericArg::Type(_) => GenericArg::Type(self.mk_ty(attr_span, TyKind::Err(guar))),
-                GenericArg::Const(_) => {
-                    let error_expr = self.mk_expr(attr_span, ExprKind::Err(guar));
-                    GenericArg::Const(AnonConst { id: ast::DUMMY_NODE_ID, value: error_expr })
-                }
-                GenericArg::Lifetime(lt) => GenericArg::Lifetime(lt),
-            }));
-        }
 
         Ok(Some(arg))
     }
@@ -1048,4 +1065,9 @@ impl<'a> Parser<'a> {
         }
         Err(())
     }
+}
+
+/// Chains `span` into `node_span`.
+fn chain_span(node_span: &mut Option<Span>, span: Span) {
+    *node_span = Some(node_span.map_or(span, |s| s.to(span)));
 }

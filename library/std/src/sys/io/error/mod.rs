@@ -19,7 +19,7 @@ cfg_select! {
         mod uefi;
         pub use uefi::*;
     }
-    any(target_family = "unix", target_os = "wasi", target_os = "teeos") => {
+    any(target_family = "unix", target_os = "wasi", target_os = "teeos", target_os = "web") => {
         mod unix;
         pub use unix::*;
     }
@@ -31,12 +31,7 @@ cfg_select! {
         mod xous;
         pub use xous::*;
     }
-    any(
-        target_os = "vexos",
-        target_family = "wasm",
-        target_os = "zkvm",
-        target_os = "trusty",
-    ) => {
+    any(target_os = "vexos", target_family = "wasm", target_os = "zkvm", target_os = "trusty") => {
         mod generic;
         pub use generic::*;
     }

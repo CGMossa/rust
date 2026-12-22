@@ -1,5 +1,7 @@
 //! impl char {}
 
+#![expect(clippy::manual_is_ascii_check, reason = "this module implements various is_ascii checks")]
+
 use super::*;
 use crate::panic::const_panic;
 use crate::slice;
@@ -343,6 +345,7 @@ impl char {
     /// ```
     #[stable(feature = "rust1", since = "1.0.0")]
     #[rustc_const_stable(feature = "const_char_classify", since = "1.87.0")]
+    #[expect(clippy::to_digit_is_some, reason = "implements is_digit")]
     #[inline]
     pub const fn is_digit(self, radix: u32) -> bool {
         self.to_digit(radix).is_some()
@@ -470,9 +473,7 @@ impl char {
     }
 
     /// An extended version of `escape_debug` that optionally permits escaping
-    /// Extended Grapheme codepoints, single quotes, and double quotes. This
-    /// allows us to format characters like nonspacing marks better when they're
-    /// at the start of a string, and allows escaping single quotes in
+    /// single quotes and double quotes. This allows escaping single quotes in
     /// characters, and double quotes in strings.
     #[inline]
     pub(crate) fn escape_debug_ext(self, args: EscapeDebugExtArgs) -> EscapeDebug {
@@ -495,7 +496,7 @@ impl char {
             _ if self.is_control()
                 || self.is_private_use()
                 || self.is_whitespace()
-                || args.escape_grapheme_extender && self.is_grapheme_extender()
+                || self.is_grapheme_extender()
                 || self.is_default_ignorable()
                 || self.is_format_control()
                 || !self.is_assigned() =>
@@ -817,13 +818,12 @@ impl char {
     /// Basic usage:
     ///
     /// ```
-    /// #![feature(titlecase)]
     /// assert!('A'.is_cased());
     /// assert!('a'.is_cased());
     /// assert!(!'京'.is_cased());
     /// ```
     #[must_use]
-    #[unstable(feature = "titlecase", issue = "153892")]
+    #[stable(feature = "titlecase", since = "CURRENT_RUSTC_VERSION")]
     #[inline]
     pub fn is_cased(self) -> bool {
         match self {
@@ -842,7 +842,7 @@ impl char {
     /// # Examples
     ///
     /// ```
-    /// #![feature(titlecase)]
+    /// #![feature(char_case)]
     /// use core::char::CharCase;
     /// assert_eq!('a'.case(), Some(CharCase::Lower));
     /// assert_eq!('δ'.case(), Some(CharCase::Lower));
@@ -852,7 +852,7 @@ impl char {
     /// assert_eq!('中'.case(), None);
     /// ```
     #[must_use]
-    #[unstable(feature = "titlecase", issue = "153892")]
+    #[unstable(feature = "char_case", issue = "166360")]
     #[inline]
     pub fn case(self) -> Option<CharCase> {
         match self {
@@ -924,7 +924,6 @@ impl char {
     /// Basic usage:
     ///
     /// ```
-    /// #![feature(titlecase)]
     /// assert!('ǅ'.is_titlecase());
     /// assert!('ῼ'.is_titlecase());
     /// assert!(!'D'.is_titlecase());
@@ -933,7 +932,7 @@ impl char {
     /// assert!(!' '.is_titlecase());
     /// ```
     #[must_use]
-    #[unstable(feature = "titlecase", issue = "153892")]
+    #[stable(feature = "titlecase", since = "CURRENT_RUSTC_VERSION")]
     #[inline]
     pub fn is_titlecase(self) -> bool {
         match self {
@@ -1092,6 +1091,80 @@ impl char {
         }
     }
 
+    /// Returns `true` if this `char` has the `XID_Continue` property.
+    ///
+    /// `XID_Continue` is [specified] in the Unicode Character Database [`DerivedCoreProperties.txt`].
+    ///
+    /// [specified]: https://www.unicode.org/reports/tr31
+    /// [`DerivedCoreProperties.txt`]: https://www.unicode.org/Public/UCD/latest/ucd/DerivedCoreProperties.txt
+    ///
+    /// New versions of Unicode may add new characters to this set, in accordance with its [stability policy].
+    /// This is *not* considered a [breaking change].
+    ///
+    /// [stability policy]: https://www.unicode.org/policies/stability_policy.html#Identifier
+    /// [breaking change]: char::UNICODE_VERSION
+    ///
+    /// # Examples
+    ///
+    /// Basic usage:
+    ///
+    /// ```
+    /// #![feature(char_is_xid)]
+    ///
+    /// assert!('A'.is_xid_continue());
+    /// assert!('9'.is_xid_continue());
+    /// assert!('_'.is_xid_continue());
+    ///
+    /// assert!(!' '.is_xid_continue());
+    /// ```
+    #[must_use]
+    #[unstable(feature = "char_is_xid", issue = "164841")]
+    #[inline]
+    pub fn is_xid_continue(self) -> bool {
+        match self {
+            'a'..='z' | 'A'..='Z' | '0'..='9' | '_' => true,
+            '\0'..='\u{A9}' => false,
+            _ => unicode::XID_Continue(self),
+        }
+    }
+
+    /// Returns `true` if this `char` has the `XID_Start` property.
+    ///
+    /// `XID_Start` is [specified] in the Unicode Character Database [`DerivedCoreProperties.txt`].
+    ///
+    /// [specified]: https://www.unicode.org/reports/tr31
+    /// [`DerivedCoreProperties.txt`]: https://www.unicode.org/Public/UCD/latest/ucd/DerivedCoreProperties.txt
+    ///
+    /// New versions of Unicode may add new characters to this set, in accordance with its [stability policy].
+    /// This is *not* considered a [breaking change].
+    ///
+    /// [stability policy]: https://www.unicode.org/policies/stability_policy.html#Identifier
+    /// [breaking change]: char::UNICODE_VERSION
+    ///
+    /// # Examples
+    ///
+    /// Basic usage:
+    ///
+    /// ```
+    /// #![feature(char_is_xid)]
+    ///
+    /// assert!('A'.is_xid_start());
+    ///
+    /// assert!(!' '.is_xid_start());
+    /// assert!(!'9'.is_xid_start());
+    /// assert!(!'_'.is_xid_start());
+    /// ```
+    #[must_use]
+    #[unstable(feature = "char_is_xid", issue = "164841")]
+    #[inline]
+    pub fn is_xid_start(self) -> bool {
+        match self {
+            'a'..='z' | 'A'..='Z' => true,
+            '\0'..='\u{A9}' => false,
+            _ => unicode::XID_Start(self),
+        }
+    }
+
     /// Returns `true` if this `char` has the general category for control codes.
     ///
     /// Control codes (code points with the general category of `Cc`) are [described] in Chapter 23
@@ -1247,7 +1320,8 @@ impl char {
     ///
     /// Basic usage:
     ///
-    /// ```ignore(private)
+    /// ```
+    /// #![feature(default_ignorable)]
     /// assert!('\u{AD}'.is_default_ignorable()); // SOFT HYPHEN
     /// assert!('\u{115F}'.is_default_ignorable()); // HANGUL CHOSEONG FILLER
     /// assert!('\u{200B}'.is_default_ignorable()); // ZERO WIDTH SPACE
@@ -1258,9 +1332,11 @@ impl char {
     /// assert!(!'\n'.is_default_ignorable());
     /// assert!(!'\0'.is_default_ignorable());
     /// assert!(!'q'.is_default_ignorable());
+    /// ```
     #[must_use]
+    #[unstable(feature = "default_ignorable", issue = "160583")]
     #[inline]
-    fn is_default_ignorable(self) -> bool {
+    pub fn is_default_ignorable(self) -> bool {
         self > '\u{AC}' && unicode::Default_Ignorable_Code_Point(self)
     }
 
@@ -1290,9 +1366,24 @@ impl char {
     /// [specified]: https://www.unicode.org/reports/tr44/#Case_Ignorable
     /// [`DerivedCoreProperties.txt`]: https://www.unicode.org/Public/UCD/latest/ucd/DerivedCoreProperties.txt
     /// [`to_lowercase()`]: Self::to_lowercase()
+    ///
+    /// # Examples
+    ///
+    /// Basic usage:
+    ///
+    /// ```
+    /// assert!('.'.is_case_ignorable());
+    /// assert!('\u{AD}'.is_case_ignorable()); // SOFT HYPHEN
+    /// assert!('ʰ'.is_case_ignorable()); // MODIFIER LETTER SMALL H
+    /// assert!('\u{0300}'.is_case_ignorable()); // COMBINING GRAVE ACCENT
+    /// assert!('\u{0345}'.is_case_ignorable()); // COMBINING GREEK YPOGEGRAMMENI
+    /// assert!(!'a'.is_case_ignorable());
+    /// assert!(!' '.is_case_ignorable());
+    /// assert!(!';'.is_case_ignorable());
+    /// ```
     #[must_use]
     #[inline]
-    #[unstable(feature = "case_ignorable", issue = "154848")]
+    #[stable(feature = "case_ignorable", since = "CURRENT_RUSTC_VERSION")]
     pub fn is_case_ignorable(self) -> bool {
         if self.is_ascii() {
             matches!(self, '\'' | '.' | ':' | '^' | '`')
@@ -1369,7 +1460,7 @@ impl char {
     ///
     /// ## Greek sigma
     ///
-    /// In Greek, the letter simga (uppercase 'Σ') has two lowercase forms:
+    /// In Greek, the letter sigma (uppercase 'Σ') has two lowercase forms:
     /// 'σ' which is used in most situations, and 'ς' which appears only
     /// at the end of a word. [`char::to_lowercase()`] always uses the first form:
     ///
@@ -1458,7 +1549,6 @@ impl char {
     /// As an iterator:
     ///
     /// ```
-    /// #![feature(titlecase)]
     /// for c in 'ß'.to_titlecase() {
     ///     print!("{c}");
     /// }
@@ -1468,7 +1558,6 @@ impl char {
     /// Using `println!` directly:
     ///
     /// ```
-    /// #![feature(titlecase)]
     /// println!("{}", 'ß'.to_titlecase());
     /// ```
     ///
@@ -1481,7 +1570,6 @@ impl char {
     /// Using [`to_string`](../std/string/trait.ToString.html#tymethod.to_string):
     ///
     /// ```
-    /// #![feature(titlecase)]
     /// assert_eq!('c'.to_titlecase().to_string(), "C");
     /// assert_eq!('ა'.to_titlecase().to_string(), "ა");
     /// assert_eq!('ǆ'.to_titlecase().to_string(), "ǅ");
@@ -1511,7 +1599,6 @@ impl char {
     /// will return the mtavruli form, but `to_titlecase()` will return the mkhedruli form.
     ///
     /// ```
-    /// #![feature(titlecase)]
     /// let ani = 'ა'; // First letter of the Georgian alphabet, in mkhedruli form
     ///
     /// // Titlecasing mkhedruli maps it to itself...
@@ -1575,7 +1662,6 @@ impl char {
     /// Note that the lowercase dotted 'i' is the same codepoint as the Latin. Therefore:
     ///
     /// ```
-    /// #![feature(titlecase)]
     /// let upper_i = 'i'.to_titlecase().to_string();
     /// ```
     ///
@@ -1584,7 +1670,6 @@ impl char {
     /// be `"İ"`. `to_titlecase()` does not take this into account, and so:
     ///
     /// ```
-    /// #![feature(titlecase)]
     /// let upper_i = 'i'.to_titlecase().to_string();
     ///
     /// assert_eq!(upper_i, "I");
@@ -1595,7 +1680,7 @@ impl char {
     /// [`to_uppercase()`]: Self::to_uppercase()
     #[must_use = "this returns the titlecased character as a new iterator, \
                   without modifying the original"]
-    #[unstable(feature = "titlecase", issue = "153892")]
+    #[stable(feature = "titlecase", since = "CURRENT_RUSTC_VERSION")]
     #[inline]
     pub fn to_titlecase(self) -> ToTitlecase {
         ToTitlecase(CaseMappingIter::new(conversions::to_title(self)))
@@ -1982,6 +2067,7 @@ impl char {
     /// [to_ascii_lowercase]: #method.to_ascii_lowercase
     #[stable(feature = "ascii_methods_on_intrinsics", since = "1.23.0")]
     #[rustc_const_stable(feature = "const_ascii_methods_on_intrinsics", since = "1.52.0")]
+    #[expect(clippy::manual_ignore_case_cmp, reason = "implements eq_ignore_ascii_case")]
     #[inline]
     pub const fn eq_ignore_ascii_case(&self, other: &char) -> bool {
         self.to_ascii_lowercase() == other.to_ascii_lowercase()
@@ -2451,16 +2537,6 @@ impl char {
 }
 
 pub(crate) struct EscapeDebugExtArgs {
-    /// Escape Grapheme Extender codepoints?
-    ///
-    /// Note that this excludes
-    /// U+FF9E HALFWIDTH KATAKANA VOICED SOUND MARK
-    /// and U+FF9F HALFWIDTH KATAKANA SEMI-VOICED SOUND MARK,
-    /// which are never escaped, as graphically
-    /// they are not combining. See <https://github.com/microsoft/terminal/issues/18087>
-    /// for background on these characters.
-    pub(crate) escape_grapheme_extender: bool,
-
     /// Escape single quotes?
     pub(crate) escape_single_quote: bool,
 
@@ -2469,11 +2545,8 @@ pub(crate) struct EscapeDebugExtArgs {
 }
 
 impl EscapeDebugExtArgs {
-    pub(crate) const ESCAPE_ALL: Self = Self {
-        escape_grapheme_extender: true,
-        escape_single_quote: true,
-        escape_double_quote: true,
-    };
+    pub(crate) const ESCAPE_ALL: Self =
+        Self { escape_single_quote: true, escape_double_quote: true };
 }
 
 #[inline]

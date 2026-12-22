@@ -3,17 +3,17 @@ use std::ops::ControlFlow;
 use clippy_config::Conf;
 use clippy_utils::diagnostics::span_lint_and_sugg;
 use clippy_utils::msrvs::{self, Msrv};
-use clippy_utils::res::{MaybeDef, MaybeTypeckRes};
+use clippy_utils::res::{MaybeDef as _, MaybeTypeckRes as _};
 use clippy_utils::sugg::Sugg;
 use clippy_utils::visitors::is_const_evaluatable;
 use clippy_utils::{is_in_const_context, is_mutable, sym};
 use rustc_ast::Mutability;
+use rustc_attr_ir::lang_items::LangItem;
 use rustc_errors::Applicability;
-use rustc_hir::{Expr, ExprKind, HirId, LangItem};
-use rustc_lint::{LateContext, LateLintPass};
+use rustc_hir::{Expr, ExprKind, HirId};
+use rustc_lint::{LateContext, LateLintPass, impl_lint_pass, std_or_core};
 use rustc_middle::ty;
 use rustc_middle::ty::adjustment::{Adjust, DerefAdjustKind, OverloadedDeref};
-use rustc_session::impl_lint_pass;
 use rustc_span::Symbol;
 
 use crate::methods::is_clone_like;
@@ -51,18 +51,18 @@ declare_clippy_lint! {
     "cloning a reference for slice references"
 }
 
-impl_lint_pass!(ClonedRefToSliceRefs<'_> => [CLONED_REF_TO_SLICE_REFS]);
+impl_lint_pass!(ClonedRefToSliceRefs => [CLONED_REF_TO_SLICE_REFS]);
 
-pub struct ClonedRefToSliceRefs<'a> {
-    msrv: &'a Msrv,
+pub struct ClonedRefToSliceRefs {
+    msrv: Msrv,
 }
-impl<'a> ClonedRefToSliceRefs<'a> {
-    pub fn new(conf: &'a Conf) -> Self {
-        Self { msrv: &conf.msrv }
+impl ClonedRefToSliceRefs {
+    pub fn new(conf: &Conf) -> Self {
+        Self { msrv: conf.msrv.into() }
     }
 }
 
-impl<'tcx> LateLintPass<'tcx> for ClonedRefToSliceRefs<'_> {
+impl<'tcx> LateLintPass<'tcx> for ClonedRefToSliceRefs {
     fn check_expr(&mut self, cx: &LateContext<'tcx>, expr: &Expr<'tcx>) {
         // `&[foo.clone()]` expressions
         if let ExprKind::AddrOf(_, mutability, arr) = &expr.kind
@@ -88,7 +88,7 @@ impl<'tcx> LateLintPass<'tcx> for ClonedRefToSliceRefs<'_> {
             && (!is_mutable(cx, recv) || is_const_evaluatable(cx.tcx, cx.typeck_results(), recv))
 
             // get appropriate crate for `slice::from_ref`
-            && let Some(builtin_crate) = clippy_utils::std_or_core(cx)
+            && let Some(builtin_crate) = std_or_core(cx)
         {
             let mut applicability = Applicability::MachineApplicable;
             let sugg = Sugg::hir_with_context(cx, recv, expr.span.ctxt(), "_", &mut applicability);
@@ -143,7 +143,7 @@ fn is_needless_clone_or_equivalent<'tcx>(
     // being cloned, except for the following special cases:
     // 1. `OsString`, which is first dereferenced to `OsStr` and the borrowed as `&OsStr`.
     // 2. `PathBuf`, which is first dereferenced to `Path` and then borrowed as `&Path`.
-    let adjust_target_ty = if method_ret_ty == *method_recv_ty_inner {
+    let adjust_target_ty = if method_ret_ty == method_recv_ty_inner {
         method_ret_ty
     } else if let Some(after_special_case_ty_name @ (sym::OsStr | sym::Path)) = method_recv_ty_inner.opt_diag_name(cx)
         // Looking for the `OSString -> OSStr` or `PathBuf -> Path` adjustment in the abovementioned special cases

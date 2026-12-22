@@ -10,16 +10,16 @@ use rustc_hir::intravisit::{self, Visitor};
 use rustc_hir::{
     self as hir, Body, Closure, Expr, ExprKind, FnRetTy, HirId, LetStmt, LocalSource, PatKind,
 };
-use rustc_middle::bug;
 use rustc_middle::hir::nested_filter;
 use rustc_middle::ty::adjustment::{Adjust, Adjustment, AutoBorrow, DerefAdjustKind};
 use rustc_middle::ty::print::{FmtPrinter, PrettyPrinter, Print, Printer};
 use rustc_middle::ty::{
-    self, GenericArg, GenericArgKind, GenericArgsRef, GenericParamDefKind, InferConst,
-    IsSuggestable, Term, TermKind, Ty, TyCtxt, TypeFoldable, TypeFolder, TypeSuperFoldable,
-    TypeVisitableExt, TypeckResults,
+    self, GenericArg, GenericArgKind, GenericArgs, GenericParamDefKind, InferConst, IsSuggestable,
+    Term, TermKind, Ty, TyCtxt, TypeFoldable, TypeFolder, TypeSuperFoldable, TypeVisitableExt,
+    TypeckResults,
 };
-use rustc_span::{BytePos, DUMMY_SP, Ident, Span, sym};
+use rustc_next_trait_solver::solve::TyOrConstInferVar;
+use rustc_span::{BytePos, DUMMY_SP, Ident, Span, bug, sym};
 use tracing::{debug, instrument, warn};
 
 use super::nice_region_error::placeholder_error::Highlighted;
@@ -28,7 +28,7 @@ use crate::diagnostics::{
     SpecifyGenericParamsSuggestion,
 };
 use crate::error_reporting::TypeErrCtxt;
-use crate::infer::{InferCtxt, TyOrConstInferVar};
+use crate::infer::{InferCtxt, InferCtxtExt};
 
 pub enum TypeAnnotationNeeded {
     /// ```compile_fail,E0282
@@ -87,14 +87,14 @@ impl InferenceDiagnosticsData {
             ""
         } else if self.name == "_" {
             let displayed_ty = infcx
-                .resolve_vars_if_possible(in_type)
+                .deeply_resolve_ignoring_regions(in_type)
                 .fold_with(&mut ClosureEraser { infcx, depth: 0 });
             if displayed_ty.is_ty_or_numeric_infer() {
                 ""
             } else {
                 match displayed_ty
                     .walk()
-                    .filter_map(TyOrConstInferVar::maybe_from_generic_arg)
+                    .filter_map(TyOrConstInferVar::maybe_from_generic_arg::<TyCtxt<'tcx>>)
                     .take(2)
                     .count()
                 {
@@ -152,7 +152,7 @@ impl InferenceDiagnosticsParentData {
 }
 
 impl IntoDiagArg for UnderspecifiedArgKind {
-    fn into_diag_arg(self, _: &mut Option<std::path::PathBuf>) -> rustc_errors::DiagArgValue {
+    fn full_string(self) -> rustc_errors::DiagArgValue {
         let kind = match self {
             Self::Type { .. } => "type",
             Self::Const { is_parameter: true } => "const_with_param",
@@ -215,7 +215,7 @@ impl<'a, 'tcx> TypeFolder<TyCtxt<'tcx>> for ClosureEraser<'a, 'tcx> {
                     .collect();
                 let ty = Ty::new_adt(
                     self.cx(),
-                    *def,
+                    def,
                     self.cx().mk_args_from_iter(generics.into_iter().zip(args.iter()).map(
                         |(has_default, arg)| {
                             if arg.has_infer() {
@@ -307,7 +307,7 @@ fn ty_to_string<'tcx>(
     called_method_def_id: Option<DefId>,
 ) -> String {
     let mut p = fmt_printer(infcx, Namespace::TypeNS);
-    let ty = infcx.resolve_vars_if_possible(ty);
+    let ty = infcx.deeply_resolve_ignoring_regions(ty);
     // We use `fn` ptr syntax for closures, but this only works when the closure does not capture
     // anything. We also remove all type parameters that are fully known to the type system.
     let ty = ty.fold_with(&mut ClosureEraser { infcx, depth: 0 });
@@ -373,7 +373,7 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
         let tcx = self.tcx;
         match term.kind() {
             TermKind::Ty(ty) => {
-                if let ty::Infer(ty::TyVar(ty_vid)) = *ty.kind() {
+                if let ty::Infer(ty::TyVar(ty_vid)) = ty.kind() {
                     let var_origin = self.infcx.type_var_origin(ty_vid);
                     if let Some(def_id) = var_origin.param_def_id
                         // The `Self` param of a trait has the def-id of the trait,
@@ -506,7 +506,7 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
         should_label_span: bool,
         ty: Option<Ty<'tcx>>,
     ) -> Diag<'a> {
-        let term = self.resolve_vars_if_possible(term);
+        let term = self.deeply_resolve_ignoring_regions(term);
         let arg_data = self
             .extract_inference_diagnostics_data(term, ty::print::RegionHighlightMode::default());
 
@@ -518,14 +518,16 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
         };
 
         let mut local_visitor = FindInferSourceVisitor::new(self, typeck_results, term, ty);
+        let mut body_from_expansion = false;
         if let Some(body) =
             self.tcx.hir_maybe_body_owned_by(self.tcx.typeck_root_def_id_local(body_def_id))
         {
             let expr = body.value;
             local_visitor.visit_expr(expr);
+            body_from_expansion = body.value.span.from_expansion();
         }
 
-        let Some(InferSource { span, kind }) = local_visitor.infer_source else {
+        let Some(InferSource { span, mut kind }) = local_visitor.infer_source.take() else {
             let silence = if let DefKind::AssocFn = self.tcx.def_kind(body_def_id)
                 && let parent = self.tcx.local_parent(body_def_id)
                 && self.tcx.is_automatically_derived(parent.to_def_id())
@@ -551,6 +553,13 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
             return err;
         };
 
+        if matches!(error_code, TypeAnnotationNeeded::E0282)
+            && let InferSourceKind::LetBinding { local_id, annotation, .. } = &mut kind
+            && let Some(hint) = local_visitor.local_annotation_hint(*local_id)
+        {
+            *annotation = Some(hint);
+        }
+
         let (source_kind, name, long_ty_path) = kind.ty_localized_msg(self);
         let failure_span = if should_label_span && !failure_span.overlaps(span) {
             Some(failure_span)
@@ -565,8 +574,26 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
             term,
             &arg_data,
             typeck_results,
+            body_from_expansion,
             span,
         );
+        let delay_as_bug = match kind {
+            InferSourceKind::ClosureArg { kind, .. } if let PatKind::Err(_) = kind => {
+                // We will have already emitted an error about this pattern.
+                true
+            }
+            InferSourceKind::GenericArg { hir_id, argument_index, .. }
+                if let hir::Node::PathSegment(segment) = self.tcx.hir_node(hir_id)
+                    && let Some(args) = segment.args
+                    && let Some(hir::GenericArg::Type(ty)) = args.args.get(argument_index)
+                    && let hir::TyKind::Path(hir::QPath::Resolved(_, path)) = ty.kind
+                    && let Res::Err = path.res =>
+            {
+                // We have already emitted a name resolution error.
+                true
+            }
+            _ => false,
+        };
 
         let mut err = match error_code {
             TypeAnnotationNeeded::E0282 => self.dcx().create_err(AnnotationRequired {
@@ -595,8 +622,8 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
             }),
         };
         *err.long_ty_path() = long_ty_path;
-        if let InferSourceKind::ClosureArg { kind: PatKind::Err(_), .. } = kind {
-            // We will have already emitted an error about this pattern.
+        if delay_as_bug {
+            // We have already emitted an earlier more relevant error.
             err.downgrade_to_delayed_bug();
         }
         err
@@ -612,6 +639,8 @@ struct InferSource<'tcx> {
 #[derive(Debug)]
 enum InferSourceKind<'tcx> {
     LetBinding {
+        local_id: HirId,
+        annotation: Option<Ty<'tcx>>,
         insert_span: Span,
         pattern_name: Option<Ident>,
         ty: Ty<'tcx>,
@@ -627,7 +656,7 @@ enum InferSourceKind<'tcx> {
         argument_index: usize,
         generics_def_id: DefId,
         def_id: DefId,
-        generic_args: &'tcx [GenericArg<'tcx>],
+        generic_args: GenericArgs<'tcx>,
         have_turbofish: bool,
         hir_id: HirId,
     },
@@ -636,7 +665,7 @@ enum InferSourceKind<'tcx> {
         /// If the method has other arguments, this is ", " and the start of the first argument,
         /// while for methods without arguments this is ")" and the end of the method call.
         successor: (&'static str, BytePos),
-        args: GenericArgsRef<'tcx>,
+        args: GenericArgs<'tcx>,
         def_id: DefId,
     },
     ClosureReturn {
@@ -677,7 +706,7 @@ impl<'tcx> InferSourceKind<'tcx> {
                     || matches!(
                         ty.kind(),
                         ty::Adt(_, args)
-                        if args.types().count() == 0 && args.consts().count() == 0
+                        if args.terms().next().is_none()
                     )
                 {
                     // `ty` is either `_`, a primitive type like `u32` or a type with no type or
@@ -704,24 +733,31 @@ impl<'tcx> InferSourceKind<'tcx> {
         term: Term<'tcx>,
         arg_data: &'local InferenceDiagnosticsData,
         typeck_results: &TypeckResults<'tcx>,
+        body_from_expansion: bool,
         span: Span,
     ) -> Option<SourceKindSubdiag<'local>>
     where
         'tcx: 'local,
     {
         let subdiag = match *self {
-            InferSourceKind::LetBinding { insert_span, pattern_name, ty, def_id } => {
-                SourceKindSubdiag::LetLike {
-                    span: insert_span,
-                    name: pattern_name.map(|name| name.to_string()).unwrap_or_else(String::new),
-                    x_kind: arg_data.where_x_is_kind(infcx, ty),
-                    prefix_kind: arg_data.kind.clone(),
-                    prefix: arg_data.kind.try_get_prefix().unwrap_or_default(),
-                    arg_name: &arg_data.name,
-                    kind: if pattern_name.is_some() { "with_pattern" } else { "other" },
-                    type_name: ty_to_string(infcx, ty, def_id),
-                }
-            }
+            InferSourceKind::LetBinding {
+                insert_span,
+                pattern_name,
+                ty,
+                def_id,
+                annotation,
+                ..
+            } => SourceKindSubdiag::LetLike {
+                span: insert_span,
+                name: pattern_name.map(|name| name.to_string()).unwrap_or_else(String::new),
+                x_kind: arg_data.where_x_is_kind(infcx, ty),
+                prefix_kind: arg_data.kind.clone(),
+                prefix: arg_data.kind.try_get_prefix().unwrap_or_default(),
+                arg_name: &arg_data.name,
+                kind: if pattern_name.is_some() { "with_pattern" } else { "other" },
+                type_name: annotation
+                    .map_or_else(|| ty_to_string(infcx, ty, def_id), |ty| ty.to_string()),
+            },
             InferSourceKind::ClosureArg { insert_span, ty, .. } => SourceKindSubdiag::LetLike {
                 span: insert_span,
                 name: String::new(),
@@ -783,7 +819,7 @@ impl<'tcx> InferSourceKind<'tcx> {
                     }
                 } else {
                     let mut p = fmt_printer(infcx, Namespace::TypeNS);
-                    p.comma_sep(generic_args.iter().copied().map(|arg| {
+                    p.comma_sep(generic_args.iter().map(|arg| {
                         if arg.is_suggestable(tcx, true) {
                             used_fallback = true;
                             return arg;
@@ -798,7 +834,7 @@ impl<'tcx> InferSourceKind<'tcx> {
                     p.into_buffer()
                 };
 
-                let suggestion = if have_turbofish {
+                let suggestion = if have_turbofish || body_from_expansion {
                     None
                 } else if generic_args.len() == 1 && used_fallback {
                     match param.kind {
@@ -882,10 +918,11 @@ impl<'tcx> InferSourceKind<'tcx> {
 #[derive(Debug)]
 struct InsertableGenericArgs<'tcx> {
     insert_span: Span,
-    args: GenericArgsRef<'tcx>,
+    args: GenericArgs<'tcx>,
     generics_def_id: DefId,
     def_id: DefId,
     have_turbofish: bool,
+    hir_id: HirId,
 }
 
 /// A visitor which searches for the "best" spot to use in the inference error.
@@ -908,6 +945,120 @@ struct FindInferSourceVisitor<'a, 'tcx> {
 }
 
 impl<'a, 'tcx> FindInferSourceVisitor<'a, 'tcx> {
+    /// Find an annotation candidate from a binding's uses after inference has failed.
+    /// For example, the return type can supply `Vec<i32>` for the local annotation here:
+    ///
+    /// ```ignore (illustrative)
+    /// fn values() -> Vec<i32> {
+    ///     let mut value = Default::default();
+    ///     value.push(1); // E0282: suggest `let mut value: Vec<i32> = ...`.
+    ///     value
+    /// }
+    /// ```
+    ///
+    /// This only supplies suggestion text; it does not constrain the local during type checking.
+    /// Return the first compatible candidate, or leave the existing suggestion unchanged.
+    fn local_annotation_hint(&self, local_id: HirId) -> Option<Ty<'tcx>> {
+        let tcx = self.tecx.tcx;
+        let hir::Node::LetStmt(local) = tcx.hir_node(local_id) else { return None };
+        // Only simple binding declarations are supported. For
+        // `let (a, b) = Default::default(); ...; b`, the return type describes `b`,
+        // not the whole pattern. Inferring an annotation for `(a, b)` is not handled yet.
+        let PatKind::Binding(_, binding, _, None) = local.pat.kind else { return None };
+        let owner = tcx.hir_enclosing_body_owner(local_id);
+        let body = tcx.hir_maybe_body_owned_by(owner)?;
+        let return_ty = || {
+            matches!(tcx.def_kind(owner), DefKind::Fn | DefKind::AssocFn).then(|| {
+                // Local annotations do not need the signature's bound lifetime names.
+                tcx.instantiate_bound_regions_with_erased(
+                    tcx.fn_sig(owner).instantiate_identity().skip_norm_wip(),
+                )
+                .output()
+            })
+        };
+
+        struct Uses<'tcx> {
+            binding: HirId,
+            exprs: Vec<&'tcx Expr<'tcx>>,
+        }
+        impl<'tcx> Visitor<'tcx> for Uses<'tcx> {
+            fn visit_expr(&mut self, expr: &'tcx Expr<'tcx>) {
+                if let ExprKind::Path(hir::QPath::Resolved(None, path)) = expr.kind
+                    && path.res == Res::Local(self.binding)
+                {
+                    self.exprs.push(expr);
+                }
+                intravisit::walk_expr(self, expr);
+            }
+        }
+        let mut uses = Uses { binding, exprs: Vec::new() };
+        uses.visit_expr(body.value);
+        for expr in uses.exprs {
+            let mut child = expr.hir_id;
+            let mut tuple_fields = Vec::new();
+            let mut hint = None;
+            for (parent_id, parent) in tcx.hir_parent_iter(child) {
+                match parent {
+                    hir::Node::Block(block) if block.expr.is_some_and(|e| e.hir_id == child) => {}
+                    hir::Node::Expr(parent) => match parent.kind {
+                        ExprKind::Block(..) | ExprKind::DropTemps(_) => {}
+                        ExprKind::Tup(fields) => {
+                            tuple_fields.push(fields.iter().position(|e| e.hir_id == child)?);
+                        }
+                        ExprKind::Ret(_) => {
+                            hint = return_ty();
+                            break;
+                        }
+                        _ => break,
+                    },
+                    hir::Node::LetStmt(outer) if outer.ty.is_some() => {
+                        // For `let nums: Vec<i32> = { ...; value };`, use the outer annotation.
+                        // Its initializer is still being checked, so typeck results may lack its
+                        // type. GatherLocalsVisitor has already lowered it into `FnCtxt.locals`.
+                        hint = self.opt_node_type(outer.hir_id).or_else(|| {
+                            self.tecx.local_types.as_ref()?.get(&outer.hir_id).copied()
+                        });
+                        break;
+                    }
+                    hir::Node::Item(_) | hir::Node::ImplItem(_) | hir::Node::TraitItem(_) => {
+                        if child == body.value.hir_id {
+                            hint = return_ty();
+                        }
+                        break;
+                    }
+                    _ => break,
+                }
+                child = parent_id;
+            }
+            let Some(mut hint) = hint else { continue };
+            for index in tuple_fields.into_iter().rev() {
+                let ty::Tuple(fields) = hint.kind() else { return None };
+                hint = *fields.get(index)?;
+            }
+            // A coercion target need not be the local's type: e.g. a `Box<dyn Trait>` return
+            // may come from `Box<Concrete>`. Conservatively skip dyn/alias types and require a
+            // printable candidate without unresolved type or const inference variables.
+            if hint.has_non_region_infer()
+                || !hint.is_suggestable(tcx, false)
+                || hint.walk().any(|arg| {
+                    matches!(arg.kind(), GenericArgKind::Type(ty)
+                    if matches!(ty.kind(), ty::Dynamic(..) | ty::Alias(..)))
+                })
+            {
+                continue;
+            }
+            // This only probes equality and the obligations it introduces, not pending
+            // initializer obligations or method lookups that already failed.
+            // These remain best-effort hints, not machine-applicable fixes.
+            if let Some(local_ty) = self.opt_node_type(local_id)
+                && self.tecx.can_eq(tcx.param_env(owner), local_ty, hint)
+            {
+                return Some(hint);
+            }
+        }
+        None
+    }
+
     fn new(
         tecx: &'a TypeErrCtxt<'a, 'tcx>,
         typeck_results: &'a TypeckResults<'tcx>,
@@ -945,7 +1096,7 @@ impl<'a, 'tcx> FindInferSourceVisitor<'a, 'tcx> {
                 }
             }
             fn ty_cost(self, ty: Ty<'tcx>) -> usize {
-                match *ty.kind() {
+                match ty.kind() {
                     ty::Closure(..) => 1000,
                     ty::FnDef(..) => 150,
                     ty::FnPtr(..) => 30,
@@ -953,7 +1104,7 @@ impl<'a, 'tcx> FindInferSourceVisitor<'a, 'tcx> {
                         5 + self
                             .tcx
                             .generics_of(def.did())
-                            .own_args_no_defaults(self.tcx, args)
+                            .own_args_no_defaults(self.tcx, args.as_slice())
                             .iter()
                             .map(|&arg| self.arg_cost(arg))
                             .sum::<usize>()
@@ -978,7 +1129,7 @@ impl<'a, 'tcx> FindInferSourceVisitor<'a, 'tcx> {
                     DefKind::Variant | DefKind::Ctor(CtorOf::Variant, _) => 15,
                     _ => 10,
                 };
-                variant_cost + generic_args.iter().map(|&arg| ctx.arg_cost(arg)).sum::<usize>()
+                variant_cost + generic_args.iter().map(|arg| ctx.arg_cost(arg)).sum::<usize>()
             }
             InferSourceKind::FullyQualifiedMethodCall { args, .. } => {
                 20 + args.iter().map(|arg| ctx.arg_cost(arg)).sum::<usize>()
@@ -1016,14 +1167,14 @@ impl<'a, 'tcx> FindInferSourceVisitor<'a, 'tcx> {
         }
     }
 
-    fn node_args_opt(&self, hir_id: HirId) -> Option<GenericArgsRef<'tcx>> {
+    fn node_args_opt(&self, hir_id: HirId) -> Option<GenericArgs<'tcx>> {
         let args = self.typeck_results.node_args_opt(hir_id);
-        self.tecx.resolve_vars_if_possible(args)
+        self.tecx.deeply_resolve_ignoring_regions(args)
     }
 
     fn opt_node_type(&self, hir_id: HirId) -> Option<Ty<'tcx>> {
         let ty = self.typeck_results.node_type_opt(hir_id);
-        self.tecx.resolve_vars_if_possible(ty)
+        self.tecx.deeply_resolve_ignoring_regions(ty)
     }
 
     // Check whether this generic argument is the inference variable we
@@ -1037,7 +1188,7 @@ impl<'a, 'tcx> FindInferSourceVisitor<'a, 'tcx> {
             (GenericArgKind::Type(inner_ty), TermKind::Ty(target_ty)) => {
                 use ty::{Infer, TyVar};
                 match (inner_ty.kind(), target_ty.kind()) {
-                    (&Infer(TyVar(a_vid)), &Infer(TyVar(b_vid))) => {
+                    (Infer(TyVar(a_vid)), Infer(TyVar(b_vid))) => {
                         self.tecx.sub_unification_table_root_var(a_vid)
                             == self.tecx.sub_unification_table_root_var(b_vid)
                     }
@@ -1154,6 +1305,7 @@ impl<'a, 'tcx> FindInferSourceVisitor<'a, 'tcx> {
                             generics_def_id: def_id,
                             def_id,
                             have_turbofish,
+                            hir_id: expr.hir_id,
                         }
                     };
                     return Box::new(insertable.into_iter());
@@ -1168,7 +1320,7 @@ impl<'a, 'tcx> FindInferSourceVisitor<'a, 'tcx> {
     fn resolved_path_inferred_arg_iter(
         &self,
         path: &'tcx hir::Path<'tcx>,
-        args: GenericArgsRef<'tcx>,
+        args: GenericArgs<'tcx>,
     ) -> impl Iterator<Item = InsertableGenericArgs<'tcx>> + 'tcx {
         let tcx = self.tecx.tcx;
         let have_turbofish = path.segments.iter().any(|segment| {
@@ -1193,6 +1345,7 @@ impl<'a, 'tcx> FindInferSourceVisitor<'a, 'tcx> {
                 generics_def_id,
                 def_id: path.res.def_id(),
                 have_turbofish,
+                hir_id: path.segments.last().unwrap().hir_id,
             }
         };
 
@@ -1213,6 +1366,7 @@ impl<'a, 'tcx> FindInferSourceVisitor<'a, 'tcx> {
                     generics_def_id,
                     def_id: res.def_id(),
                     have_turbofish,
+                    hir_id: segment.hir_id,
                 })
             })
             .chain(last_segment_using_path_data)
@@ -1221,7 +1375,7 @@ impl<'a, 'tcx> FindInferSourceVisitor<'a, 'tcx> {
     fn path_inferred_arg_iter(
         &self,
         hir_id: HirId,
-        args: GenericArgsRef<'tcx>,
+        args: GenericArgs<'tcx>,
         qpath: &'tcx hir::QPath<'tcx>,
     ) -> Box<dyn Iterator<Item = InsertableGenericArgs<'tcx>> + 'a> {
         let tcx = self.tecx.tcx;
@@ -1246,6 +1400,7 @@ impl<'a, 'tcx> FindInferSourceVisitor<'a, 'tcx> {
                         generics_def_id: def_id,
                         def_id,
                         have_turbofish: false,
+                        hir_id: segment.hir_id,
                     })
                 };
 
@@ -1341,6 +1496,8 @@ impl<'a, 'tcx> Visitor<'tcx> for FindInferSourceVisitor<'a, 'tcx> {
                     self.update_infer_source(InferSource {
                         span: local.pat.span,
                         kind: InferSourceKind::LetBinding {
+                            local_id: local.hir_id,
+                            annotation: None,
                             insert_span: local.pat.span.shrink_to_hi(),
                             pattern_name: local.pat.simple_ident(),
                             ty,
@@ -1360,7 +1517,9 @@ impl<'a, 'tcx> Visitor<'tcx> for FindInferSourceVisitor<'a, 'tcx> {
                 "param: span {:?}, ty_span {:?}, pat.span {:?}",
                 param.span, param.ty_span, param.pat.span
             );
-            if param.ty_span != param.pat.span {
+            // Async lowering such as closure parameters changes the pattern's expansion context,
+            // but preserves the original source span for its implicit type, issue #139150
+            if param.ty_span.lo_hi() != param.pat.span.lo_hi() {
                 debug!("skipping param: has explicit type");
                 continue;
             }
@@ -1369,9 +1528,9 @@ impl<'a, 'tcx> Visitor<'tcx> for FindInferSourceVisitor<'a, 'tcx> {
 
             if self.generic_arg_contains_target(param_ty.into()) {
                 self.update_infer_source(InferSource {
-                    span: param.pat.span,
+                    span: param.ty_span,
                     kind: InferSourceKind::ClosureArg {
-                        insert_span: param.pat.span.shrink_to_hi(),
+                        insert_span: param.ty_span.shrink_to_hi(),
                         ty: param_ty,
                         kind: param.pat.kind,
                     },
@@ -1404,16 +1563,19 @@ impl<'a, 'tcx> Visitor<'tcx> for FindInferSourceVisitor<'a, 'tcx> {
                 generics_def_id,
                 def_id,
                 have_turbofish,
+                hir_id,
             } = args;
             let generics = tcx.generics_of(generics_def_id);
             if let Some(argument_index) = generics
-                .own_args(args)
+                .own_args(args.as_slice())
                 .iter()
                 .position(|&arg| self.generic_arg_contains_target(arg))
             {
-                let args = self.tecx.resolve_vars_if_possible(args);
-                let generic_args =
-                    &generics.own_args_no_defaults(tcx, args)[generics.own_counts().lifetimes..];
+                let args = self.tecx.deeply_resolve_ignoring_regions(args);
+                let generic_args = tcx.mk_args(
+                    &generics.own_args_no_defaults(tcx, args.as_slice())
+                        [generics.own_counts().lifetimes..],
+                );
                 let span = match expr.kind {
                     ExprKind::MethodCall(segment, ..)
                         if have_turbofish
@@ -1442,7 +1604,7 @@ impl<'a, 'tcx> Visitor<'tcx> for FindInferSourceVisitor<'a, 'tcx> {
                         def_id,
                         generic_args,
                         have_turbofish,
-                        hir_id: expr.hir_id,
+                        hir_id,
                     },
                 });
             }
@@ -1490,11 +1652,16 @@ impl<'a, 'tcx> Visitor<'tcx> for FindInferSourceVisitor<'a, 'tcx> {
             // segment. This leads to ICE's when emitting `multipart_suggestion`.
             && tcx.hir_opt_delegation_sig_id(expr.hir_id.owner.def_id).is_none()
         {
+            let method = path.ident.span;
             let successor =
-                method_args.get(0).map_or_else(|| (")", span.hi()), |arg| (", ", arg.span.lo()));
-            let args = self.tecx.resolve_vars_if_possible(args);
+                method_args.first().map_or_else(|| (")", span.hi()), |arg| (", ", arg.span.lo()));
+            // Macros can reorder tokens while preserving their call-site spans.
+            if !(receiver.span.hi() < method.lo() && method.hi() < successor.1) {
+                return;
+            }
+            let args = self.tecx.deeply_resolve_ignoring_regions(args);
             self.update_infer_source(InferSource {
-                span: path.ident.span,
+                span: method,
                 kind: InferSourceKind::FullyQualifiedMethodCall {
                     receiver,
                     successor,

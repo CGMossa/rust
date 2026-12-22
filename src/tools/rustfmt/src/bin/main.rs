@@ -6,50 +6,71 @@ use io::Error as IoError;
 use thiserror::Error;
 
 use rustfmt_nightly as rustfmt;
-use tracing_subscriber::EnvFilter;
 
 use std::collections::HashMap;
 use std::env;
 use std::fs::File;
 use std::io::{self, Read, Write, stdout};
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 use std::str::FromStr;
 
 use getopts::{Matches, Options};
 
 use crate::rustfmt::{
     CliOptions, Color, Config, Edition, EmitMode, FileLines, FileName,
-    FormatReportFormatterBuilder, Input, Session, StyleEdition, Verbosity, Version, load_config,
+    FormatReportFormatterBuilder, Input, Session, StyleEdition, Verbosity, Version,
+    is_nightly_channel, load_config,
 };
 
 const BUG_REPORT_URL: &str = "https://github.com/rust-lang/rustfmt/issues/new?labels=bug";
 
 // N.B. these crates are loaded from the sysroot, so they need extern crate.
 extern crate rustc_driver;
+extern crate rustc_session;
 
-fn main() {
+// Override the C allocator in the same way that the `rustc` binary would do.
+rustc_driver::override_c_allocator_in_binary!();
+
+use rustc_session::EarlyDiagCtxt;
+use rustc_session::output::ErrorOutputType;
+
+fn main() -> ExitCode {
     rustc_driver::install_ice_hook(BUG_REPORT_URL, |_| ());
 
-    tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::from_env("RUSTFMT_LOG"))
-        .init();
+    setup_tracing();
+
     let opts = make_opts();
 
     let exit_code = match execute(&opts) {
         Ok(code) => code,
         Err(e) => {
             eprintln!("{e:#}");
-            1
+            ExitCode::FAILURE
         }
     };
     // Make sure standard output is flushed before we exit.
     std::io::stdout().flush().unwrap();
 
-    // Exit with given exit code.
-    //
-    // NOTE: this immediately terminates the process without doing any cleanup,
-    // so make sure to finish all necessary cleanup before this is called.
-    std::process::exit(exit_code);
+    exit_code
+}
+
+fn setup_tracing() {
+    use tracing_subscriber::EnvFilter;
+    use tracing_subscriber::layer::SubscriberExt;
+    use tracing_subscriber::util::SubscriberInitExt;
+    use tracing_tree::HierarchicalLayer;
+
+    let layer = HierarchicalLayer::default()
+        .with_writer(std::io::stderr)
+        .with_targets(true)
+        .with_bracketed_fields(true)
+        .with_indent_amount(2);
+
+    tracing_subscriber::registry()
+        .with(EnvFilter::from_env("RUSTFMT_LOG"))
+        .with(layer)
+        .init();
 }
 
 /// Rustfmt operations.
@@ -77,12 +98,6 @@ pub enum OperationError {
     /// An unknown help topic was requested.
     #[error("Unknown help topic: `{0}`.")]
     UnknownHelpTopic(String),
-    /// An unknown print-config option was requested.
-    #[error("Unknown print-config option: `{0}`.")]
-    UnknownPrintConfigTopic(String),
-    /// Attempt to generate a minimal config from standard input.
-    #[error("The `--print-config=minimal` option doesn't work with standard input.")]
-    MinimalPathWithStdin,
     /// An io error during reading or writing.
     #[error("{0}")]
     IoError(IoError),
@@ -90,6 +105,21 @@ pub enum OperationError {
     /// supported with standard input.
     #[error("Emit mode {0} not supported with standard output.")]
     StdinBadEmit(EmitMode),
+    #[error(transparent)]
+    PrintConfig(PrintConfigError),
+}
+
+// Errors related to the '--print-config' option.
+#[derive(Error, Debug)]
+pub enum PrintConfigError {
+    /// An unknown print-config option was requested.
+    #[error("Unknown print-config option: `{0}`.")]
+    UnknownOption(String),
+    #[error("The `--print-config=minimal` option requires an output path to write to")]
+    MinimalPathNoPath,
+    /// Attempt to generate a minimal config from standard input.
+    #[error("The `--print-config=minimal` option doesn't work with standard input.")]
+    MinimalPathWithStdin,
 }
 
 impl From<IoError> for OperationError {
@@ -114,7 +144,7 @@ fn make_opts() -> Options {
         "Run in 'check' mode. Exits with 0 if input is formatted correctly. Exits \
          with 1 and prints a diff if formatting is required.",
     );
-    let is_nightly = is_nightly();
+    let is_nightly = is_nightly_channel!();
     let emit_opts = if is_nightly {
         "[files|stdout|coverage|checkstyle|json]"
     } else {
@@ -133,12 +163,6 @@ fn make_opts() -> Options {
         "",
         "edition",
         "Rust edition to use",
-        "[2015|2018|2021|2024]",
-    );
-    opts.optopt(
-        "",
-        "style-edition",
-        "The edition of the Style Guide (unstable).",
         "[2015|2018|2021|2024]",
     );
     opts.optopt(
@@ -216,31 +240,32 @@ fn make_opts() -> Options {
     opts
 }
 
-fn is_nightly() -> bool {
-    option_env!("CFG_RELEASE_CHANNEL").map_or(true, |c| c == "nightly" || c == "dev")
-}
+fn execute(opts: &Options) -> Result<ExitCode> {
+    let early_dcx = EarlyDiagCtxt::new(ErrorOutputType::default());
+    let cmdline_args = env::args().skip(1).collect::<Vec<String>>();
+    // if we saw a `@path` arg, read arguments from that file and merge them with the other
+    // arguments.
+    let args = rustc_driver::args::arg_expand_all(&early_dcx, &cmdline_args);
 
-// Returned i32 is an exit code
-fn execute(opts: &Options) -> Result<i32> {
-    let matches = opts.parse(env::args().skip(1))?;
+    let matches = opts.parse(&args)?;
     let options = GetOptsOptions::from_matches(&matches)?;
 
     match determine_operation(&matches)? {
         Operation::Help(HelpOp::None) => {
             print_usage_to_stdout(opts, "");
-            Ok(0)
+            Ok(ExitCode::SUCCESS)
         }
         Operation::Help(HelpOp::Config) => {
             Config::print_docs(&mut stdout(), options.unstable_features);
-            Ok(0)
+            Ok(ExitCode::SUCCESS)
         }
         Operation::Help(HelpOp::FileLines) => {
             print_help_file_lines();
-            Ok(0)
+            Ok(ExitCode::SUCCESS)
         }
         Operation::Version => {
             print_version();
-            Ok(0)
+            Ok(ExitCode::SUCCESS)
         }
         Operation::ConfigOutputDefault { path } => {
             let toml = Config::default().all_options().to_toml()?;
@@ -250,7 +275,7 @@ fn execute(opts: &Options) -> Result<i32> {
             } else {
                 io::stdout().write_all(toml.as_bytes())?;
             }
-            Ok(0)
+            Ok(ExitCode::SUCCESS)
         }
         Operation::ConfigOutputCurrent { path } => {
             let path = match path {
@@ -265,7 +290,7 @@ fn execute(opts: &Options) -> Result<i32> {
             let toml = config.all_options().to_toml()?;
             io::stdout().write_all(toml.as_bytes())?;
 
-            Ok(0)
+            Ok(ExitCode::SUCCESS)
         }
         Operation::Stdin { input } => format_string(input, options),
         Operation::Format {
@@ -275,7 +300,7 @@ fn execute(opts: &Options) -> Result<i32> {
     }
 }
 
-fn format_string(input: String, options: GetOptsOptions) -> Result<i32> {
+fn format_string(input: String, options: GetOptsOptions) -> Result<ExitCode> {
     // try to read config from local directory
     let (mut config, _) = load_config(Some(Path::new(".")), Some(options.clone()))?;
 
@@ -321,9 +346,9 @@ fn format_string(input: String, options: GetOptsOptions) -> Result<i32> {
     format_and_emit_report(&mut session, Input::Text(input));
 
     let exit_code = if session.has_operational_errors() || session.has_parsing_errors() {
-        1
+        ExitCode::FAILURE
     } else {
-        0
+        ExitCode::SUCCESS
     };
     Ok(exit_code)
 }
@@ -332,7 +357,7 @@ fn format(
     files: Vec<PathBuf>,
     minimal_config_path: Option<String>,
     options: &GetOptsOptions,
-) -> Result<i32> {
+) -> Result<ExitCode> {
     options.verify_file_lines(&files);
     let (config, config_path) = load_config(None, Some(options.clone()))?;
 
@@ -388,9 +413,9 @@ fn format(
         || session.has_parsing_errors()
         || ((session.has_diff() || session.has_check_errors()) && options.check)
     {
-        1
+        ExitCode::FAILURE
     } else {
-        0
+        ExitCode::SUCCESS
     };
     Ok(exit_code)
 }
@@ -429,7 +454,11 @@ fn print_usage_to_stdout(opts: &Options, reason: &str) {
         format!("{reason}\n\n")
     };
     let msg = format!("{sep}Format Rust code\n\nusage: rustfmt [options] <file>...");
-    println!("{}", opts.usage(&msg));
+    print!("{}", opts.usage(&msg));
+    println!(
+        "    @path               Read newline separated options from the file at `path`. \
+        Can be specified more than once."
+    );
 }
 
 fn print_help_file_lines() {
@@ -474,29 +503,30 @@ fn determine_operation(matches: &Matches) -> Result<Operation, OperationError> {
 
         return match topic.as_str() {
             "config" => Ok(Operation::Help(HelpOp::Config)),
-            "file-lines" if is_nightly() => Ok(Operation::Help(HelpOp::FileLines)),
+            "file-lines" if is_nightly_channel!() => Ok(Operation::Help(HelpOp::FileLines)),
             _ => Err(OperationError::UnknownHelpTopic(topic)),
         };
     }
     let mut free_matches = matches.free.iter();
 
-    let mut minimal_config_path = None;
-    if let Some(kind) = matches.opt_str("print-config") {
-        let path = free_matches.next().cloned();
-        match kind.as_str() {
-            "default" => return Ok(Operation::ConfigOutputDefault { path }),
-            "current" => return Ok(Operation::ConfigOutputCurrent { path }),
-            "minimal" => {
-                minimal_config_path = path;
-                if minimal_config_path.is_none() {
-                    eprintln!("WARNING: PATH required for `--print-config minimal`.");
+    let minimal_config_path = match matches.opt_str("print-config") {
+        None => None,
+        Some(kind) => {
+            let path = free_matches.next().cloned();
+            match kind.as_str() {
+                "default" => return Ok(Operation::ConfigOutputDefault { path }),
+                "current" => return Ok(Operation::ConfigOutputCurrent { path }),
+                "minimal" => Some(path.ok_or(OperationError::PrintConfig(
+                    PrintConfigError::MinimalPathNoPath,
+                ))?),
+                _ => {
+                    return Err(OperationError::PrintConfig(
+                        PrintConfigError::UnknownOption(kind),
+                    ));
                 }
             }
-            _ => {
-                return Err(OperationError::UnknownPrintConfigTopic(kind));
-            }
         }
-    }
+    };
 
     if matches.opt_present("version") {
         return Ok(Operation::Version);
@@ -514,7 +544,9 @@ fn determine_operation(matches: &Matches) -> Result<Operation, OperationError> {
     // if no file argument is supplied, read from stdin
     if files.is_empty() {
         if minimal_config_path.is_some() {
-            return Err(OperationError::MinimalPathWithStdin);
+            return Err(OperationError::PrintConfig(
+                PrintConfigError::MinimalPathWithStdin,
+            ));
         }
         let mut buffer = String::new();
         io::stdin().read_to_string(&mut buffer)?;
@@ -559,7 +591,7 @@ impl GetOptsOptions {
             return Err(format_err!("Can't use both `--verbose` and `--quiet`"));
         }
 
-        let rust_nightly = is_nightly();
+        let rust_nightly = is_nightly_channel!();
 
         if rust_nightly {
             options.unstable_features = matches.opt_present("unstable-features");
@@ -630,12 +662,26 @@ impl GetOptsOptions {
             options.emit_mode = Some(emit_mode_from_emit_str(emit_str)?);
         }
 
+        if options.inline_config.contains_key("emit_mode") {
+            if options.check {
+                return Err(format_err!(
+                    "Invalid to use `--config=emit_mode=<mode>` and `--check`"
+                ));
+            }
+            if options.emit_mode.is_some() {
+                return Err(format_err!(
+                    "Invalid to use `--config=emit_mode=<mode>` and `--emit`"
+                ));
+            }
+        }
+
         if let Some(ref edition_str) = matches.opt_str("edition") {
             options.edition = Some(edition_from_edition_str(edition_str)?);
         }
 
         if let Some(ref edition_str) = matches.opt_str("style-edition") {
-            options.style_edition = Some(style_edition_from_style_edition_str(edition_str)?);
+            let style_edition = style_edition_from_style_edition_str(edition_str)?;
+            options.style_edition = Some(style_edition);
         }
 
         if matches.opt_present("backup") {
@@ -662,10 +708,6 @@ impl GetOptsOptions {
                 Ok(color) => options.color = Some(color),
                 _ => return Err(format_err!("Invalid color: {}", color)),
             }
-        }
-
-        if let Some(ref edition_str) = matches.opt_str("style-edition") {
-            options.style_edition = Some(style_edition_from_style_edition_str(edition_str)?);
         }
 
         Ok(options)
@@ -777,7 +819,15 @@ fn style_edition_from_style_edition_str(edition_str: &str) -> Result<StyleEditio
         "2018" => Ok(StyleEdition::Edition2018),
         "2021" => Ok(StyleEdition::Edition2021),
         "2024" => Ok(StyleEdition::Edition2024),
-        "2027" => Ok(StyleEdition::Edition2027),
+        "2027" => {
+            if is_nightly_channel!() {
+                Ok(StyleEdition::Edition2027)
+            } else {
+                Err(format_err!(
+                    "`--style-edition=2027` is only available on the nightly channel"
+                ))
+            }
+        }
         _ => Err(format_err!("Invalid value for `--style-edition`")),
     }
 }
@@ -797,13 +847,12 @@ fn emit_mode_from_emit_str(emit_str: &str) -> Result<EmitMode> {
 #[allow(dead_code)]
 mod test {
     use super::*;
-    use rustfmt_config_proc_macro::nightly_only_test;
+    use rustfmt_config_proc_macro::{nightly_only_test, stable_only_test};
 
     fn get_config<O: CliOptions>(path: Option<&Path>, options: Option<O>) -> Config {
         load_config(path, options).unwrap().0
     }
 
-    #[nightly_only_test]
     #[test]
     fn flag_sets_style_edition_override_correctly() {
         let mut options = GetOptsOptions::default();
@@ -812,7 +861,6 @@ mod test {
         assert_eq!(config.style_edition(), StyleEdition::Edition2024);
     }
 
-    #[nightly_only_test]
     #[test]
     fn edition_sets_style_edition_override_correctly() {
         let mut options = GetOptsOptions::default();
@@ -821,7 +869,6 @@ mod test {
         assert_eq!(config.style_edition(), StyleEdition::Edition2024);
     }
 
-    #[nightly_only_test]
     #[test]
     fn version_sets_style_edition_override_correctly() {
         let mut options = GetOptsOptions::default();
@@ -830,7 +877,37 @@ mod test {
         assert_eq!(config.style_edition(), StyleEdition::Edition2024);
     }
 
-    #[nightly_only_test]
+    #[test]
+    fn emit_mode_from_inline_config_is_rejected() {
+        // Regression for #6999.
+        let emit_modes = [
+            "Files",
+            "Stdout",
+            "Coverage",
+            "Checkstyle",
+            "Json",
+            "ModifiedLines",
+            "Diff",
+        ];
+        for mode in emit_modes {
+            let config = format!("emit_mode={mode}");
+
+            let matches = make_opts().parse(["--check", "--config", &config]).unwrap();
+            assert!(
+                GetOptsOptions::from_matches(&matches).is_err(),
+                "`--check` with `--config={config}` should be rejected"
+            );
+
+            let matches = make_opts()
+                .parse(["--emit", "stdout", "--config", &config])
+                .unwrap();
+            assert!(
+                GetOptsOptions::from_matches(&matches).is_err(),
+                "`--emit` with `--config={config}` should be rejected"
+            );
+        }
+    }
+
     #[test]
     fn version_config_file_sets_style_edition_override_correctly() {
         let options = GetOptsOptions::default();
@@ -839,7 +916,6 @@ mod test {
         assert_eq!(config.style_edition(), StyleEdition::Edition2024);
     }
 
-    #[nightly_only_test]
     #[test]
     fn style_edition_flag_has_correct_precedence_over_edition() {
         let mut options = GetOptsOptions::default();
@@ -849,7 +925,6 @@ mod test {
         assert_eq!(config.style_edition(), StyleEdition::Edition2021);
     }
 
-    #[nightly_only_test]
     #[test]
     fn style_edition_flag_has_correct_precedence_over_version() {
         let mut options = GetOptsOptions::default();
@@ -859,7 +934,6 @@ mod test {
         assert_eq!(config.style_edition(), StyleEdition::Edition2018);
     }
 
-    #[nightly_only_test]
     #[test]
     fn style_edition_flag_has_correct_precedence_over_edition_version() {
         let mut options = GetOptsOptions::default();
@@ -870,7 +944,6 @@ mod test {
         assert_eq!(config.style_edition(), StyleEdition::Edition2021);
     }
 
-    #[nightly_only_test]
     #[test]
     fn style_edition_inline_has_correct_precedence_over_edition_version() {
         let mut options = GetOptsOptions::default();
@@ -883,7 +956,6 @@ mod test {
         assert_eq!(config.style_edition(), StyleEdition::Edition2024);
     }
 
-    #[nightly_only_test]
     #[test]
     fn style_edition_config_file_trumps_edition_flag_version_inline() {
         let mut options = GetOptsOptions::default();
@@ -894,7 +966,6 @@ mod test {
         assert_eq!(config.style_edition(), StyleEdition::Edition2024);
     }
 
-    #[nightly_only_test]
     #[test]
     fn style_edition_config_file_trumps_edition_config_and_version_inline() {
         let mut options = GetOptsOptions::default();
@@ -907,7 +978,6 @@ mod test {
         assert_eq!(config.edition(), Edition::Edition2024);
     }
 
-    #[nightly_only_test]
     #[test]
     fn version_config_trumps_edition_config_and_flag() {
         let mut options = GetOptsOptions::default();
@@ -917,7 +987,6 @@ mod test {
         assert_eq!(config.style_edition(), StyleEdition::Edition2024);
     }
 
-    #[nightly_only_test]
     #[test]
     fn style_edition_config_file_trumps_version_config() {
         let options = GetOptsOptions::default();
@@ -928,7 +997,6 @@ mod test {
         assert_eq!(config.style_edition(), StyleEdition::Edition2021);
     }
 
-    #[nightly_only_test]
     #[test]
     fn style_edition_config_file_trumps_edition_version_config() {
         let options = GetOptsOptions::default();
@@ -939,7 +1007,6 @@ mod test {
         assert_eq!(config.style_edition(), StyleEdition::Edition2021);
     }
 
-    #[nightly_only_test]
     #[test]
     fn correct_defaults_for_style_edition_loaded() {
         let mut options = GetOptsOptions::default();
@@ -948,7 +1015,6 @@ mod test {
         assert_eq!(config.style_edition(), StyleEdition::Edition2024);
     }
 
-    #[nightly_only_test]
     #[test]
     fn style_edition_defaults_overridden_from_config() {
         let options = GetOptsOptions::default();
@@ -960,7 +1026,6 @@ mod test {
         assert_eq!(config.overflow_delimited_expr(), false);
     }
 
-    #[nightly_only_test]
     #[test]
     fn style_edition_defaults_overridden_from_cli() {
         let mut options = GetOptsOptions::default();
@@ -971,5 +1036,85 @@ mod test {
         // FIXME: this test doesn't really exercise anything, since
         // `overflow_delimited_expr` is disabled by default in edition 2024.
         assert_eq!(config.overflow_delimited_expr(), true);
+    }
+
+    #[stable_only_test]
+    #[test]
+    fn unstable_style_edition_rejected_on_stable() {
+        let matches = make_opts().parse(["--style-edition=2027"]).unwrap();
+        assert!(
+            GetOptsOptions::from_matches(&matches)
+                .unwrap_err()
+                .to_string()
+                .contains("only available on the nightly channel")
+        );
+    }
+
+    #[nightly_only_test]
+    #[test]
+    fn unstable_style_edition_allowed_on_nightly() {
+        let matches = make_opts().parse(["--style-edition=2027"]).unwrap();
+        assert_eq!(
+            GetOptsOptions::from_matches(&matches)
+                .unwrap()
+                .style_edition,
+            Some(StyleEdition::Edition2027)
+        );
+    }
+
+    #[stable_only_test]
+    #[test]
+    fn stable_ignore_unstable_style_edition_fallback_to_stable_edition_defaults_opt_ed_2024() {
+        let mut options = GetOptsOptions::default();
+        // `unstable-style-edition` sets `style_edition=2027`.
+        //
+        // FIXME: implement a `style_edition=future` to have parity with `edition=future` so that we
+        // have a perma-unstable option to use for this test.
+        let config_file = Some(Path::new(
+            "tests/config/style-edition/unstable-style-edition",
+        ));
+        options.edition = Some(Edition::Edition2024);
+        let config = get_config(config_file, Some(options));
+        assert_eq!(config.edition(), Edition::Edition2024);
+        assert_eq!(config.style_edition(), StyleEdition::Edition2024);
+    }
+
+    #[stable_only_test]
+    #[test]
+    fn stable_ignore_unstable_style_edition_fallback_to_stable_edition_defaults() {
+        // `unstable-style-edition-and-stable-edition` sets `style_edition=2027` + `edition=2024`.
+        let config_file = Some(Path::new(
+            "tests/config/style-edition/unstable-style-edition-and-stable-edition",
+        ));
+        let config = get_config(config_file, Some(GetOptsOptions::default()));
+        assert_eq!(config.edition(), Edition::Edition2024);
+        assert_eq!(config.style_edition(), StyleEdition::Edition2024);
+    }
+
+    #[stable_only_test]
+    #[test]
+    fn stable_ignore_unstable_style_edition_fallback_to_stable_edition_defaults_opt_precedence() {
+        // `unstable-style-edition-and-stable-edition` sets `style_edition=2027` + `edition=2024`.
+        let config_file = Some(Path::new(
+            "tests/config/style-edition/unstable-style-edition-and-stable-edition",
+        ));
+        let mut options = GetOptsOptions::default();
+        options.edition = Some(Edition::Edition2021);
+        let config = get_config(config_file, Some(options));
+        assert_eq!(config.edition(), Edition::Edition2021);
+        assert_eq!(config.style_edition(), StyleEdition::Edition2015);
+    }
+
+    // FIXME: close `--config` stability gating loophole.
+    #[stable_only_test]
+    #[test]
+    fn config_flag_silently_accepts_unstable_options_on_stable() {
+        let mut options = GetOptsOptions::default();
+        options.edition = Some(Edition::Edition2024);
+        // `--config=style_edition=2027`
+        options.inline_config = HashMap::from([("style_edition".to_owned(), "2027".to_owned())]);
+        let config = get_config(None, Some(options));
+        assert_eq!(config.edition(), Edition::Edition2024);
+        assert_eq!(config.style_edition(), StyleEdition::Edition2027);
     }
 }

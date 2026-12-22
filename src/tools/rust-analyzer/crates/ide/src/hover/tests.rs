@@ -857,7 +857,7 @@ struct Foo$0(pub u32) where u32: Copy;
             ```rust
             struct Foo(pub u32)
             where
-                u32: Copy,
+                u32: Copy,;
             ```
 
             ---
@@ -1032,7 +1032,7 @@ pub struct Foo(pub i32, i32, pub(crate) i32);
             ```
 
             ```rust
-            pub struct Foo(pub i32, /* … */)
+            pub struct Foo(pub i32, /* … */);
             ```
         "#]],
     );
@@ -1547,7 +1547,7 @@ struct Foo$0 where u32: Copy;
             ```rust
             struct Foo
             where
-                u32: Copy,
+                u32: Copy,;
             ```
 
             ---
@@ -2205,7 +2205,7 @@ where
             ```
 
             ```rust
-            pub struct Foo
+            pub struct Foo;
             ```
 
             ---
@@ -2626,7 +2626,7 @@ fn bar() { fo$0o(); }
 
             ---
 
-            \<- `　` here
+            　\<- `　` here
         "#]],
     );
 }
@@ -2923,7 +2923,7 @@ fn foo() { let bar = Ba$0r; }
             ```
 
             ```rust
-            struct Bar
+            struct Bar;
             ```
 
             ---
@@ -2959,7 +2959,7 @@ fn foo() { let bar = Ba$0r; }
             ```
 
             ```rust
-            struct Bar
+            struct Bar;
             ```
 
             ---
@@ -2988,7 +2988,7 @@ fn foo() { let bar = Ba$0r; }
             ```
 
             ```rust
-            struct Bar
+            struct Bar;
             ```
 
             ---
@@ -3016,7 +3016,7 @@ pub struct B$0ar
             ```
 
             ```rust
-            pub struct Bar
+            pub struct Bar;
             ```
 
             ---
@@ -3047,7 +3047,7 @@ pub struct B$0ar
             ```
 
             ```rust
-            pub struct Bar
+            pub struct Bar;
             ```
 
             ---
@@ -3127,6 +3127,10 @@ pub fn fo$0o() {}
 
 #[test]
 fn test_hover_layout_of_variant() {
+    // NOTE: the alignment is shown as 8, even though the fields of `Variant1` suggest that 2
+    // would've been enough. The reason for this is that currently, the alignment of all the
+    // variants needs to be the same (though this is not specified), and `Variant2`'s `i64`
+    // dictates an alignment of 8.
     check(
         r#"enum Foo {
             Va$0riant1(u8, u16),
@@ -3145,7 +3149,7 @@ fn test_hover_layout_of_variant() {
 
             ---
 
-            size = 4, align = 2, no Drop
+            size = 4, align = 8, no Drop
         "#]],
     );
 }
@@ -3190,7 +3194,7 @@ struct S$0<T>(core::marker::PhantomData<T>);
             ```
 
             ```rust
-            struct S<T>(PhantomData<T>)
+            struct S<T>(PhantomData<T>);
             ```
 
             ---
@@ -3352,7 +3356,7 @@ fn test_hover_layout_padding_info() {
             ```
 
             ```rust
-            struct Foo(i16, u128, u64)
+            struct Foo(i16, u128, u64);
             ```
 
             ---
@@ -3829,7 +3833,7 @@ fn test_hover_tuple_has_goto_type_actions() {
 struct A(u32);
 struct B(u32);
 mod M {
-    pub struct C(u32);
+    pub struct C(pub u32);
 }
 
 fn main() { let s$0t = (A(1), B(2), M::C(3) ); }
@@ -3870,12 +3874,12 @@ fn main() { let s$0t = (A(1), B(2), M::C(3) ); }
                                 file_id: FileId(
                                     0,
                                 ),
-                                full_range: 42..60,
+                                full_range: 42..64,
                                 focus_range: 53..54,
                                 name: "C",
                                 kind: Struct,
                                 container_name: "M",
-                                description: "pub struct C(u32)",
+                                description: "pub struct C(pub u32)",
                             },
                         },
                     ],
@@ -4719,7 +4723,7 @@ struct S$0T<const C: usize = 1, T = Foo>(T);
             ```
 
             ```rust
-            struct ST<const C: usize = {const}, T = Foo>(T)
+            struct ST<const C: usize = {const}, T = Foo>(T);
             ```
 
             ---
@@ -4744,7 +4748,7 @@ struct S$0T<const C: usize = {40 + 2}, T = Foo>(T);
             ```
 
             ```rust
-            struct ST<const C: usize = {const}, T = Foo>(T)
+            struct ST<const C: usize = {const}, T = Foo>(T);
             ```
 
             ---
@@ -4770,7 +4774,7 @@ struct S$0T<const C: usize = VAL, T = Foo>(T);
             ```
 
             ```rust
-            struct ST<const C: usize = {const}, T = Foo>(T)
+            struct ST<const C: usize = {const}, T = Foo>(T);
             ```
 
             ---
@@ -5081,6 +5085,33 @@ fn foo$0() {}
             ```rust
             let x = 3;
             ```
+        "#]],
+    );
+}
+
+#[test]
+fn hover_doc_block_style_leading_asterisks() {
+    check(
+        r#"
+/**
+ * Some docs, *not a bullet*.
+ */
+fn foo$0() {}
+"#,
+        expect![[r#"
+            *foo*
+
+            ```rust
+            ra_test_fixture
+            ```
+
+            ```rust
+            fn foo()
+            ```
+
+            ---
+
+            Some docs, *not a bullet*.
         "#]],
     );
 }
@@ -6247,6 +6278,29 @@ const FOO$0: Option<&i32> = Some(2).as_ref();
 }
 
 #[test]
+fn hover_const_eval_enum_niche_tag_outside_range() {
+    check(
+        r#"
+enum Empty {}
+enum Bar { BarValue(u64), BarUnit }
+enum Foo { FooValue(Bar), FooUnit, FooEmpty(Empty) }
+const GOAL$0: Foo = Foo::FooValue(Bar::BarValue(0));
+"#,
+        expect![[r#"
+            *GOAL*
+
+            ```rust
+            ra_test_fixture
+            ```
+
+            ```rust
+            const GOAL: Foo = FooValue(BarValue(0))
+            ```
+        "#]],
+    );
+}
+
+#[test]
 fn hover_const_eval_dyn_trait() {
     check(
         r#"
@@ -6433,8 +6487,6 @@ const FOO$0: (&str, &str) = {
     );
 }
 
-// FIXME(next-solver): this fails to normalize the const, probably due to the solver
-// refusing to give the impl because of the error type.
 #[test]
 fn hover_const_eval_in_generic_trait() {
     // Doesn't compile, but we shouldn't crash.
@@ -6456,16 +6508,12 @@ fn test() {
             *FOO*
 
             ```rust
-            ra_test_fixture::Trait
+            ra_test_fixture::S
             ```
 
             ```rust
-            const FOO: bool = false
+            const FOO: bool = true
             ```
-
-            ---
-
-            `Self` = `S<{unknown}>`
         "#]],
     );
 }
@@ -6808,7 +6856,7 @@ pub fn gimme() -> theitem::TheItem {
             ```
 
             ```rust
-            pub struct TheItem
+            pub struct TheItem;
             ```
 
             ---
@@ -6956,7 +7004,7 @@ mod string {
             ```
 
             ```rust
-            struct String
+            struct String;
             ```
 
             ---
@@ -7624,7 +7672,7 @@ foo_macro!(
             ```
 
             ```rust
-            pub struct Foo
+            pub struct Foo;
             ```
 
             ---
@@ -7649,7 +7697,7 @@ pub struct Foo(i32);
             ```
 
             ```rust
-            pub struct Foo(i32)
+            pub struct Foo(i32);
             ```
 
             ---
@@ -7796,7 +7844,7 @@ pub struct Foo<T>(T);
             ```
 
             ```rust
-            pub struct Foo<T>(T)
+            pub struct Foo<T>(T);
             ```
 
             ---
@@ -7951,6 +7999,7 @@ impl T for () {
             ```
 
             ```rust
+            impl T for ()
             fn func()
             ```
 
@@ -8165,6 +8214,7 @@ fn f() {
             ```
 
             ```rust
+            impl core::ops::Deref for Struct
             fn deref(&self) -> &Self::Target
             ```
         "#]],
@@ -8719,6 +8769,158 @@ foo!(r"{$0aaaaa}");
 }
 
 #[test]
+fn hover_cfg_predicate() {
+    check(
+        r#"
+//- /main.rs cfg:test,dbg=false,opt_level=2
+#[cfg($0true)]
+fn test() {}
+"#,
+        expect![[r#"
+            *true*
+            cfg predicate evaluated: `true` (`true`)
+        "#]],
+    );
+    check(
+        r#"
+//- /main.rs cfg:test,dbg=false,opt_level=2
+#[cfg(any($0true, false))]
+fn test() {}
+"#,
+        expect![[r#"
+            *true*
+            cfg predicate evaluated: `true` (`true`)
+        "#]],
+    );
+    check(
+        r#"
+//- /main.rs cfg:test,dbg=false,opt_level=2
+#[cfg(any(true, $0false))]
+fn test() {}
+"#,
+        expect![[r#"
+            *false*
+            cfg predicate evaluated: `false` (`false`)
+        "#]],
+    );
+    check(
+        r#"
+//- /main.rs cfg:test,dbg=false,opt_level=2
+#[cfg($0any(true, false))]
+fn test() {}
+"#,
+        expect![[r#"
+            *any*
+            cfg predicate evaluated: `true` (`any(true, false)`)
+        "#]],
+    );
+    check(
+        r#"
+//- /main.rs cfg:test,dbg=false,opt_level=2
+#[cfg($0all(true, false))]
+fn test() {}
+"#,
+        expect![[r#"
+            *all*
+            cfg predicate evaluated: `false` (`all(true, false)`)
+        "#]],
+    );
+    check(
+        r#"
+//- /main.rs cfg:test,dbg=false,opt_level=2
+#[cfg($0test)]
+fn test() {}
+"#,
+        expect![[r#"
+            *test*
+            cfg predicate evaluated: `true` (`test`)
+        "#]],
+    );
+    check(
+        r#"
+//- /main.rs cfg:test,dbg=false,opt_level=2
+#[cfg($0opt_level = "2")]
+fn test() {}
+"#,
+        expect![[r#"
+            *opt_level*
+            cfg predicate evaluated: `true` (`opt_level = "2"`)
+        "#]],
+    );
+    check(
+        r#"
+//- /main.rs cfg:test,dbg=false,opt_level=2
+#[cfg($0opt_level = "3")]
+fn test() {}
+"#,
+        expect![[r#"
+            *opt_level*
+            cfg predicate evaluated: `false` (`opt_level = "3"`)
+        "#]],
+    );
+    check(
+        r#"
+//- /main.rs cfg:test,dbg=false,opt_level=2
+macro_rules! identity { ($($t:tt)*) => { $($t)* }; }
+identity! {
+    #[cfg($0test)]
+    fn test() {}
+}
+"#,
+        expect![[r#"
+            *test*
+            cfg predicate evaluated: `true` (`test`)
+        "#]],
+    );
+    check(
+        r#"
+//- /lib1.rs crate:dep cfg:opt_level=3
+#[macro_export]
+macro_rules! expand_cfg { ($val:tt) => { #[cfg(opt_level = $val)] fn f(){} }; }
+//- /main.rs crate:bin deps:dep cfg:test,dbg=false,opt_level=2
+dep::expand_cfg!("$02");
+"#,
+        expect![[r#"
+            *"2"*
+            cfg predicate evaluated: `true` (`opt_level="2"`)
+        "#]],
+    );
+    check(
+        r#"
+//- minicore: cfg
+//- /main.rs cfg:test,dbg=false,opt_level=2
+fn test() { cfg!($0opt_level = "2") }
+"#,
+        expect![[r#"
+            *opt_level*
+            cfg predicate evaluated: `true` (`opt_level="2"`)
+        "#]],
+    );
+    check(
+        r#"
+//- minicore: cfg
+//- /main.rs cfg:test,dbg=false,opt_level=2
+fn test() { cfg!($0opt_level = "3") }
+"#,
+        expect![[r#"
+            *opt_level*
+            cfg predicate evaluated: `false` (`opt_level="3"`)
+        "#]],
+    );
+    check(
+        r#"
+//- minicore: cfg
+//- /main.rs cfg:test,dbg=false,opt_level=2
+fn test() { cfg!(and(false, $0opt_level = "2")) }
+"#,
+        expect![[r#"
+            *opt_level*
+            cfg predicate evaluated: `true` (`opt_level="2"`)
+        "#]],
+    );
+}
+
+#[test]
 fn method_call_without_parens() {
     check(
         r#"
@@ -9113,6 +9315,22 @@ fn main() {
     check(
         r#"
 fn main() {
+    $01f64;
+}
+"#,
+        expect![[r#"
+            *1f64*
+            ```rust
+            f64
+            ```
+            ---
+
+            value of literal: ` 1 (bits: 0x3FF0000000000000) `
+        "#]],
+    );
+    check(
+        r#"
+fn main() {
     $00.1ea123;
 }
 "#,
@@ -9286,7 +9504,7 @@ impl Iterator for S {
             ```
 
             ```rust
-            struct S
+            struct S;
             ```
         "#]],
     );
@@ -9360,7 +9578,7 @@ fn notable_ranged() {
         r#"
 //- minicore: future, iterator
 struct S;
-#[doc(notable_trait)]
+#[doc(notable_trait(color = "transparent"))]
 trait Notable {}
 impl Notable for S {}
 impl core::future::Future for S {
@@ -10950,7 +11168,7 @@ struct NoDrop$0;
             ```
 
             ```rust
-            struct NoDrop
+            struct NoDrop;
             ```
 
             ---
@@ -10974,7 +11192,7 @@ impl Drop for NeedsDrop {
             ```
 
             ```rust
-            struct NeedsDrop
+            struct NeedsDrop;
             ```
 
             ---
@@ -11099,7 +11317,7 @@ struct Foo$0<T>(T);
             ```
 
             ```rust
-            struct Foo<T>(T)
+            struct Foo<T>(T);
             ```
 
             ---
@@ -11122,7 +11340,7 @@ struct Foo$0<T: Copy>(T);
             ```rust
             struct Foo<T>(T)
             where
-                T: Copy,
+                T: Copy,;
             ```
 
             ---
@@ -11148,7 +11366,7 @@ struct Foo$0<T: Trait>(T::Assoc);
             ```rust
             struct Foo<T>(<T as Trait>::Assoc)
             where
-                T: Trait,
+                T: Trait,;
             ```
 
             ---
@@ -11319,6 +11537,56 @@ fn bar(v: &Foo<i32>) {
 }
 
 #[test]
+fn show_impl_container_without_type_params() {
+    check(
+        r#"
+trait Trait { fn method(); }
+impl Trait for Foo { fn method() {} }
+struct Foo;
+
+fn main() {
+    Foo::$0method()
+}
+    "#,
+        expect![[r#"
+            *method*
+
+            ```rust
+            ra_test_fixture::Foo
+            ```
+
+            ```rust
+            impl Trait for Foo
+            fn method()
+            ```
+        "#]],
+    );
+    check(
+        r#"
+//- minicore: clone, derive
+#[derive(Clone)]
+struct Foo;
+
+fn main() {
+    Foo::$0clone()
+}
+    "#,
+        expect![[r#"
+            *clone*
+
+            ```rust
+            ra_test_fixture::Foo
+            ```
+
+            ```rust
+            impl Clone for Foo
+            pub fn clone(&self) -> Self
+            ```
+        "#]],
+    );
+}
+
+#[test]
 fn extra_lifetime_param_on_trait_method_subst() {
     check(
         r#"
@@ -11344,6 +11612,7 @@ fn main() {
             ```
 
             ```rust
+            impl ValueEnum for AudioFormat
             fn to_possible_value<'a>(&'a self)
             ```
         "#]],
@@ -11667,7 +11936,7 @@ doc_comment! {
             ```
 
             ```rust
-            struct Bar
+            struct Bar;
             ```
 
             ---
@@ -11699,7 +11968,7 @@ struct Ba$0r;
             ```
 
             ```rust
-            struct Bar
+            struct Bar;
             ```
 
             ---
@@ -11736,7 +12005,7 @@ Multiple lines of docs.
             ```
 
             ```rust
-            struct Bar
+            struct Bar;
             ```
 
             ---
@@ -11770,7 +12039,7 @@ struct Ba$0r;
             ```
 
             ```rust
-            struct Bar
+            struct Bar;
             ```
 
             ---
@@ -11803,7 +12072,7 @@ struct Ba$0r;
             ```
 
             ```rust
-            struct Bar
+            struct Bar;
             ```
 
             ---
@@ -11913,5 +12182,143 @@ fn foo() { foo$0(); }
             ```
         "#]],
         &HoverConfig { documentation: false, ..HOVER_BASE_CONFIG },
+    );
+}
+
+#[test]
+fn doc_attr_macro() {
+    check(
+        r#"
+//- minicore: concat
+/// Comment A
+#[macro_export]
+macro_rules! A {
+    () => {
+        "Comment B"
+    };
+}
+#[doc = concat!(A$0!())]
+fn main() {}
+    "#,
+        expect![[r#"
+            *A*
+
+            ```rust
+            ra_test_fixture
+            ```
+
+            ```rust
+            macro_rules! A
+            ```
+
+            ---
+
+            Comment A
+        "#]],
+    );
+}
+
+#[test]
+fn resolve_array_type_with_anon_const_panic() {
+    use syntax::AstNode;
+    let (analysis, position) = crate::fixture::position(
+        r#"
+fn main() {
+    let x: [u8; 2 + 2$0] = [0; 4];
+}
+"#,
+    );
+    let db = &analysis.db;
+    hir::attach_db(db, || {
+        let sema = hir::Semantics::new(db);
+        let file = sema.parse_guess_edition(position.file_id);
+        let token = file.syntax().token_at_offset(position.offset).right_biased().unwrap();
+        let type_node = token.parent_ancestors().find_map(syntax::ast::Type::cast).unwrap();
+
+        let resolved = sema.resolve_type(&type_node).unwrap();
+        let _ = resolved.as_array(db);
+    });
+}
+
+#[test]
+fn extern_c_fn_ptr_display() {
+    check(
+        r#"
+extern "C" fn foo() {}
+
+fn bar() {
+    let v$0 = foo as extern "C" fn();
+}
+    "#,
+        expect![[r#"
+            *v*
+
+            ```rust
+            let v: extern "C" fn()
+            ```
+
+            ---
+
+            size = 8, align = 8, niches = 1, no Drop
+        "#]],
+    );
+}
+
+#[test]
+fn subst_impl_trait_arg_with_const_generic() {
+    check(
+        r#"
+fn main() {
+    generic$0_tn([()], 1);
+}
+
+fn generic_tn<T, const N: usize>(_: [T; N], _: impl Sized) {}
+"#,
+        expect![[r#"
+            *generic_tn*
+
+            ```rust
+            ra_test_fixture
+            ```
+
+            ```rust
+            fn generic_tn<T, const N: usize>(_: [T; {const}], _: impl Sized)
+            ```
+
+            ---
+
+            `T` = `()`
+        "#]],
+    );
+}
+
+#[test]
+fn hover_with_enum_closure_capture() {
+    check(
+        r#"
+enum Request {
+    Resolve { url: () },
+}
+
+fn main() {
+    let event = Request::Resolve { url: () };
+    let _handler = move || {
+        let Request::Resolve { url: _url } = event;
+    };
+}
+
+const FOO$0: () = main();
+"#,
+        expect![[r#"
+            *FOO*
+
+            ```rust
+            ra_test_fixture
+            ```
+
+            ```rust
+            const FOO: () = ()
+            ```
+        "#]],
     );
 }

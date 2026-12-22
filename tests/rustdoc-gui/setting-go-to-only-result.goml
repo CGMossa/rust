@@ -27,7 +27,7 @@ wait-for: "#search"
 assert-document-property: ({"URL": "/lib2/index.html"}, CONTAINS)
 
 // Now we change its value.
-call-function: ("open-settings-menu", {})
+call-function: ("change-settings-tab", {'tab_name': 'Interface'})
 click: "#go-to-only-result"
 assert-local-storage: {"rustdoc-go-to-only-result": "true"}
 
@@ -58,6 +58,7 @@ call-function: ("check-setting", {
 })
 
 // And now we re-disable the setting.
+call-function: ("change-settings-tab", {'tab_name': 'Interface'})
 click: "#go-to-only-result"
 assert-local-storage: {"rustdoc-go-to-only-result": "false"}
 
@@ -81,9 +82,9 @@ define-function: (
         // We ensure the page didn't change.
         assert-window-property: {"location"."pathname": |location|}
         // We ensure that there is more than 0 results.
-        wait-for-text: ("#search-tabs > button:nth-child(1) .count", "(2)", CONTAINS)
-        wait-for-text: ("#search-tabs > button:nth-child(2) .count", "(1)", CONTAINS)
-        wait-for-text: ("#search-tabs > button:nth-child(3) .count", "(0)", CONTAINS)
+        wait-for-text: ("#search-tabs > label:nth-of-type(1) .count", "(2)", CONTAINS)
+        wait-for-text: ("#search-tabs > label:nth-of-type(2) .count", "(1)", CONTAINS)
+        wait-for-text: ("#search-tabs > label:nth-of-type(3) .count", "(0)", CONTAINS)
     },
 )
 
@@ -105,7 +106,7 @@ write-into: (".search-input", "Whitespace")
 call-function: ("search-multiple-results", {"location": |location|})
 
 // We now toggle the setting and reload the page.
-call-function: ("open-settings-menu", {})
+call-function: ("change-settings-tab", {'tab_name': 'Interface'})
 click: "#go-to-only-result"
 assert-local-storage: {"rustdoc-go-to-only-result": "true"}
 

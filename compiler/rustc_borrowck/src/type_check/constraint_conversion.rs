@@ -1,13 +1,16 @@
 use rustc_data_structures::fx::FxHashSet;
+use rustc_data_structures::transitive_relation::TransitiveRelationBuilder;
 use rustc_hir::def_id::LocalDefId;
 use rustc_infer::infer::SubregionOrigin;
 use rustc_infer::infer::canonical::{QueryRegionConstraint, QueryRegionConstraints};
 use rustc_infer::infer::outlives::env::RegionBoundPairs;
-use rustc_infer::infer::outlives::obligations::{TypeOutlives, TypeOutlivesDelegate};
+use rustc_infer::infer::outlives::obligations::{
+    TypeOutlives, TypeOutlivesDelegate, assumed_type_outlives,
+};
 use rustc_infer::infer::region_constraints::{GenericKind, VerifyBound};
+use rustc_middle::ty::region_constraint::Assumptions;
 use rustc_middle::ty::{
-    self, GenericArgKind, RegionExt, TyCtxt, TypeFoldable, TypeVisitableExt, elaborate,
-    fold_regions,
+    self, GenericArgKind, TyCtxt, TypeFoldable, TypeVisitableExt, elaborate, fold_regions,
 };
 use rustc_span::Span;
 use tracing::{debug, instrument};
@@ -30,7 +33,7 @@ pub(crate) struct ConstraintConversion<'a, 'tcx> {
     /// Each region here is guaranteed to be a key in the `indices`
     /// map. We use the "original" regions (i.e., the keys from the
     /// map, and not the values) because the code in
-    /// `process_registered_region_obligations` has some special-cased
+    /// `process_registered_type_outlives_constraints` has some special-cased
     /// logic expecting to see (e.g.) `ReStatic`, and if we supplied
     /// our special inference variable there, we would mess that up.
     region_bound_pairs: &'a RegionBoundPairs<'tcx>,
@@ -68,7 +71,8 @@ impl<'a, 'tcx> ConstraintConversion<'a, 'tcx> {
 
     #[instrument(skip(self), level = "debug")]
     pub(super) fn convert_all(&mut self, query_constraints: &QueryRegionConstraints<'tcx>) {
-        let QueryRegionConstraints { constraints, assumptions } = query_constraints;
+        let QueryRegionConstraints { constraints, assumptions, solver_constraints } =
+            query_constraints;
         let assumptions =
             elaborate::elaborate_outlives_assumptions(self.infcx.tcx, assumptions.iter().copied());
 
@@ -76,6 +80,36 @@ impl<'a, 'tcx> ConstraintConversion<'a, 'tcx> {
             constraint.iter_outlives().for_each(|predicate| {
                 self.convert(predicate, category, &assumptions);
             });
+        }
+
+        if let Some(constraint) = solver_constraints {
+            let infcx = &self.infcx.infcx;
+            let assumptions = Assumptions::new(
+                infcx,
+                assumed_type_outlives(
+                    infcx.tcx,
+                    self.known_type_outlives_obligations,
+                    self.region_bound_pairs,
+                ),
+                // Root destructuring only uses type-outlives assumptions.
+                TransitiveRelationBuilder::default().freeze(),
+                ty::UniverseIndex::ROOT,
+            );
+            let region_bound_pairs = self.region_bound_pairs;
+            let known_type_outlives = self.known_type_outlives_obligations;
+            let body_r =
+                ty::Region::new_var(infcx.tcx, self.universal_regions.implicit_region_bound());
+            infcx.destructure_solver_region_constraints(
+                (**constraint).clone().with_spans(self.span),
+                assumptions,
+                TypeOutlives::new(
+                    self,
+                    infcx.tcx,
+                    region_bound_pairs,
+                    Some(body_r),
+                    known_type_outlives,
+                ),
+            );
         }
     }
 
@@ -87,7 +121,7 @@ impl<'a, 'tcx> ConstraintConversion<'a, 'tcx> {
         &mut self,
         closure_requirements: &ClosureRegionRequirements<'tcx>,
         closure_def_id: LocalDefId,
-        closure_args: ty::GenericArgsRef<'tcx>,
+        closure_args: ty::GenericArgs<'tcx>,
     ) {
         // Extract the values of the free regions in `closure_args`
         // into a vector. These are the regions that we will be
@@ -153,12 +187,12 @@ impl<'a, 'tcx> ConstraintConversion<'a, 'tcx> {
             GenericArgKind::Lifetime(r1) => {
                 let r1_vid = self.to_region_vid(r1);
                 let r2_vid = self.to_region_vid(r2);
-                self.add_outlives(r1_vid, r2_vid, constraint_category);
+                self.add_outlives(r1_vid, r2_vid, constraint_category, self.span);
             }
 
             GenericArgKind::Type(mut t1) => {
                 // Scraped constraints may have had inference vars.
-                t1 = self.infcx.resolve_vars_if_possible(t1);
+                t1 = self.infcx.deeply_resolve_ignoring_regions(t1);
 
                 let implicit_region_bound =
                     ty::Region::new_var(tcx, universal_regions.implicit_region_bound());
@@ -205,7 +239,13 @@ impl<'a, 'tcx> ConstraintConversion<'a, 'tcx> {
         verify_bound: VerifyBound<'tcx>,
     ) -> TypeTest<'tcx> {
         let lower_bound = self.to_region_vid(region);
-        TypeTest { generic_kind, lower_bound, span: self.span, verify_bound }
+        TypeTest {
+            generic_kind,
+            lower_bound,
+            span: self.span,
+            locations: self.locations,
+            verify_bound,
+        }
     }
 
     fn to_region_vid(&mut self, r: ty::Region<'tcx>) -> ty::RegionVid {
@@ -221,6 +261,7 @@ impl<'a, 'tcx> ConstraintConversion<'a, 'tcx> {
         sup: ty::RegionVid,
         sub: ty::RegionVid,
         category: ConstraintCategory<'tcx>,
+        span: Span,
     ) {
         let category = match self.category {
             ConstraintCategory::Boring | ConstraintCategory::BoringNoLocation => category,
@@ -229,7 +270,7 @@ impl<'a, 'tcx> ConstraintConversion<'a, 'tcx> {
         self.constraints.outlives_constraints.push(OutlivesConstraint {
             locations: self.locations,
             category,
-            span: self.span,
+            span,
             sub,
             sup,
             variance_info: ty::VarianceDiagInfo::default(),
@@ -246,14 +287,14 @@ impl<'a, 'tcx> ConstraintConversion<'a, 'tcx> {
 impl<'a, 'b, 'tcx> TypeOutlivesDelegate<'tcx> for &'a mut ConstraintConversion<'b, 'tcx> {
     fn push_sub_region_constraint(
         &mut self,
-        _origin: SubregionOrigin<'tcx>,
+        origin: SubregionOrigin<'tcx>,
         a: ty::Region<'tcx>,
         b: ty::Region<'tcx>,
         constraint_category: ConstraintCategory<'tcx>,
     ) {
         let b = self.to_region_vid(b);
         let a = self.to_region_vid(a);
-        self.add_outlives(b, a, constraint_category);
+        self.add_outlives(b, a, constraint_category, origin.span());
     }
 
     fn push_verify(

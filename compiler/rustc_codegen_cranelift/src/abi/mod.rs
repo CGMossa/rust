@@ -16,7 +16,7 @@ use rustc_abi::{CanonAbi, ExternAbi, X86Call};
 use rustc_codegen_ssa::base::is_call_from_compiler_builtins_to_upstream_monomorphization;
 use rustc_codegen_ssa::diagnostics::CompilerBuiltinsCannotCall;
 use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags;
-use rustc_middle::ty::layout::FnAbiOf;
+use rustc_middle::ty::layout::{FnAbiOf, HasTypingEnv as _};
 use rustc_middle::ty::print::with_no_trimmed_paths;
 use rustc_middle::ty::{ShimKind, TypeVisitableExt};
 use rustc_session::Session;
@@ -98,15 +98,13 @@ pub(crate) fn get_function_sig<'tcx>(
     )
 }
 
-/// Instance must be monomorphized
-pub(crate) fn import_function<'tcx>(
-    tcx: TyCtxt<'tcx>,
+fn declare_import_function(
+    tcx: TyCtxt<'_>,
     module: &mut dyn Module,
-    inst: Instance<'tcx>,
+    name: &str,
+    sig: &Signature,
 ) -> FuncId {
-    let name = tcx.symbol_name(inst).name;
-    let sig = get_function_sig(tcx, module.target_config().default_call_conv, inst);
-    match module.declare_function(name, Linkage::Import, &sig) {
+    match module.declare_function(name, Linkage::Import, sig) {
         Ok(func_id) => func_id,
         Err(ModuleError::IncompatibleDeclaration(_)) => tcx.dcx().fatal(format!(
             "attempt to declare `{name}` as function, but it was already declared as static"
@@ -117,6 +115,17 @@ pub(crate) fn import_function<'tcx>(
         )),
         Err(err) => Err::<_, _>(err).unwrap(),
     }
+}
+
+/// Instance must be monomorphized
+pub(crate) fn import_function<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    module: &mut dyn Module,
+    inst: Instance<'tcx>,
+) -> FuncId {
+    let name = tcx.symbol_name(inst).name;
+    let sig = get_function_sig(tcx, module.target_config().default_call_conv, inst);
+    declare_import_function(tcx, module, name, &sig)
 }
 
 impl<'tcx> FunctionCx<'_, '_, 'tcx> {
@@ -206,7 +215,7 @@ impl<'tcx> FunctionCx<'_, '_, 'tcx> {
         args: &[Value],
     ) -> &[Value] {
         let sig = Signature { params, returns, call_conv: self.target_config.default_call_conv };
-        let func_id = self.module.declare_function(name, Linkage::Import, &sig).unwrap();
+        let func_id = declare_import_function(self.tcx, self.module, name, &sig);
         let func_ref = self.module.declare_func_in_func(func_id, self.bcx.func);
         let call_inst = self.bcx.ins().call(func_ref, args);
         if self.clif_comments.enabled() {
@@ -429,10 +438,10 @@ pub(crate) fn codegen_terminator_call<'tcx>(
     let ret_place = codegen_place(fx, destination);
 
     // Handle special calls like intrinsics and empty drop glue.
-    let instance = if let ty::FnDef(def_id, fn_args) = *func.layout().ty.kind() {
+    let instance = if let ty::FnDef(def_id, fn_args) = func.layout().ty.kind() {
         let instance = ty::Instance::expect_resolve(
             fx.tcx,
-            ty::TypingEnv::fully_monomorphized(),
+            fx.typing_env(),
             def_id,
             fn_args.no_bound_vars().unwrap(),
             source_info.span,
@@ -948,27 +957,24 @@ pub(crate) fn codegen_call_with_unwind_action(
     }
 }
 
-pub(crate) fn lib_call_arg_param(tcx: TyCtxt<'_>, ty: Type, is_signed: bool) -> AbiParam {
+pub(crate) fn lib_call_arg_param(tcx: TyCtxt<'_>, ty: Type, signedness: Signedness) -> AbiParam {
     let param = AbiParam::new(ty);
     if ty.is_int() && u64::from(ty.bits()) < tcx.data_layout.pointer_size().bits() {
         match (&tcx.sess.target.arch, tcx.sess.target.is_like_darwin) {
-            (Arch::X86_64, _) | (Arch::AArch64, true) => match (ty, is_signed) {
-                (types::I8 | types::I16, true) => param.sext(),
-                (types::I8 | types::I16, false) => param.uext(),
+            (Arch::X86_64, _) | (Arch::AArch64, true) => match (ty, signedness) {
+                (types::I8 | types::I16, Signedness::Signed) => param.sext(),
+                (types::I8 | types::I16, Signedness::Unsigned) => param.uext(),
                 _ => param,
             },
             (Arch::AArch64, _) => param,
-            (Arch::RiscV64, _) => match (ty, is_signed) {
-                (types::I32, _) | (_, true) => param.sext(),
+            (Arch::RiscV64, _) => match (ty, signedness) {
+                (types::I32, _) | (_, Signedness::Signed) => param.sext(),
                 _ => param.uext(),
             },
-            (Arch::S390x, _) => {
-                if is_signed {
-                    param.sext()
-                } else {
-                    param.uext()
-                }
-            }
+            (Arch::S390x, _) => match signedness {
+                Signedness::Signed => param.sext(),
+                Signedness::Unsigned => param.uext(),
+            },
             (arch, _) => unimplemented!("{arch:?}"),
         }
     } else {

@@ -1,5 +1,4 @@
 //@ run-pass
-//@ reference: layout.aggregate.struct-size-align
 //@ edition: 2018
 
 #[allow(dead_code)]
@@ -45,3 +44,5 @@ fn main() {
     test_size_contains_all_fields();
     test_size_modulo_align();
 }
+
+//@ reference: layout.properties.size

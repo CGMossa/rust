@@ -130,6 +130,9 @@ struct MessageWrongType {
     #[primary_span]
     //~^ ERROR `#[primary_span]` attribute can only be applied to fields of type `Span` or `MultiSpan`
     foo: String,
+    #[context]
+    //~^ ERROR `#[context]` attribute can only be applied to fields of type `Span` or `MultiSpan`
+    bar: String,
 }
 
 #[derive(Diagnostic)]
@@ -204,8 +207,8 @@ struct LabelOnNonSpan {
 #[diag("this is an example message", code = E0123)]
 struct Suggest {
     #[suggestion("with a suggestion", code = "This is the suggested code")]
-    #[suggestion("with a suggestion", code = "This is the suggested code", style = "normal")]
     #[suggestion("with a suggestion", code = "This is the suggested code", style = "short")]
+    #[suggestion("with a suggestion", code = "This is the suggested code", style = "label")]
     #[suggestion("with a suggestion", code = "This is the suggested code", style = "hidden")]
     #[suggestion("with a suggestion", code = "This is the suggested code", style = "verbose")]
     suggestion: (Span, Applicability),

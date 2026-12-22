@@ -2,12 +2,11 @@ use clippy_config::Conf;
 use clippy_utils::diagnostics::span_lint_and_then;
 use clippy_utils::msrvs::Msrv;
 use clippy_utils::{is_in_const_context, is_in_test, sym};
+use rustc_attr_ir::{RustcVersion, StabilityLevel, StableSince, find_attr};
 use rustc_data_structures::fx::FxHashMap;
-use rustc_hir::attrs::RustcVersion;
-use rustc_hir::{self as hir, AmbigArg, Expr, ExprKind, HirId, StabilityLevel, StableSince, find_attr};
-use rustc_lint::{LateContext, LateLintPass};
+use rustc_hir::{self as hir, AmbigArg, Expr, ExprKind, HirId};
+use rustc_lint::{LateContext, LateLintPass, impl_lint_pass};
 use rustc_middle::ty::{self, TyCtxt};
-use rustc_session::impl_lint_pass;
 use rustc_span::def_id::{CrateNum, DefId};
 use rustc_span::{ExpnKind, Span};
 
@@ -119,7 +118,7 @@ pub struct IncompatibleMsrv {
 impl IncompatibleMsrv {
     pub fn new(tcx: TyCtxt<'_>, conf: &'static Conf) -> Self {
         Self {
-            msrv: conf.msrv,
+            msrv: conf.msrv.into(),
             availability_cache: FxHashMap::default(),
             check_in_tests: conf.check_incompatible_msrv_in_tests,
             std_crates: StdCrates::new(tcx),
@@ -184,7 +183,7 @@ impl IncompatibleMsrv {
             match expn.kind {
                 // FIXME(@Jarcho): Check that the actual desugaring or std macro is supported by the
                 // current MSRV. Note that nested expansions need to be handled as well.
-                ExpnKind::AstPass(_) | ExpnKind::Desugaring(_) => return,
+                ExpnKind::AstPass(_) | ExpnKind::Desugaring(..) => return,
                 ExpnKind::Macro(..) if expn.macro_def_id.is_some_and(|did| self.std_crates.contains(did.krate)) => {
                     return;
                 },
@@ -231,7 +230,7 @@ impl<'tcx> LateLintPass<'tcx> for IncompatibleMsrv {
                 let needs_const = is_in_const_context(cx);
                 let def_id = if let Some(def_id) = cx.qpath_res(&qpath, callee.hir_id).opt_def_id() {
                     def_id
-                } else if needs_const && let ty::FnDef(def_id, _) = *cx.typeck_results().expr_ty(callee).kind() {
+                } else if needs_const && let ty::FnDef(def_id, _) = cx.typeck_results().expr_ty(callee).kind() {
                     // Edge case where a function is first assigned then called.
                     // We previously would have warned for the non-const MSRV, when
                     // checking the path, but now that it's called the const MSRV

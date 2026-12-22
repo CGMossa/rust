@@ -1,13 +1,13 @@
 use rustc_hir::def::DefKind;
 use rustc_hir::{Expr, ExprKind};
+use rustc_lint_defs::{declare_lint, declare_lint_pass};
 use rustc_middle::ty;
 use rustc_middle::ty::Unnormalized;
 use rustc_middle::ty::adjustment::{Adjust, DerefAdjustKind};
-use rustc_session::{declare_lint, declare_lint_pass};
 use rustc_span::sym;
 
 use crate::context::LintContext;
-use crate::lints::{
+use crate::diagnostics::{
     NoopMethodCallDiag, SuspiciousDoubleRefCloneDiag, SuspiciousDoubleRefDerefDiag,
 };
 use crate::{LateContext, LateLintPass};
@@ -36,7 +36,7 @@ declare_lint! {
     /// as references are copy. This lint detects these calls and warns the user about them.
     pub NOOP_METHOD_CALL,
     Warn,
-    "detects the use of well-known noop methods"
+    "detects the use of well-known noop methods",
 }
 
 declare_lint! {
@@ -61,7 +61,7 @@ declare_lint! {
     /// reference, instead of cloning the inner type which should be what was intended.
     pub SUSPICIOUS_DOUBLE_REF_OP,
     Warn,
-    "suspicious call of trait method on `&&T`"
+    "suspicious call of trait method on `&&T`",
 }
 
 declare_lint_pass!(NoopMethodCall => [NOOP_METHOD_CALL, SUSPICIOUS_DOUBLE_REF_OP]);
@@ -130,7 +130,9 @@ impl<'tcx> LateLintPass<'tcx> for NoopMethodCall {
 
         if receiver_ty == expr_ty {
             let suggest_derive = match orig_ty.kind() {
-                ty::Adt(def, _) => Some(cx.tcx.def_span(def.did()).shrink_to_lo()),
+                ty::Adt(def, _) if def.did().is_local() => {
+                    Some(cx.tcx.def_span(def.did()).shrink_to_lo())
+                }
                 _ => None,
             };
             cx.emit_span_lint(

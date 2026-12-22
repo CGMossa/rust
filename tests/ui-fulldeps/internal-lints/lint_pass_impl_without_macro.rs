@@ -1,18 +1,19 @@
 //@ compile-flags: -Z unstable-options
 
 #![feature(rustc_private)]
+#![feature(default_field_values)]
 #![deny(rustc::lint_pass_impl_without_macro)]
 
 extern crate rustc_middle;
-extern crate rustc_session;
+extern crate rustc_lint;
+extern crate rustc_span;
 
-use rustc_session::lint::{LintPass, LintVec, Lint};
-use rustc_session::{declare_lint, declare_lint_pass, impl_lint_pass};
+use rustc_lint::{Lint, LintPass, LintVec, declare_lint, declare_lint_pass, impl_lint_pass};
 
 declare_lint! {
     pub TEST_LINT,
     Allow,
-    "test"
+    "test",
 }
 
 struct Foo;

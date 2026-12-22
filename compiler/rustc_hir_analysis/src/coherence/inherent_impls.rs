@@ -7,14 +7,13 @@
 //! `tcx.inherent_impls(def_id)`). That value, however,
 //! is computed by selecting an idea from this table.
 
+use rustc_attr_ir::find_attr;
 use rustc_hir as hir;
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::{DefId, LocalDefId};
-use rustc_hir::find_attr;
-use rustc_middle::bug;
 use rustc_middle::ty::fast_reject::{SimplifiedType, TreatParams, simplify_type};
 use rustc_middle::ty::{self, CrateInherentImpls, Ty, TyCtxt};
-use rustc_span::ErrorGuaranteed;
+use rustc_span::{ErrorGuaranteed, bug};
 
 use crate::diagnostics;
 
@@ -148,7 +147,7 @@ impl<'tcx> InherentCollect<'tcx> {
                 let span = self.tcx.def_span(impl_def_id);
                 let mut note = None;
                 if let ty::Ref(_, subty, _) = ty.kind() {
-                    note = Some(diagnostics::InherentPrimitiveTyNote { subty: *subty });
+                    note = Some(diagnostics::InherentPrimitiveTyNote { subty });
                 }
                 return Err(self
                     .tcx
@@ -176,10 +175,10 @@ impl<'tcx> InherentCollect<'tcx> {
         let mut self_ty = self.tcx.peel_off_free_alias_tys(self_ty);
         // We allow impls on pattern types exactly when we allow impls on the base type.
         // FIXME(pattern_types): Figure out the exact coherence rules we want here.
-        while let ty::Pat(base, _) = *self_ty.kind() {
+        while let ty::Pat(base, _) = self_ty.kind() {
             self_ty = base;
         }
-        match *self_ty.kind() {
+        match self_ty.kind() {
             ty::Adt(def, _) => self.check_def_id(id, self_ty, def.did()),
             ty::Foreign(did) => self.check_def_id(id, self_ty, did),
             ty::Dynamic(data, ..) if data.principal_def_id().is_some() => {
@@ -226,6 +225,9 @@ impl<'tcx> InherentCollect<'tcx> {
             }
             // We could bail out here, but that will silence other useful errors.
             ty::Error(_) => Ok(()),
+
+            // FIXME(scrabsha)
+            ty::View(..) => unimplemented!(),
         }
     }
 }

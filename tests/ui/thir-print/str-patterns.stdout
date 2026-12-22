@@ -3,7 +3,7 @@ Thir {
     body_type: Fn(
         fn(&'{erased} str),
     ),
-    attributes: {},
+    loop_hint_attrs: {},
     arms: [
         Arm {
             pattern: Pat {
@@ -46,8 +46,11 @@ Thir {
                 extra: Some(
                     PatExtra {
                         expanded_const: Some(
-                            DefId(0:4 ~ str_patterns[fc71]::CONSTANT),
+                            Free {
+                                def_id: DefId(0:4 ~ str_patterns[fc71]::CONSTANT),
+                            },
                         ),
+                        expanded_const_value: None,
                         ascriptions: [],
                     },
                 ),
@@ -292,7 +295,7 @@ Thir {
     body_type: Const(
         &'{erased} str,
     ),
-    attributes: {},
+    loop_hint_attrs: {},
     arms: [],
     blocks: [],
     exprs: [

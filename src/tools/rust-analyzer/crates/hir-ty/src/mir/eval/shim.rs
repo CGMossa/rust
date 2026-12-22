@@ -9,12 +9,11 @@ use rustc_type_ir::inherent::{GenericArgs as _, IntoKind, SliceLike, Ty as _};
 use stdx::never;
 
 use crate::{
-    display::DisplayTarget,
-    drop::{DropGlue, has_drop_glue},
+    db::DropGlue,
     mir::eval::{
-        Address, AdtId, Arc, Evaluator, FunctionId, GenericArgs, HasModule, HirDisplay, Interval,
-        IntervalAndTy, IntervalOrOwned, ItemContainerId, Layout, Locals, Lookup, MirEvalError,
-        MirSpan, Mutability, Result, Ty, TyKind, from_bytes, not_supported, pad16,
+        Address, AdtId, Arc, Evaluator, FunctionId, GenericArgs, HasModule, IntValue, Interval,
+        IntervalAndTy, IntervalOrOwned, IsSigned, ItemContainerId, Layout, Locals, Lookup,
+        MirEvalError, MirSpan, Mutability, Result, Ty, TyKind, from_bytes, not_supported, pad16,
     },
     next_solver::Region,
 };
@@ -426,7 +425,7 @@ impl<'a, 'db> Evaluator<'a, 'db> {
                         "libc::write args are not provided".into(),
                     ));
                 };
-                let fd = u128::from_le_bytes(pad16(fd.get(self)?, false));
+                let fd = u128::from_le_bytes(pad16(fd.get(self)?, IsSigned::No));
                 let interval = Interval {
                     addr: Address::from_bytes(ptr.get(self)?)?,
                     size: from_bytes!(usize, len.get(self)?),
@@ -473,7 +472,7 @@ impl<'a, 'db> Evaluator<'a, 'db> {
                         "pthread_getspecific arg0 is not provided".into(),
                     ));
                 };
-                let key = from_bytes!(usize, &pad16(arg0.get(self)?, false)[0..8]);
+                let key = from_bytes!(usize, &pad16(arg0.get(self)?, IsSigned::No)[0..8]);
                 let value = self.thread_local_storage.get_key(key)?;
                 destination.write_from_bytes(self, &value.to_le_bytes()[0..destination.size])?;
                 Ok(())
@@ -484,13 +483,13 @@ impl<'a, 'db> Evaluator<'a, 'db> {
                         "pthread_setspecific arg0 is not provided".into(),
                     ));
                 };
-                let key = from_bytes!(usize, &pad16(arg0.get(self)?, false)[0..8]);
+                let key = from_bytes!(usize, &pad16(arg0.get(self)?, IsSigned::No)[0..8]);
                 let Some(arg1) = args.get(1) else {
                     return Err(MirEvalError::InternalError(
                         "pthread_setspecific arg1 is not provided".into(),
                     ));
                 };
-                let value = from_bytes!(u128, pad16(arg1.get(self)?, false));
+                let value = from_bytes!(u128, pad16(arg1.get(self)?, IsSigned::No));
                 self.thread_local_storage.set_key(key, value)?;
                 // return 0 as success
                 destination.write_from_bytes(self, &0u64.to_le_bytes()[0..destination.size])?;
@@ -786,19 +785,7 @@ impl<'a, 'db> Evaluator<'a, 'db> {
                         "type_name generic arg is not provided".into(),
                     ));
                 };
-                let ty_name = match ty.display_source_code(
-                    self.db,
-                    locals.body.owner.module(self.db),
-                    true,
-                ) {
-                    Ok(ty_name) => ty_name,
-                    // Fallback to human readable display in case of `Err`. Ideally we want to use `display_source_code` to
-                    // render full paths.
-                    Err(_) => {
-                        let krate = locals.body.owner.krate(self.db);
-                        ty.display(self.db, DisplayTarget::from_crate(self.db, krate)).to_string()
-                    }
-                };
+                let ty_name = self.db.type_name(ty, locals.body.owner.module(self.db));
                 let len = ty_name.len();
                 let addr = self.heap_allocate(len, 1)?;
                 self.write_memory(addr, ty_name.as_bytes())?;
@@ -813,7 +800,7 @@ impl<'a, 'db> Evaluator<'a, 'db> {
                         "size_of generic arg is not provided".into(),
                     ));
                 };
-                let result = match has_drop_glue(&self.infcx, ty, self.param_env.param_env) {
+                let result = match self.db.has_drop_glue(ty, self.infcx.typing_env(self.param_env.param_env)) {
                     DropGlue::HasDropGlue => true,
                     DropGlue::None => false,
                     DropGlue::DependOnParams => {
@@ -840,8 +827,8 @@ impl<'a, 'db> Evaluator<'a, 'db> {
                         "saturating_add args are not provided".into(),
                     ));
                 };
-                let lhs = u128::from_le_bytes(pad16(lhs.get(self)?, false));
-                let rhs = u128::from_le_bytes(pad16(rhs.get(self)?, false));
+                let lhs = u128::from_le_bytes(pad16(lhs.get(self)?, IsSigned::No));
+                let rhs = u128::from_le_bytes(pad16(rhs.get(self)?, IsSigned::No));
                 let ans = match name {
                     "saturating_add" => lhs.saturating_add(rhs),
                     "saturating_sub" => lhs.saturating_sub(rhs),
@@ -862,8 +849,8 @@ impl<'a, 'db> Evaluator<'a, 'db> {
                         "wrapping_add args are not provided".into(),
                     ));
                 };
-                let lhs = u128::from_le_bytes(pad16(lhs.get(self)?, false));
-                let rhs = u128::from_le_bytes(pad16(rhs.get(self)?, false));
+                let lhs = u128::from_le_bytes(pad16(lhs.get(self)?, IsSigned::No));
+                let rhs = u128::from_le_bytes(pad16(rhs.get(self)?, IsSigned::No));
                 let ans = lhs.wrapping_add(rhs);
                 destination.write_from_bytes(self, &ans.to_le_bytes()[0..destination.size])
             }
@@ -873,8 +860,8 @@ impl<'a, 'db> Evaluator<'a, 'db> {
                         "wrapping_sub args are not provided".into(),
                     ));
                 };
-                let lhs = i128::from_le_bytes(pad16(lhs.get(self)?, false));
-                let rhs = i128::from_le_bytes(pad16(rhs.get(self)?, false));
+                let lhs = i128::from_le_bytes(pad16(lhs.get(self)?, IsSigned::No));
+                let rhs = i128::from_le_bytes(pad16(rhs.get(self)?, IsSigned::No));
                 let ans = lhs.wrapping_sub(rhs);
                 let Some(ty) = generic_args.as_slice().first().and_then(|it| it.ty()) else {
                     return Err(MirEvalError::InternalError(
@@ -891,8 +878,8 @@ impl<'a, 'db> Evaluator<'a, 'db> {
                         "wrapping_sub args are not provided".into(),
                     ));
                 };
-                let lhs = u128::from_le_bytes(pad16(lhs.get(self)?, false));
-                let rhs = u128::from_le_bytes(pad16(rhs.get(self)?, false));
+                let lhs = u128::from_le_bytes(pad16(lhs.get(self)?, IsSigned::No));
+                let rhs = u128::from_le_bytes(pad16(rhs.get(self)?, IsSigned::No));
                 let ans = lhs.wrapping_sub(rhs);
                 destination.write_from_bytes(self, &ans.to_le_bytes()[0..destination.size])
             }
@@ -902,91 +889,132 @@ impl<'a, 'db> Evaluator<'a, 'db> {
                         "wrapping_mul args are not provided".into(),
                     ));
                 };
-                let lhs = u128::from_le_bytes(pad16(lhs.get(self)?, false));
-                let rhs = u128::from_le_bytes(pad16(rhs.get(self)?, false));
+                let lhs = u128::from_le_bytes(pad16(lhs.get(self)?, IsSigned::No));
+                let rhs = u128::from_le_bytes(pad16(rhs.get(self)?, IsSigned::No));
                 let ans = lhs.wrapping_mul(rhs);
                 destination.write_from_bytes(self, &ans.to_le_bytes()[0..destination.size])
             }
             "wrapping_shl" | "unchecked_shl" => {
-                // FIXME: signed
                 let [lhs, rhs] = args else {
                     return Err(MirEvalError::InternalError(
                         "unchecked_shl args are not provided".into(),
                     ));
                 };
-                let lhs = u128::from_le_bytes(pad16(lhs.get(self)?, false));
-                let rhs = u128::from_le_bytes(pad16(rhs.get(self)?, false));
-                let ans = lhs.wrapping_shl(rhs as u32);
-                destination.write_from_bytes(self, &ans.to_le_bytes()[0..destination.size])
+                if !matches!(lhs.ty.kind(), TyKind::Int(_) | TyKind::Uint(_))
+                    || !matches!(rhs.ty.kind(), TyKind::Int(_) | TyKind::Uint(_))
+                {
+                    return Err(MirEvalError::InternalError(
+                        "shift operands are not integers".into(),
+                    ));
+                }
+                let is_signed = matches!(lhs.ty.kind(), TyKind::Int(_));
+                let lhs = IntValue::from_bytes(lhs.get(self)?, is_signed);
+                let rhs = IntValue::from_bytes(rhs.get(self)?, false);
+                let ans = if name == "wrapping_shl" {
+                    lhs.wrapping_shl(rhs)
+                } else {
+                    rhs.as_u32().and_then(|rhs| lhs.checked_shl(rhs))
+                }
+                .ok_or_else(|| {
+                    MirEvalError::UndefinedBehavior("shift count out of bounds".to_owned())
+                })?;
+                destination.write_from_bytes(self, &ans.to_bytes())
             }
             "wrapping_shr" | "unchecked_shr" => {
-                // FIXME: signed
                 let [lhs, rhs] = args else {
                     return Err(MirEvalError::InternalError(
                         "unchecked_shr args are not provided".into(),
                     ));
                 };
-                let lhs = u128::from_le_bytes(pad16(lhs.get(self)?, false));
-                let rhs = u128::from_le_bytes(pad16(rhs.get(self)?, false));
-                let ans = lhs.wrapping_shr(rhs as u32);
-                destination.write_from_bytes(self, &ans.to_le_bytes()[0..destination.size])
+                if !matches!(lhs.ty.kind(), TyKind::Int(_) | TyKind::Uint(_))
+                    || !matches!(rhs.ty.kind(), TyKind::Int(_) | TyKind::Uint(_))
+                {
+                    return Err(MirEvalError::InternalError(
+                        "shift operands are not integers".into(),
+                    ));
+                }
+                let is_signed = matches!(lhs.ty.kind(), TyKind::Int(_));
+                let lhs = IntValue::from_bytes(lhs.get(self)?, is_signed);
+                let rhs = IntValue::from_bytes(rhs.get(self)?, false);
+                let ans = if name == "wrapping_shr" {
+                    lhs.wrapping_shr(rhs)
+                } else {
+                    rhs.as_u32().and_then(|rhs| lhs.checked_shr(rhs))
+                }
+                .ok_or_else(|| {
+                    MirEvalError::UndefinedBehavior("shift count out of bounds".to_owned())
+                })?;
+                destination.write_from_bytes(self, &ans.to_bytes())
             }
             "unchecked_rem" => {
-                // FIXME: signed
                 let [lhs, rhs] = args else {
                     return Err(MirEvalError::InternalError(
                         "unchecked_rem args are not provided".into(),
                     ));
                 };
-                let lhs = u128::from_le_bytes(pad16(lhs.get(self)?, false));
-                let rhs = u128::from_le_bytes(pad16(rhs.get(self)?, false));
+                if lhs.ty != rhs.ty {
+                    return Err(MirEvalError::InternalError(
+                        "unchecked_rem operand types differ".into(),
+                    ));
+                }
+                let is_signed = matches!(lhs.ty.kind(), TyKind::Int(_));
+                let lhs = IntValue::from_bytes(lhs.get(self)?, is_signed);
+                let rhs = IntValue::from_bytes(rhs.get(self)?, is_signed);
                 let ans = lhs.checked_rem(rhs).ok_or_else(|| {
                     MirEvalError::UndefinedBehavior("unchecked_rem with bad inputs".to_owned())
                 })?;
-                destination.write_from_bytes(self, &ans.to_le_bytes()[0..destination.size])
+                destination.write_from_bytes(self, &ans.to_bytes())
             }
             "unchecked_div" | "exact_div" => {
-                // FIXME: signed
                 let [lhs, rhs] = args else {
                     return Err(MirEvalError::InternalError(
                         "unchecked_div args are not provided".into(),
                     ));
                 };
-                let lhs = u128::from_le_bytes(pad16(lhs.get(self)?, false));
-                let rhs = u128::from_le_bytes(pad16(rhs.get(self)?, false));
+                if lhs.ty != rhs.ty {
+                    return Err(MirEvalError::InternalError(
+                        "unchecked_div operand types differ".into(),
+                    ));
+                }
+                let is_signed = matches!(lhs.ty.kind(), TyKind::Int(_));
+                let lhs = IntValue::from_bytes(lhs.get(self)?, is_signed);
+                let rhs = IntValue::from_bytes(rhs.get(self)?, is_signed);
                 let ans = lhs.checked_div(rhs).ok_or_else(|| {
-                    MirEvalError::UndefinedBehavior("unchecked_rem with bad inputs".to_owned())
+                    MirEvalError::UndefinedBehavior("unchecked_div with bad inputs".to_owned())
                 })?;
-                destination.write_from_bytes(self, &ans.to_le_bytes()[0..destination.size])
+                destination.write_from_bytes(self, &ans.to_bytes())
             }
             "add_with_overflow" | "sub_with_overflow" | "mul_with_overflow" => {
                 let [lhs, rhs] = args else {
                     return Err(MirEvalError::InternalError(
-                        "const_eval_select args are not provided".into(),
+                        "overflowing arithmetic args are not provided".into(),
                     ));
                 };
+                if lhs.ty != rhs.ty {
+                    return Err(MirEvalError::InternalError(
+                        "overflowing arithmetic operand types differ".into(),
+                    ));
+                }
                 let result_ty = Ty::new_tup_from_iter(
                     self.interner(),
                     [lhs.ty, Ty::new_bool(self.interner())].into_iter(),
                 );
-                let op_size = self.size_of_sized(lhs.ty, locals, "operand of add_with_overflow")?;
-                let lhs = u128::from_le_bytes(pad16(lhs.get(self)?, false));
-                let rhs = u128::from_le_bytes(pad16(rhs.get(self)?, false));
-                let (ans, u128overflow) = match name {
+                let is_signed = matches!(lhs.ty.kind(), TyKind::Int(_));
+                let lhs = IntValue::from_bytes(lhs.get(self)?, is_signed);
+                let rhs = IntValue::from_bytes(rhs.get(self)?, is_signed);
+                let (ans, is_overflow) = match name {
                     "add_with_overflow" => lhs.overflowing_add(rhs),
                     "sub_with_overflow" => lhs.overflowing_sub(rhs),
                     "mul_with_overflow" => lhs.overflowing_mul(rhs),
                     _ => unreachable!(),
                 };
-                let is_overflow = u128overflow
-                    || ans.to_le_bytes()[op_size..].iter().any(|&it| it != 0 && it != 255);
                 let is_overflow = vec![u8::from(is_overflow)];
                 let layout = self.layout(result_ty)?;
                 let result = self.construct_with_layout(
                     layout.size.bytes_usize(),
                     &layout,
                     None,
-                    [ans.to_le_bytes()[0..op_size].to_vec(), is_overflow]
+                    [ans.to_bytes(), is_overflow]
                         .into_iter()
                         .map(IntervalOrOwned::Owned),
                 )?;
@@ -1089,8 +1117,8 @@ impl<'a, 'db> Evaluator<'a, 'db> {
                     };
                     ty
                 };
-                let ptr = u128::from_le_bytes(pad16(ptr.get(self)?, false));
-                let offset = u128::from_le_bytes(pad16(offset.get(self)?, false));
+                let ptr = u128::from_le_bytes(pad16(ptr.get(self)?, IsSigned::No));
+                let offset = u128::from_le_bytes(pad16(offset.get(self)?, IsSigned::No));
                 let size = self.size_of_sized(ty, locals, "offset ptr type")? as u128;
                 let ans = ptr + offset * size;
                 destination.write_from_bytes(self, &ans.to_le_bytes()[0..destination.size])
@@ -1118,7 +1146,7 @@ impl<'a, 'db> Evaluator<'a, 'db> {
                 let [arg] = args else {
                     return Err(MirEvalError::InternalError("ctpop arg is not provided".into()));
                 };
-                let result = u128::from_le_bytes(pad16(arg.get(self)?, false)).count_ones();
+                let result = u128::from_le_bytes(pad16(arg.get(self)?, IsSigned::No)).count_ones();
                 destination
                     .write_from_bytes(self, &(result as u128).to_le_bytes()[0..destination.size])
             }
@@ -1127,7 +1155,7 @@ impl<'a, 'db> Evaluator<'a, 'db> {
                     return Err(MirEvalError::InternalError("ctlz arg is not provided".into()));
                 };
                 let result =
-                    u128::from_le_bytes(pad16(arg.get(self)?, false)).leading_zeros() as usize;
+                    u128::from_le_bytes(pad16(arg.get(self)?, IsSigned::No)).leading_zeros() as usize;
                 let result = result - (128 - arg.interval.size * 8);
                 destination
                     .write_from_bytes(self, &(result as u128).to_le_bytes()[0..destination.size])
@@ -1138,7 +1166,7 @@ impl<'a, 'db> Evaluator<'a, 'db> {
                 };
                 let arg: &[u8] = arg.get(self)?;
                 let bit_count = arg.len() as u32 * 8;
-                let result = u128::from_le_bytes(pad16(arg, false)).trailing_zeros().min(bit_count);
+                let result = u128::from_le_bytes(pad16(arg, IsSigned::No)).trailing_zeros().min(bit_count);
                 destination
                     .write_from_bytes(self, &(result as u128).to_le_bytes()[0..destination.size])
             }
@@ -1246,7 +1274,7 @@ impl<'a, 'db> Evaluator<'a, 'db> {
                         def,
                         &args,
                         // FIXME: wrong for manual impls of `FnOnce`
-                        GenericArgs::empty(self.interner()),
+                        GenericArgs::empty(),
                         locals,
                         destination,
                         None,
@@ -1569,43 +1597,43 @@ impl<'a, 'db> Evaluator<'a, 'db> {
         }
         if name.starts_with("xadd_") {
             destination.write_from_interval(self, arg0_interval)?;
-            let lhs = u128::from_le_bytes(pad16(arg0_interval.get(self)?, false));
-            let rhs = u128::from_le_bytes(pad16(arg1.get(self)?, false));
+            let lhs = u128::from_le_bytes(pad16(arg0_interval.get(self)?, IsSigned::No));
+            let rhs = u128::from_le_bytes(pad16(arg1.get(self)?, IsSigned::No));
             let ans = lhs.wrapping_add(rhs);
             return arg0_interval.write_from_bytes(self, &ans.to_le_bytes()[0..destination.size]);
         }
         if name.starts_with("xsub_") {
             destination.write_from_interval(self, arg0_interval)?;
-            let lhs = u128::from_le_bytes(pad16(arg0_interval.get(self)?, false));
-            let rhs = u128::from_le_bytes(pad16(arg1.get(self)?, false));
+            let lhs = u128::from_le_bytes(pad16(arg0_interval.get(self)?, IsSigned::No));
+            let rhs = u128::from_le_bytes(pad16(arg1.get(self)?, IsSigned::No));
             let ans = lhs.wrapping_sub(rhs);
             return arg0_interval.write_from_bytes(self, &ans.to_le_bytes()[0..destination.size]);
         }
         if name.starts_with("and_") {
             destination.write_from_interval(self, arg0_interval)?;
-            let lhs = u128::from_le_bytes(pad16(arg0_interval.get(self)?, false));
-            let rhs = u128::from_le_bytes(pad16(arg1.get(self)?, false));
+            let lhs = u128::from_le_bytes(pad16(arg0_interval.get(self)?, IsSigned::No));
+            let rhs = u128::from_le_bytes(pad16(arg1.get(self)?, IsSigned::No));
             let ans = lhs & rhs;
             return arg0_interval.write_from_bytes(self, &ans.to_le_bytes()[0..destination.size]);
         }
         if name.starts_with("or_") {
             destination.write_from_interval(self, arg0_interval)?;
-            let lhs = u128::from_le_bytes(pad16(arg0_interval.get(self)?, false));
-            let rhs = u128::from_le_bytes(pad16(arg1.get(self)?, false));
+            let lhs = u128::from_le_bytes(pad16(arg0_interval.get(self)?, IsSigned::No));
+            let rhs = u128::from_le_bytes(pad16(arg1.get(self)?, IsSigned::No));
             let ans = lhs | rhs;
             return arg0_interval.write_from_bytes(self, &ans.to_le_bytes()[0..destination.size]);
         }
         if name.starts_with("xor_") {
             destination.write_from_interval(self, arg0_interval)?;
-            let lhs = u128::from_le_bytes(pad16(arg0_interval.get(self)?, false));
-            let rhs = u128::from_le_bytes(pad16(arg1.get(self)?, false));
+            let lhs = u128::from_le_bytes(pad16(arg0_interval.get(self)?, IsSigned::No));
+            let rhs = u128::from_le_bytes(pad16(arg1.get(self)?, IsSigned::No));
             let ans = lhs ^ rhs;
             return arg0_interval.write_from_bytes(self, &ans.to_le_bytes()[0..destination.size]);
         }
         if name.starts_with("nand_") {
             destination.write_from_interval(self, arg0_interval)?;
-            let lhs = u128::from_le_bytes(pad16(arg0_interval.get(self)?, false));
-            let rhs = u128::from_le_bytes(pad16(arg1.get(self)?, false));
+            let lhs = u128::from_le_bytes(pad16(arg0_interval.get(self)?, IsSigned::No));
+            let rhs = u128::from_le_bytes(pad16(arg1.get(self)?, IsSigned::No));
             let ans = !(lhs & rhs);
             return arg0_interval.write_from_bytes(self, &ans.to_le_bytes()[0..destination.size]);
         }

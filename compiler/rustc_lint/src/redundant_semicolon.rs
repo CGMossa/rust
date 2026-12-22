@@ -1,8 +1,8 @@
 use rustc_ast::{Block, StmtKind};
-use rustc_session::{declare_lint, declare_lint_pass};
+use rustc_lint_defs::{declare_lint, declare_lint_pass};
 use rustc_span::Span;
 
-use crate::lints::{RedundantSemicolonsDiag, RedundantSemicolonsSuggestion};
+use crate::diagnostics::{RedundantSemicolonsDiag, RedundantSemicolonsSuggestion};
 use crate::{EarlyContext, EarlyLintPass, LintContext};
 
 declare_lint! {
@@ -23,7 +23,7 @@ declare_lint! {
     /// and visual clutter.
     pub REDUNDANT_SEMICOLONS,
     Warn,
-    "detects unnecessary trailing semicolons"
+    "detects unnecessary trailing semicolons",
 }
 
 declare_lint_pass!(RedundantSemicolons => [REDUNDANT_SEMICOLONS]);

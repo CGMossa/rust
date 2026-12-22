@@ -6,16 +6,15 @@ use rustc_abi::{FIRST_VARIANT, FieldIdx, Integer, VariantIdx};
 use rustc_arena::DroplessArena;
 use rustc_hir::HirId;
 use rustc_index::{Idx, IndexVec};
+use rustc_lint_defs::builtin::{NON_CONTIGUOUS_RANGE_ENDPOINTS, OVERLAPPING_RANGE_ENDPOINTS};
 use rustc_middle::middle::stability::EvalResult;
 use rustc_middle::thir::{self, Pat, PatKind, PatRange, PatRangeBoundary};
 use rustc_middle::ty::layout::IntegerExt;
 use rustc_middle::ty::{
     self, FieldDef, OpaqueTypeKey, ScalarInt, Ty, TyCtxt, TypeVisitableExt, VariantDef,
 };
-use rustc_middle::{bug, span_bug};
-use rustc_session::lint;
 use rustc_span::def_id::LocalModId;
-use rustc_span::{DUMMY_SP, ErrorGuaranteed, Span};
+use rustc_span::{DUMMY_SP, ErrorGuaranteed, Span, bug, span_bug};
 
 use crate::constructor::Constructor::*;
 use crate::constructor::{
@@ -127,7 +126,7 @@ impl<'p, 'tcx: 'p> RustcPatCtxt<'p, 'tcx> {
     pub fn reveal_opaque_ty(&self, ty: Ty<'tcx>) -> RevealedTy<'tcx> {
         fn reveal_inner<'tcx>(cx: &RustcPatCtxt<'_, 'tcx>, ty: Ty<'tcx>) -> RevealedTy<'tcx> {
             debug_assert!(!cx.tcx.next_trait_solver_globally());
-            let ty::Alias(_, ty::AliasTy { kind: ty::Opaque { def_id }, args, .. }) = *ty.kind()
+            let ty::Alias(_, ty::AliasTy { kind: ty::Opaque { def_id }, args, .. }) = ty.kind()
             else {
                 bug!()
             };
@@ -247,7 +246,7 @@ impl<'p, 'tcx: 'p> RustcPatCtxt<'p, 'tcx> {
             Struct | Variant(_) | UnionField => match ty.kind() {
                 ty::Tuple(fs) => reveal_and_alloc(cx, fs.iter()),
                 ty::Adt(adt, _) => {
-                    let variant = &adt.variant(RustcPatCtxt::variant_index_for_adt(&ctor, *adt));
+                    let variant = &adt.variant(RustcPatCtxt::variant_index_for_adt(&ctor, adt));
                     let tys = cx.variant_sub_tys(ty, variant).map(|(field, ty)| {
                         let is_visible =
                             adt.is_enum() || field.vis.is_accessible_from(cx.module, cx.tcx);
@@ -260,7 +259,7 @@ impl<'p, 'tcx: 'p> RustcPatCtxt<'p, 'tcx> {
                 _ => bug!("Unexpected type for constructor `{ctor:?}`: {ty:?}"),
             },
             Ref => match ty.kind() {
-                ty::Ref(_, rty, _) => reveal_and_alloc(cx, once(*rty)),
+                ty::Ref(_, rty, _) => reveal_and_alloc(cx, once(rty)),
                 _ => bug!("Unexpected type for `Ref` constructor: {ty:?}"),
             },
             Slice(slice) => match ty.builtin_index() {
@@ -287,7 +286,7 @@ impl<'p, 'tcx: 'p> RustcPatCtxt<'p, 'tcx> {
             Struct | Variant(_) | UnionField => match ty.kind() {
                 ty::Tuple(fs) => fs.len(),
                 ty::Adt(adt, ..) => {
-                    let variant_idx = RustcPatCtxt::variant_index_for_adt(&ctor, *adt);
+                    let variant_idx = RustcPatCtxt::variant_index_for_adt(&ctor, adt);
                     adt.variant(variant_idx).fields.len()
                 }
                 _ => bug!("Unexpected type for constructor `{ctor:?}`: {ty:?}"),
@@ -329,7 +328,7 @@ impl<'p, 'tcx: 'p> RustcPatCtxt<'p, 'tcx> {
                     range_2: Some(make_uint_range('\u{E000}' as u128, '\u{10FFFF}' as u128)),
                 }
             }
-            &ty::Int(ity) => {
+            ty::Int(ity) => {
                 let range = if ty.is_ptr_sized_integral() {
                     // The min/max values of `isize` are not allowed to be observed.
                     IntRange {
@@ -346,7 +345,7 @@ impl<'p, 'tcx: 'p> RustcPatCtxt<'p, 'tcx> {
                 };
                 ConstructorSet::Integers { range_1: range, range_2: None }
             }
-            &ty::Uint(uty) => {
+            ty::Uint(uty) => {
                 let range = if ty.is_ptr_sized_integral() {
                     // The max value of `usize` is not allowed to be observed.
                     let lo = MaybeInfiniteInt::new_finite_uint(0);
@@ -360,13 +359,13 @@ impl<'p, 'tcx: 'p> RustcPatCtxt<'p, 'tcx> {
             }
             ty::Slice(sub_ty) => ConstructorSet::Slice {
                 array_len: None,
-                subtype_is_empty: cx.is_uninhabited(*sub_ty),
+                subtype_is_empty: cx.is_uninhabited(sub_ty),
             },
             ty::Array(sub_ty, len) => {
                 // We treat arrays of a constant but unknown length like slices.
                 ConstructorSet::Slice {
                     array_len: len.try_to_target_usize(cx.tcx).map(|l| l as usize),
-                    subtype_is_empty: cx.is_uninhabited(*sub_ty),
+                    subtype_is_empty: cx.is_uninhabited(sub_ty),
                 }
             }
             ty::Adt(def, args) if def.is_enum() => {
@@ -380,7 +379,7 @@ impl<'p, 'tcx: 'p> RustcPatCtxt<'p, 'tcx> {
                         let variant_def_id = def.variant(idx).def_id;
                         // Visibly uninhabited variants.
                         let is_inhabited = v
-                            .inhabited_predicate(cx.tcx, *def)
+                            .inhabited_predicate(cx.tcx)
                             .instantiate(cx.tcx, args)
                             .apply_revealing_opaque(cx.tcx, cx.typing_env, cx.module, &|key| {
                                 cx.reveal_opaque_key(key)
@@ -433,6 +432,9 @@ impl<'p, 'tcx: 'p> RustcPatCtxt<'p, 'tcx> {
             ty::CoroutineWitness(_, _) | ty::Bound(_, _) | ty::Placeholder(_) | ty::Infer(_) => {
                 bug!("Encountered unexpected type in `ConstructorSet::for_ty`: {ty:?}")
             }
+
+            // FIXME(scrabsha)
+            ty::View(..) => unimplemented!(),
         })
     }
 
@@ -445,7 +447,7 @@ impl<'p, 'tcx: 'p> RustcPatCtxt<'p, 'tcx> {
             PatRangeBoundary::NegInfinity => MaybeInfiniteInt::NegInfinity,
             PatRangeBoundary::Finite(value) => {
                 let bits = value.to_leaf().to_bits_unchecked();
-                match *ty.kind() {
+                match ty.kind() {
                     ty::Int(ity) => {
                         let size = Integer::from_int_ty(&self.tcx, ity).size().bits();
                         MaybeInfiniteInt::new_finite_int(bits, size)
@@ -518,8 +520,7 @@ impl<'p, 'tcx: 'p> RustcPatCtxt<'p, 'tcx> {
                             PatKind::Variant { variant_index, .. } => Variant(variant_index),
                             _ => bug!(),
                         };
-                        let variant =
-                            &adt.variant(RustcPatCtxt::variant_index_for_adt(&ctor, *adt));
+                        let variant = &adt.variant(RustcPatCtxt::variant_index_for_adt(&ctor, adt));
                         arity = variant.fields.len();
                         fields = subpatterns
                             .iter()
@@ -544,7 +545,7 @@ impl<'p, 'tcx: 'p> RustcPatCtxt<'p, 'tcx> {
                     ty::Char | ty::Int(_) | ty::Uint(_) => {
                         ctor = {
                             let bits = value.to_leaf().to_bits_unchecked();
-                            let x = match *ty.kind() {
+                            let x = match ty.kind() {
                                 ty::Int(ity) => {
                                     let size = Integer::from_int_ty(&cx.tcx, ity).size().bits();
                                     MaybeInfiniteInt::new_finite_int(bits, size)
@@ -723,7 +724,7 @@ impl<'p, 'tcx: 'p> RustcPatCtxt<'p, 'tcx> {
             NegInfinity => PatRangeBoundary::NegInfinity,
             Finite(_) => {
                 let size = ty.primitive_size(tcx);
-                let bits = match *ty.kind() {
+                let bits = match ty.kind() {
                     ty::Int(_) => miint.as_finite_int(size.bits()).unwrap(),
                     _ => miint.as_finite_uint().unwrap(),
                 };
@@ -789,7 +790,7 @@ impl<'p, 'tcx: 'p> RustcPatCtxt<'p, 'tcx> {
             Str(s) => s.to_string(),
             IntRange(range) => return self.print_pat_range(range, *pat.ty()),
             Struct | Variant(_) | UnionField => {
-                let enum_info = match *pat.ty().kind() {
+                let enum_info = match pat.ty().kind() {
                     ty::Adt(adt_def, _) if adt_def.is_enum() => EnumInfo::Enum {
                         adt_def,
                         variant_index: RustcPatCtxt::variant_index_for_adt(pat.ctor(), adt_def),
@@ -823,14 +824,6 @@ impl<'p, 'tcx: 'p> RustcPatCtxt<'p, 'tcx> {
                 let mut s = String::new();
                 print::write_ref_like(&mut s, pat.ty().inner(), &print(&pat.fields[0])).unwrap();
                 s
-            }
-            DerefPattern(_) if pat.ty().is_box() && !self.tcx.features().deref_patterns() => {
-                // FIXME(deref_patterns): Remove this special handling once `box_patterns` is gone.
-                // HACK(@dianne): `box _` syntax is exposed on stable in diagnostics, e.g. to
-                // witness non-exhaustiveness of `match Box::new(0) { Box { .. } if false => {} }`.
-                // To avoid changing diagnostics before deref pattern syntax is finalized, let's use
-                // `box _` syntax unless `deref_patterns` is enabled.
-                format!("box {}", print(&pat.fields[0]))
             }
             DerefPattern(_) => format!("deref!({})", print(&pat.fields[0])),
             Slice(slice) => {
@@ -930,7 +923,7 @@ impl<'p, 'tcx: 'p> PatCx for RustcPatCtxt<'p, 'tcx> {
         ty: &Self::Ty,
     ) -> fmt::Result {
         if let ty::Adt(adt, _) = ty.kind() {
-            let variant = adt.variant(Self::variant_index_for_adt(ctor, *adt));
+            let variant = adt.variant(Self::variant_index_for_adt(ctor, adt));
             write!(f, "{}", variant.name)?;
         }
         Ok(())
@@ -938,6 +931,10 @@ impl<'p, 'tcx: 'p> PatCx for RustcPatCtxt<'p, 'tcx> {
 
     fn bug(&self, fmt: fmt::Arguments<'_>) -> Self::Error {
         span_bug!(self.scrut_span, "{}", fmt)
+    }
+
+    fn delayed_bug(&self, fmt: fmt::Arguments<'_>) -> Self::Error {
+        self.tcx.dcx().span_delayed_bug(self.scrut_span, format!("{fmt}"))
     }
 
     fn lint_overlapping_range_endpoints(
@@ -954,7 +951,7 @@ impl<'p, 'tcx: 'p> PatCx for RustcPatCtxt<'p, 'tcx> {
             .collect();
         let pat_span = pat.data().span;
         self.tcx.emit_node_span_lint(
-            lint::builtin::OVERLAPPING_RANGE_ENDPOINTS,
+            OVERLAPPING_RANGE_ENDPOINTS,
             self.match_lint_level,
             pat_span,
             diagnostics::OverlappingRangeEndpoints { overlap: overlaps, range: pat_span },
@@ -990,7 +987,7 @@ impl<'p, 'tcx: 'p> PatCx for RustcPatCtxt<'p, 'tcx> {
         if gapped_with.is_empty() {
             // If `gapped_with` is empty, `gap == T::MAX`.
             self.tcx.emit_node_span_lint(
-                lint::builtin::NON_CONTIGUOUS_RANGE_ENDPOINTS,
+                NON_CONTIGUOUS_RANGE_ENDPOINTS,
                 self.match_lint_level,
                 thir_pat.span,
                 diagnostics::ExclusiveRangeMissingMax {
@@ -1004,7 +1001,7 @@ impl<'p, 'tcx: 'p> PatCx for RustcPatCtxt<'p, 'tcx> {
             );
         } else {
             self.tcx.emit_node_span_lint(
-                lint::builtin::NON_CONTIGUOUS_RANGE_ENDPOINTS,
+                NON_CONTIGUOUS_RANGE_ENDPOINTS,
                 self.match_lint_level,
                 thir_pat.span,
                 diagnostics::ExclusiveRangeMissingGap {

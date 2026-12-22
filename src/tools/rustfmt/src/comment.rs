@@ -26,7 +26,7 @@ fn is_custom_comment(comment: &str) -> bool {
     }
 }
 
-#[derive(Copy, Clone, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum CommentStyle<'a> {
     DoubleSlash,
     TripleSlash,
@@ -94,7 +94,7 @@ impl<'a> CommentStyle<'a> {
         }
     }
 
-    pub(crate) fn line_start(&self) -> &'a str {
+    pub(crate) fn comment_prefix(&self) -> &'a str {
         match *self {
             CommentStyle::DoubleSlash => "// ",
             CommentStyle::TripleSlash => "/// ",
@@ -107,7 +107,7 @@ impl<'a> CommentStyle<'a> {
     }
 
     pub(crate) fn to_str_tuplet(&self) -> (&'a str, &'a str, &'a str) {
-        (self.opener(), self.closer(), self.line_start())
+        (self.opener(), self.closer(), self.comment_prefix())
     }
 }
 
@@ -174,8 +174,9 @@ pub(crate) fn combine_strs_with_missing_comments(
         } else {
             " "
         };
-    let mut one_line_width =
-        last_line_width(prev_str) + first_line_width(next_str) + first_sep.len();
+    let mut one_line_width = last_line_width(prev_str, context.config.tab_spaces())
+        + first_line_width(next_str)
+        + first_sep.len();
 
     let config = context.config;
     let indent = shape.indent;
@@ -207,7 +208,9 @@ pub(crate) fn combine_strs_with_missing_comments(
     let first_sep = if prev_str.is_empty() || missing_comment.is_empty() {
         Cow::from("")
     } else {
-        let one_line_width = last_line_width(prev_str) + first_line_width(&missing_comment) + 1;
+        let one_line_width = last_line_width(prev_str, context.config.tab_spaces())
+            + first_line_width(&missing_comment)
+            + 1;
         if prefer_same_line && one_line_width <= shape.width {
             Cow::from(" ")
         } else {
@@ -246,7 +249,7 @@ pub(crate) fn rewrite_comment(
     shape: Shape,
     config: &Config,
 ) -> RewriteResult {
-    identify_comment(orig, block_style, shape, config, false)
+    identify_comment(orig.trim_start(), block_style, shape, config, false)
 }
 
 fn identify_comment(
@@ -303,7 +306,7 @@ fn identify_comment(
 
     let (has_bare_lines, first_group_ending) = match style {
         CommentStyle::DoubleSlash | CommentStyle::TripleSlash | CommentStyle::Doc => {
-            let line_start = style.line_start().trim_start();
+            let line_start = style.comment_prefix().trim_start();
             consume_same_line_comments(style, orig, line_start)
         }
         CommentStyle::Custom(opener) => {
@@ -580,7 +583,7 @@ struct CommentRewrite<'a> {
 
     opener: String,
     closer: String,
-    line_start: String,
+    comment_prefix: String,
     style: CommentStyle<'a>,
 }
 
@@ -630,7 +633,7 @@ impl<'a> CommentRewrite<'a> {
 
             opener: opener.to_owned(),
             closer: closer.to_owned(),
-            line_start: line_start.to_owned(),
+            comment_prefix: line_start.to_owned(),
             style,
         };
         cr.result.push_str(opener);
@@ -664,11 +667,9 @@ impl<'a> CommentRewrite<'a> {
         if !self.code_block_buffer.is_empty() {
             // There is a code block that is not properly enclosed by backticks.
             // We will leave them untouched.
-            self.result.push_str(&self.comment_line_separator);
-            self.result.push_str(&Self::join_block(
-                &trim_custom_comment_prefix(&self.code_block_buffer),
-                &self.comment_line_separator,
-            ));
+            self.result.push_str(
+                &self.finish_code_block(&trim_custom_comment_prefix(&self.code_block_buffer)),
+            );
         }
 
         if let Some(ref ib) = self.item_block {
@@ -705,6 +706,26 @@ impl<'a> CommentRewrite<'a> {
         }
 
         self.result
+    }
+
+    fn finish_code_block(&self, code_block: &str) -> String {
+        let result = if code_block.lines().next().unwrap_or("").is_empty() {
+            // comment_line_separator might have trailing space, so if the first line is empty
+            // we want to trim it
+            self.comment_line_separator.trim_end().to_string()
+        } else {
+            self.comment_line_separator.clone()
+        };
+
+        result
+            + &Self::join_block(
+                // preserve trailing newline:
+                // block is non-empty, so it must end with "\n",
+                // and join_block calls: str.lines().collect().join("\n"),
+                // which will strip a trailing newline
+                &format!("{code_block}\n"),
+                &self.comment_line_separator,
+            )
     }
 
     fn handle_line(
@@ -783,9 +804,7 @@ impl<'a> CommentRewrite<'a> {
                     _ => trim_custom_comment_prefix(&self.code_block_buffer),
                 };
                 if !code_block.is_empty() {
-                    self.result.push_str(&self.comment_line_separator);
-                    self.result
-                        .push_str(&Self::join_block(&code_block, &self.comment_line_separator));
+                    self.result.push_str(&self.finish_code_block(&code_block));
                 }
                 self.code_block_buffer.clear();
                 self.result.push_str(&self.comment_line_separator);
@@ -839,13 +858,16 @@ impl<'a> CommentRewrite<'a> {
         // 1) wrap_comments = true is configured
         // 2) The comment is not the start of a markdown header doc comment
         // 3) The comment width exceeds the shape's width
-        // 4) No URLS were found in the comment
+        // 4) No URLs were found in the comment
+        // 5) No inline links were found (the pattern is `](...)`)
+        // 6) The comment is not a table item
         // If this changes, the documentation in ../Configurations.md#wrap_comments
         // should be changed accordingly.
         let should_wrap_comment = self.fmt.config.wrap_comments()
             && !is_markdown_header_doc_comment
             && unicode_str_width(line) > self.fmt.shape.width
             && !has_url(line)
+            && !is_inline_link(line)
             && !is_table_item(line);
 
         if should_wrap_comment {
@@ -879,7 +901,9 @@ impl<'a> CommentRewrite<'a> {
 
             self.fmt.shape = if self.is_prev_line_multi_line {
                 // 1 = " "
-                let offset = 1 + last_line_width(&self.result) - self.line_start.len();
+                let offset = 1 + last_line_width(&self.result, self.fmt.config.tab_spaces())
+                    - self.comment_prefix.len()
+                    - self.fmt_indent.width();
                 Shape {
                     width: self.max_width.saturating_sub(offset),
                     indent: self.fmt_indent,
@@ -972,6 +996,16 @@ fn trim_custom_comment_prefix(s: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// Returns `true` if the given string includes link-like fragments.
+/// The pattern is `](...)`
+fn is_inline_link(s: &str) -> bool {
+    if let Some(start) = s.find("](") {
+        let after = &s[start + 2..];
+        return after.contains(')');
+    }
+    false
 }
 
 /// Returns `true` if the given string MAY include URLs or alike.
@@ -1074,16 +1108,26 @@ fn light_rewrite_comment(
             // `*` in `/*`.
             let first_non_whitespace = l.find(|c| !char::is_whitespace(c));
             let left_trimmed = if let Some(fnw) = first_non_whitespace {
-                if l.as_bytes()[fnw] == b'*' && fnw > 0 {
-                    &l[fnw - 1..]
+                if l.as_bytes()[fnw] == b'*' {
+                    Cow::Owned(format!(" {}", &l[fnw..]))
                 } else {
-                    &l[fnw..]
+                    Cow::Borrowed(&l[fnw..])
                 }
             } else {
-                ""
+                Cow::Borrowed("")
             };
+
             // Preserve markdown's double-space line break syntax in doc comment.
-            trim_end_unless_two_whitespaces(left_trimmed, is_doc_comment)
+            match left_trimmed {
+                Cow::Borrowed(left_trimmed) => Cow::Borrowed(trim_end_unless_two_whitespaces(
+                    left_trimmed,
+                    is_doc_comment,
+                )),
+                Cow::Owned(left_trimmed) => {
+                    let trimmed = trim_end_unless_two_whitespaces(&left_trimmed, is_doc_comment);
+                    Cow::Owned(trimmed.to_string())
+                }
+            }
         })
         .join(&format!("\n{}", offset.to_string(config)))
 }
@@ -1337,6 +1381,24 @@ where
     }
 }
 
+/// Returns `true` if the `r` just consumed opens a raw string literal, i.e. the run of
+/// `#`s that follows it ends in a `"`. Peeking a single `#` is not enough to tell a raw
+/// string apart from a raw identifier such as `r#struct`.
+fn is_raw_string_prefix<T>(iter: &mut MultiPeek<T>) -> bool
+where
+    T: Iterator,
+    T::Item: RichChar,
+{
+    while let Some(c) = iter.peek() {
+        match c.get_char() {
+            '#' => continue,
+            '"' => return true,
+            _ => return false,
+        }
+    }
+    false
+}
+
 fn is_raw_string_suffix<T>(iter: &mut MultiPeek<T>, count: u32) -> bool
 where
     T: Iterator,
@@ -1368,7 +1430,6 @@ where
                 match chr {
                     '"' => {
                         if sharps == 0 {
-                            char_kind = FullCodeCharKind::Normal;
                             CharClassesStatus::Normal
                         } else if is_raw_string_suffix(&mut self.base, sharps) {
                             CharClassesStatus::RawStringSuffix(sharps)
@@ -1420,7 +1481,13 @@ where
             CharClassesStatus::LitCharEscape => CharClassesStatus::LitChar,
             CharClassesStatus::Normal => match chr {
                 'r' => match self.base.peek().map(RichChar::get_char) {
-                    Some('#') | Some('"') => {
+                    Some('"') => {
+                        char_kind = FullCodeCharKind::InString;
+                        CharClassesStatus::RawStringPrefix(0)
+                    }
+                    // `r#` opens a raw string only if the `#`s end in a `"`; otherwise
+                    // this is a raw identifier like `r#struct` and stays normal code.
+                    Some('#') if is_raw_string_prefix(&mut self.base) => {
                         char_kind = FullCodeCharKind::InString;
                         CharClassesStatus::RawStringPrefix(0)
                     }
@@ -1859,6 +1926,20 @@ mod test {
         assert_eq!((FullCodeCharKind::InComment, '/'), iter.next().unwrap());
         assert_eq!((FullCodeCharKind::EndComment, '\n'), iter.next().unwrap());
         assert_eq!((FullCodeCharKind::Normal, '\n'), iter.next().unwrap());
+        assert_eq!(None, iter.next());
+    }
+
+    #[test]
+    fn char_classes_hashless_raw_string() {
+        let mut iter = CharClasses::new("r\"a\nb\",".chars());
+
+        assert_eq!((FullCodeCharKind::InString, 'r'), iter.next().unwrap());
+        assert_eq!((FullCodeCharKind::InString, '"'), iter.next().unwrap());
+        assert_eq!((FullCodeCharKind::InString, 'a'), iter.next().unwrap());
+        assert_eq!((FullCodeCharKind::InString, '\n'), iter.next().unwrap());
+        assert_eq!((FullCodeCharKind::InString, 'b'), iter.next().unwrap());
+        assert_eq!((FullCodeCharKind::InString, '"'), iter.next().unwrap());
+        assert_eq!((FullCodeCharKind::Normal, ','), iter.next().unwrap());
         assert_eq!(None, iter.next());
     }
 

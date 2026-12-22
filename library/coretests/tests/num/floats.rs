@@ -58,6 +58,9 @@ pub(crate) trait TestableFloat: Sized {
     const RAW_MINUS_14_DOT_25: Self;
     /// The result of 12.3.mul_add(4.5, 6.7)
     const MUL_ADD_RESULT: Self;
+    /// The result of 48.34375.mul_add(0.000013887882, 0.12438965), which checks that f16::mul_add
+    /// is correctly rounded. A naive implementation via f32::mul_add has insufficient precision.
+    const F16_NO_DOUBLE_ROUNDING_MUL_ADD_RESULT: Self;
     /// The result of (-12.3).mul_add(-4.5, -6.7)
     const NEG_MUL_ADD_RESULT: Self;
     /// Reciprocal of the maximum val
@@ -109,6 +112,7 @@ impl TestableFloat for f16 {
     const RAW_1337: Self = Self::from_bits(0x6539);
     const RAW_MINUS_14_DOT_25: Self = Self::from_bits(0xcb20);
     const MUL_ADD_RESULT: Self = 62.031;
+    const F16_NO_DOUBLE_ROUNDING_MUL_ADD_RESULT: Self = 0.1251;
     const NEG_MUL_ADD_RESULT: Self = 48.625;
     const MAX_RECIP: Self = 1.526624e-5;
     const ASINH_ACOSH_MAX: Self = 11.781;
@@ -168,6 +172,7 @@ impl TestableFloat for f32 {
     const RAW_1337: Self = Self::from_bits(0x44a72000);
     const RAW_MINUS_14_DOT_25: Self = Self::from_bits(0xc1640000);
     const MUL_ADD_RESULT: Self = 62.05;
+    const F16_NO_DOUBLE_ROUNDING_MUL_ADD_RESULT: Self = 0.12506104;
     const NEG_MUL_ADD_RESULT: Self = 48.65;
     const MAX_RECIP: Self = 2.938736e-39;
     const ASINH_ACOSH_MAX: Self = 89.4159851;
@@ -200,6 +205,7 @@ impl TestableFloat for f64 {
     const RAW_1337: Self = Self::from_bits(0x4094e40000000000);
     const RAW_MINUS_14_DOT_25: Self = Self::from_bits(0xc02c800000000000);
     const MUL_ADD_RESULT: Self = 62.050000000000004;
+    const F16_NO_DOUBLE_ROUNDING_MUL_ADD_RESULT: Self = 0.1250610422954375;
     const NEG_MUL_ADD_RESULT: Self = 48.650000000000006;
     const MAX_RECIP: Self = 5.562684646268003e-309;
     const ASINH_ACOSH_MAX: Self = 710.47586007394398;
@@ -242,6 +248,7 @@ impl TestableFloat for f128 {
     const RAW_1337: Self = Self::from_bits(0x40094e40000000000000000000000000);
     const RAW_MINUS_14_DOT_25: Self = Self::from_bits(0xc002c800000000000000000000000000);
     const MUL_ADD_RESULT: Self = 62.0500000000000000000000000000000037;
+    const F16_NO_DOUBLE_ROUNDING_MUL_ADD_RESULT: Self = 0.1250610422954375;
     const NEG_MUL_ADD_RESULT: Self = 48.6500000000000000000000000000000049;
     const MAX_RECIP: Self = 8.40525785778023376565669454330438228902076605e-4933;
     const ASINH_ACOSH_MAX: Self = 11357.216553474703894801348310092223;
@@ -257,7 +264,7 @@ pub(crate) const fn lim_for_ty<T: TestableFloat + Copy>(_x: T) -> T {
 /// Verify that floats are within a tolerance of each other.
 macro_rules! assert_approx_eq {
     ($a:expr, $b:expr $(,)?) => {{
-        assert_approx_eq!($a, $b, $crate::num::floats::lim_for_ty($a))
+        assert_approx_eq!($a, $b, $crate::floats::lim_for_ty($a))
     }};
     ($a:expr, $b:expr, $lim:expr) => {{
         let (a, b) = (&$a, &$b);
@@ -296,8 +303,8 @@ macro_rules! assert_biteq {
             // We rely on the `Float` type being brought in scope by the macros below.
             l: Float = l,
             r: Float = r,
-            lb: <Float as $crate::num::floats::TestableFloat>::Int = l.to_bits(),
-            rb: <Float as $crate::num::floats::TestableFloat>::Int = r.to_bits(),
+            lb: <Float as $crate::floats::TestableFloat>::Int = l.to_bits(),
+            rb: <Float as $crate::floats::TestableFloat>::Int = r.to_bits(),
             width: usize = ((bits / 4) + 2) as usize,
         );
     }};
@@ -720,15 +727,10 @@ float_test! {
         assert_biteq!(flt(9.0).min(black_box(Float::NAN)), 9.0);
         assert_biteq!(black_box(flt(-9.0)).min(Float::NAN), -9.0);
         assert!(Float::NAN.min(Float::NAN).is_nan());
-        // FIXME(llvm21): LLVM miscompiles the fallback impl on aarch64 and likely other targets
-        // (https://github.com/llvm/llvm-project/issues/176624). When we require LLVM 22,
-        // remove the ui test `tests/ui/float/minmax.rs` and unconditionally enable the test here.
-        if cfg!(miri) {
-            assert_biteq!(Float::SNAN.min(black_box(9.0)), 9.0);
-            assert_biteq!(black_box(Float::SNAN).min(-9.0), -9.0);
-            assert_biteq!(flt(9.0).min(black_box(Float::SNAN)), 9.0);
-            assert_biteq!(black_box(flt(-9.0)).min(Float::SNAN), -9.0);
-        }
+        assert_biteq!(Float::SNAN.min(black_box(9.0)), 9.0);
+        assert_biteq!(black_box(Float::SNAN).min(-9.0), -9.0);
+        assert_biteq!(flt(9.0).min(black_box(Float::SNAN)), 9.0);
+        assert_biteq!(black_box(flt(-9.0)).min(Float::SNAN), -9.0);
         assert!(Float::SNAN.min(Float::SNAN).is_nan());
     }
 }
@@ -763,15 +765,10 @@ float_test! {
         assert_biteq!(flt(9.0).max(black_box(Float::NAN)), 9.0);
         assert_biteq!(black_box(flt(-9.0)).max(Float::NAN), -9.0);
         assert!(Float::NAN.max(Float::NAN).is_nan());
-        // FIXME(llvm21): LLVM miscompiles the fallback impl on aarch64 and likely other targets
-        // (https://github.com/llvm/llvm-project/issues/176624). When we require LLVM 22,
-        // remove the ui test `tests/ui/float/minmax.rs` and unconditionally enable the test here.
-        if cfg!(miri) {
-            assert_biteq!(Float::SNAN.max(black_box(9.0)), 9.0);
-            assert_biteq!(black_box(Float::SNAN).max(-9.0), -9.0);
-            assert_biteq!(flt(9.0).max(black_box(Float::SNAN)), 9.0);
-            assert_biteq!(black_box(flt(-9.0)).max(Float::SNAN), -9.0);
-        }
+        assert_biteq!(Float::SNAN.max(black_box(9.0)), 9.0);
+        assert_biteq!(black_box(Float::SNAN).max(-9.0), -9.0);
+        assert_biteq!(flt(9.0).max(black_box(Float::SNAN)), 9.0);
+        assert_biteq!(black_box(flt(-9.0)).max(Float::SNAN), -9.0);
         assert!(Float::SNAN.max(Float::SNAN).is_nan());
     }
 }
@@ -1236,6 +1233,67 @@ float_test! {
 }
 
 float_test! {
+    name: scalbn,
+    attrs: {
+        f16: #[cfg(target_has_reliable_f16)],
+        f128: #[cfg(target_has_reliable_f128)],
+    },
+    test {
+        assert_biteq!(flt(3.0).scalbn(4), 48.0);
+        assert_biteq!(flt(-3.0).scalbn(4), -48.0);
+
+        assert_biteq!(flt(0.0).scalbn(4), 0.0);
+        assert_biteq!(flt(-0.0).scalbn(4), -0.0);
+
+        assert_biteq!(Float::ONE.scalbn(0), Float::ONE);
+        assert_biteq!(Float::ONE.scalbn(1), 2.0);
+        assert_biteq!(Float::ONE.scalbn(-1), 0.5);
+        assert_biteq!(Float::ONE.scalbn(10), 1024.0);
+        assert_biteq!(Float::ONE.scalbn(-10), 1.0 / 1024.0);
+
+        assert_biteq!(Float::MAX.scalbn(1), Float::INFINITY);
+        assert_biteq!(Float::MAX.scalbn(0), Float::MAX);
+        assert_biteq!(Float::TINY.scalbn(-1), Float::ZERO);
+        assert_biteq!((-Float::TINY).scalbn(-1), -Float::ZERO);
+
+        assert_biteq!(Float::ONE.scalbn(i32::MAX), Float::INFINITY);
+        assert_biteq!(Float::ONE.scalbn(i32::MIN), Float::ZERO);
+
+        assert!(Float::NAN.scalbn(100).is_nan());
+    }
+}
+
+float_test! {
+    name: ilogb,
+    attrs: {
+        f16: #[cfg(target_has_reliable_f16)],
+        f128: #[cfg(target_has_reliable_f128)],
+    },
+    test {
+        assert_eq_const_safe!(Option<i32>: flt(32.0).ilogb(), Some(5));
+
+        assert_eq_const_safe!(Option<i32>: Float::ONE.ilogb(), Some(0));
+        assert_eq_const_safe!(Option<i32>: flt(2.0).ilogb(), Some(1));
+        assert_eq_const_safe!(Option<i32>: flt(4.0).ilogb(), Some(2));
+        assert_eq_const_safe!(Option<i32>: flt(0.5).ilogb(), Some(-1));
+        assert_eq_const_safe!(Option<i32>: flt(0.25).ilogb(), Some(-2));
+
+        assert_eq_const_safe!(Option<i32>: Float::INFINITY.ilogb(), Some(i32::MAX));
+        assert_eq_const_safe!(Option<i32>: Float::NEG_INFINITY.ilogb(), Some(i32::MAX));
+
+        // The return value of the intrinsic for 0.0 is implementation-defined,
+        // we guarantee that the method returns i32::MIN.
+        assert_eq_const_safe!(Option<i32>: Float::ZERO.ilogb(), Some(i32::MIN));
+        assert_eq_const_safe!(Option<i32>: (-Float::ZERO).ilogb(), Some(i32::MIN));
+
+        // The return value of the intrinsic for NaN is implementation-defined, we
+        // guarantee that the method returns None.
+        assert_eq_const_safe!(Option<i32>: Float::NAN.ilogb(), None);
+
+    }
+}
+
+float_test! {
     name: next_up,
     attrs: {
         f16: #[cfg(target_has_reliable_f16)],
@@ -1321,10 +1379,10 @@ float_test! {
     name: clamp_min_greater_than_max,
     attrs: {
         const: #[cfg(false)],
-        f16: #[should_panic, cfg(target_has_reliable_f16)],
+        f16: #[should_panic, cfg(target_has_reliable_f16_math)],
         f32: #[should_panic],
         f64: #[should_panic],
-        f128: #[should_panic, cfg(target_has_reliable_f128)],
+        f128: #[should_panic, cfg(target_has_reliable_f128_math)],
     },
     test {
         let _ = Float::ONE.clamp(3.0, 1.0);
@@ -1335,10 +1393,10 @@ float_test! {
     name: clamp_min_is_nan,
     attrs: {
         const: #[cfg(false)],
-        f16: #[should_panic, cfg(target_has_reliable_f16)],
+        f16: #[should_panic, cfg(target_has_reliable_f16_math)],
         f32: #[should_panic],
         f64: #[should_panic],
-        f128: #[should_panic, cfg(target_has_reliable_f128)],
+        f128: #[should_panic, cfg(target_has_reliable_f128_math)],
     },
     test {
         let _ = Float::ONE.clamp(Float::NAN, 1.0);
@@ -1349,13 +1407,55 @@ float_test! {
     name: clamp_max_is_nan,
     attrs: {
         const: #[cfg(false)],
-        f16: #[should_panic, cfg(target_has_reliable_f16)],
+        f16: #[should_panic, cfg(target_has_reliable_f16_math)],
         f32: #[should_panic],
         f64: #[should_panic],
-        f128: #[should_panic, cfg(target_has_reliable_f128)],
+        f128: #[should_panic, cfg(target_has_reliable_f128_math)],
     },
     test {
         let _ = Float::ONE.clamp(3.0, Float::NAN);
+    }
+}
+
+float_test! {
+    name: clamp_to_min_greater_than_max,
+    attrs: {
+        const: #[cfg(false)],
+        f16: #[should_panic, cfg(target_has_reliable_f16_math)],
+        f32: #[should_panic],
+        f64: #[should_panic],
+        f128: #[should_panic, cfg(target_has_reliable_f128_math)],
+    },
+    test {
+        let _ = Float::ONE.clamp_to(3.0..=1.0);
+    }
+}
+
+float_test! {
+    name: clamp_to_min_is_nan,
+    attrs: {
+        const: #[cfg(false)],
+        f16: #[should_panic, cfg(target_has_reliable_f16_math)],
+        f32: #[should_panic],
+        f64: #[should_panic],
+        f128: #[should_panic, cfg(target_has_reliable_f128_math)],
+    },
+    test {
+        let _ = Float::ONE.clamp_to(Float::NAN..=1.0);
+    }
+}
+
+float_test! {
+    name: clamp_to_max_is_nan,
+    attrs: {
+        const: #[cfg(false)],
+        f16: #[should_panic, cfg(target_has_reliable_f16_math)],
+        f32: #[should_panic],
+        f64: #[should_panic],
+        f128: #[should_panic, cfg(target_has_reliable_f128_math)],
+    },
+    test {
+        let _ = Float::ONE.clamp_to(3.0..=Float::NAN);
     }
 }
 
@@ -1978,6 +2078,7 @@ float_test! {
         let inf: Float = Float::INFINITY;
         let neg_inf: Float = Float::NEG_INFINITY;
         assert_biteq!(flt(12.3).mul_add(flt(4.5), flt(6.7)), Float::MUL_ADD_RESULT);
+        assert_biteq!(flt( 48.34375).mul_add(flt(0.000013887882), flt(0.12438965)), Float::F16_NO_DOUBLE_ROUNDING_MUL_ADD_RESULT);
         assert_biteq!((flt(-12.3)).mul_add(flt(-4.5), flt(-6.7)), Float::NEG_MUL_ADD_RESULT);
         assert_biteq!(flt(0.0).mul_add(8.9, 1.2), 1.2);
         assert_biteq!(flt(3.4).mul_add(-0.0, 5.6), 5.6);
@@ -2132,24 +2233,26 @@ float_test! {
     }
 }
 
-// FIXME(f128): Uncomment and adapt these tests once the From<{u64,i64}> impls are added.
-// float_test! {
-//     name: from_u64_i64,
-//     attrs: {
-//         f16: #[cfg(false)],
-//         f32: #[cfg(false)],
-//         f64: #[cfg(false)],
-//         f128: #[cfg(target_has_reliable_f128)],
-//     },
-//     test {
-//         assert_biteq!(Float::from(u64::MIN), Float::ZERO);
-//         assert_biteq!(Float::from(42_u64), 42.0);
-//         assert_biteq!(Float::from(u64::MAX), 18446744073709551615.0);
-//         assert_biteq!(Float::from(i64::MIN), -9223372036854775808.0);
-//         assert_biteq!(Float::from(42_i64), 42.0);
-//         assert_biteq!(Float::from(i64::MAX), 9223372036854775807.0);
-//     }
-// }
+float_test! {
+    name: from_u64_i64,
+    attrs: {
+        f16: #[cfg(false)],
+        const f16: #[cfg(false)],
+        f32: #[cfg(false)],
+        const f32: #[cfg(false)],
+        f64: #[cfg(false)],
+        const f64: #[cfg(false)],
+        f128: #[cfg(target_has_reliable_f128)],
+    },
+    test {
+        assert_biteq!(Float::from(u64::MIN), Float::ZERO);
+        assert_biteq!(Float::from(42_u64), 42.0f128);
+        assert_biteq!(Float::from(u64::MAX), 18446744073709551615.0);
+        assert_biteq!(Float::from(i64::MIN), -9223372036854775808.0);
+        assert_biteq!(Float::from(42_i64), 42.0);
+        assert_biteq!(Float::from(i64::MAX), 9223372036854775807.0);
+    }
+}
 
 float_test! {
     name: real_consts,

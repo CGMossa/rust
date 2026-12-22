@@ -2,25 +2,25 @@
 
 use rustc_ast::{self as ast, AssignOp, BinOp};
 use rustc_data_structures::packed::Pu128;
+use rustc_data_structures::thin_vec::{ThinVec, thin_vec};
 use rustc_errors::codes::*;
 use rustc_errors::{Applicability, Diag, struct_span_code_err};
 use rustc_hir::def_id::DefId;
 use rustc_hir::{self as hir, AssignOpKind, BinOpKind, Expr, ExprKind};
 use rustc_infer::traits::ObligationCauseCode;
-use rustc_middle::bug;
 use rustc_middle::ty::adjustment::{
     Adjust, Adjustment, AllowTwoPhase, AutoBorrow, AutoBorrowMutability,
 };
 use rustc_middle::ty::print::with_no_trimmed_paths;
 use rustc_middle::ty::{self, IsSuggestable, Ty, TyCtxt, TypeVisitableExt};
-use rustc_session::diagnostics::ExprParenthesesNeeded;
-use rustc_span::{Span, Spanned, Symbol, sym};
+use rustc_span::{ParentlessSpan, Span, Spanned, Symbol, bug, sym};
 use rustc_trait_selection::infer::InferCtxtExt;
 use rustc_trait_selection::traits::{FulfillmentError, Obligation, ObligationCtxt};
 use tracing::debug;
 
 use super::FnCtxt;
 use super::method::MethodCallee;
+use crate::diagnostics::ExprParenthesesNeeded;
 use crate::method::TreatNotYetDefinedOpaques;
 use crate::{Expectation, diagnostics};
 
@@ -220,7 +220,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                 self.check_expr(lhs_expr)
             }
         };
-        let lhs_ty = self.resolve_vars_with_obligations(lhs_ty);
+        let lhs_ty = self.deeply_resolve_ignoring_regions_with_obligations(lhs_ty);
 
         // N.B., as we have not yet type-checked the RHS, we don't have the
         // type at hand. Make a variable to represent it. The whole reason
@@ -255,7 +255,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                 }
             },
         );
-        let rhs_ty = self.resolve_vars_with_obligations(rhs_ty);
+        let rhs_ty = self.deeply_resolve_ignoring_regions_with_obligations(rhs_ty);
 
         let return_ty = self.overloaded_binop_ret_ty(
             expr, lhs_expr, rhs_expr, op, expected, lhs_ty, result, rhs_ty,
@@ -272,7 +272,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
         op: Op,
         expected: Expectation<'tcx>,
         lhs_ty: Ty<'tcx>,
-        result: Result<MethodCallee<'tcx>, Vec<FulfillmentError<'tcx>>>,
+        result: Result<MethodCallee<'tcx>, ThinVec<FulfillmentError<'tcx>>>,
         rhs_ty: Ty<'tcx>,
     ) -> Ty<'tcx> {
         match result {
@@ -281,7 +281,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
 
                 if matches!(op, Op::AssignOp(_)) || by_ref_binop {
                     if let ty::Ref(_, _, mutbl) = method.sig.inputs()[0].kind() {
-                        let mutbl = AutoBorrowMutability::new(*mutbl, AllowTwoPhase::Yes);
+                        let mutbl = AutoBorrowMutability::new(mutbl, AllowTwoPhase::Yes);
                         let autoref = Adjustment {
                             kind: Adjust::Borrow(AutoBorrow::Ref(mutbl)),
                             target: method.sig.inputs()[0],
@@ -293,7 +293,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                         if let ty::Ref(_, _, mutbl) = method.sig.inputs()[1].kind() {
                             // Allow two-phase borrows for binops in initial deployment
                             // since they desugar to methods
-                            let mutbl = AutoBorrowMutability::new(*mutbl, AllowTwoPhase::Yes);
+                            let mutbl = AutoBorrowMutability::new(mutbl, AllowTwoPhase::Yes);
                             let autoref = Adjustment {
                                 kind: Adjust::Borrow(AutoBorrow::Ref(mutbl)),
                                 target: method.sig.inputs()[1],
@@ -335,13 +335,27 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
         expected: Expectation<'tcx>,
         lhs_ty: Ty<'tcx>,
         rhs_ty: Ty<'tcx>,
-        errors: Vec<FulfillmentError<'tcx>>,
+        errors: ThinVec<FulfillmentError<'tcx>>,
     ) -> Ty<'tcx> {
         let (_, trait_def_id) = lang_item_for_binop(self.tcx, op);
 
         let mut path = None;
         let lhs_ty_str = self.tcx.short_string(lhs_ty, &mut path);
         let rhs_ty_str = self.tcx.short_string(rhs_ty, &mut path);
+
+        let is_compatible_after_call = |lhs_ty, rhs_ty| {
+            let op_ok = self
+                .lookup_op_method(
+                    (lhs_expr, lhs_ty),
+                    Some((rhs_expr, rhs_ty)),
+                    lang_item_for_binop(self.tcx, op),
+                    op.span(),
+                    expected,
+                )
+                .is_ok();
+
+            op_ok || self.can_eq(self.param_env, lhs_ty, rhs_ty)
+        };
 
         let (mut err, output_def_id) = match op {
             // Try and detect when `+=` was incorrectly
@@ -383,6 +397,15 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
             Op::BinOp(bin_op) => {
                 use hir::BinOpKind;
                 let message = match bin_op.node {
+                    BinOpKind::Add if lhs_ty_str == rhs_ty_str => {
+                        format!("cannot add `{rhs_ty_str}`")
+                    }
+                    BinOpKind::Sub if lhs_ty_str == rhs_ty_str => {
+                        format!("cannot subtract `{rhs_ty_str}`")
+                    }
+                    BinOpKind::Mul if lhs_ty_str == rhs_ty_str => {
+                        format!("cannot multiply `{lhs_ty_str}`")
+                    }
                     BinOpKind::Add => {
                         format!("cannot add `{rhs_ty_str}` to `{lhs_ty_str}`")
                     }
@@ -395,6 +418,12 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                     BinOpKind::Div => {
                         format!("cannot divide `{lhs_ty_str}` by `{rhs_ty_str}`")
                     }
+                    BinOpKind::Eq | BinOpKind::Ne if lhs_ty_str == rhs_ty_str => {
+                        format!("cannot compare `{lhs_ty_str}`")
+                    }
+                    BinOpKind::Eq | BinOpKind::Ne => {
+                        format!("cannot compare `{lhs_ty_str}` to `{rhs_ty_str}`")
+                    }
                     BinOpKind::Rem => format!(
                         "cannot calculate the remainder of `{lhs_ty_str}` divided by `{rhs_ty_str}`"
                     ),
@@ -406,8 +435,12 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                         "no implementation for `{lhs_ty_str} {} {rhs_ty_str}`",
                         bin_op.node.as_str()
                     ),
-                    _ => format!(
+                    _ if lhs_ty_str == rhs_ty_str => format!(
                         "binary operation `{}` cannot be applied to type `{lhs_ty_str}`",
+                        bin_op.node.as_str()
+                    ),
+                    _ => format!(
+                        "no implementation for `{lhs_ty_str} {} {rhs_ty_str}`",
                         bin_op.node.as_str()
                     ),
                 };
@@ -439,6 +472,25 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                 );
                 let suggest_derive = self.can_eq(self.param_env, lhs_ty, rhs_ty);
                 self.note_unmet_impls_on_type(&mut err, &errors, suggest_derive);
+
+                // The other case, where RHS had a shadowed method call earlier in the chain
+                // produces an E0277 instead, so adding a second call to
+                // `find_shadowed_method_and_provide_diagnostic_context` would be dead code.
+                self.find_shadowed_method_and_provide_diagnostic_context(
+                    &mut err,
+                    lhs_ty,
+                    lhs_expr,
+                    |ty| {
+                        if rhs_ty.is_ty_var() {
+                            // FIXME: this is a temporary hack to avoid an ICE caused by calling
+                            // `is_compatible_after_call` on an `!` expression.
+                            return false;
+                        }
+                        self.autoderef(lhs_expr.span, ty)
+                            .silence_errors()
+                            .any(|(ty, _)| is_compatible_after_call(ty, rhs_ty))
+                    },
+                );
                 (err, output_def_id)
             }
         };
@@ -453,20 +505,6 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
         if maybe_missing_semi && self.is_lhs_of_assign_stmt(expr) {
             err.downgrade_to_delayed_bug();
         }
-
-        let is_compatible_after_call = |lhs_ty, rhs_ty| {
-            let op_ok = self
-                .lookup_op_method(
-                    (lhs_expr, lhs_ty),
-                    Some((rhs_expr, rhs_ty)),
-                    lang_item_for_binop(self.tcx, op),
-                    op.span(),
-                    expected,
-                )
-                .is_ok();
-
-            op_ok || self.can_eq(self.param_env, lhs_ty, rhs_ty)
-        };
 
         // We should suggest `a + b` => `*a + b` if `a` is copy, and suggest
         // `a += b` => `*a += b` if a is a mut ref.
@@ -557,7 +595,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
             &mut err,
         );
 
-        Ty::new_error(self.tcx, err.emit())
+        Ty::new_error(self.tcx, err.emit_err())
     }
 
     fn suggest_deref_or_call_for_binop_error(
@@ -583,7 +621,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
         } else if let ty::Ref(region, lhs_deref_ty, mutbl) = lhs_ty.kind()
             && matches!(op, Op::BinOp(_))
         {
-            if self.type_is_copy_modulo_regions(self.param_env, *lhs_deref_ty) {
+            if self.type_is_copy_modulo_regions(self.param_env, lhs_deref_ty) {
                 self.suggest_deref_binop(
                     lhs_expr,
                     rhs_expr,
@@ -591,11 +629,11 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                     expected,
                     rhs_ty,
                     err,
-                    *lhs_deref_ty,
+                    lhs_deref_ty,
                 );
             } else {
                 let lhs_inv_mutbl = mutbl.invert();
-                let lhs_inv_mutbl_ty = Ty::new_ref(self.tcx, *region, *lhs_deref_ty, lhs_inv_mutbl);
+                let lhs_inv_mutbl_ty = Ty::new_ref(self.tcx, region, lhs_deref_ty, lhs_inv_mutbl);
 
                 self.suggest_different_borrow(
                     lhs_expr,
@@ -612,7 +650,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                 if let ty::Ref(region, rhs_deref_ty, mutbl) = rhs_ty.kind() {
                     let rhs_inv_mutbl = mutbl.invert();
                     let rhs_inv_mutbl_ty =
-                        Ty::new_ref(self.tcx, *region, *rhs_deref_ty, rhs_inv_mutbl);
+                        Ty::new_ref(self.tcx, region, rhs_deref_ty, rhs_inv_mutbl);
 
                     self.suggest_different_borrow(
                         lhs_expr,
@@ -878,7 +916,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
         let string_type = self.tcx.lang_items().string();
         let is_std_string =
             |ty: Ty<'tcx>| ty.ty_adt_def().is_some_and(|def| Some(def.did()) == string_type);
-        let is_str_like = |ty: Ty<'tcx>| *ty.kind() == ty::Str || is_std_string(ty);
+        let is_str_like = |ty: Ty<'tcx>| ty.kind() == ty::Str || is_std_string(ty);
 
         // Returns (suggestion_span, Some(replacement)) or (span, None) if lhs is a borrow to remove.
         let lhs_owned_sugg = |lhs_expr: &Expr<'_>| {
@@ -889,7 +927,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
             }
         };
 
-        let (&ty::Ref(_, l_ty, _), rhs_kind) = (lhs_ty.kind(), rhs_ty.kind()) else {
+        let (ty::Ref(_, l_ty, _), rhs_kind) = (lhs_ty.kind(), rhs_ty.kind()) else {
             return false;
         };
         if !is_str_like(l_ty) {
@@ -898,9 +936,9 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
 
         match rhs_kind {
             // &str or &String + &str, &String, or &&str
-            &ty::Ref(_, r_ty, _)
+            ty::Ref(_, r_ty, _)
                 if is_str_like(r_ty)
-                    || matches!(r_ty.kind(), ty::Ref(_, inner, _) if *inner.kind() == ty::Str) =>
+                    || matches!(r_ty.kind(), ty::Ref(_, inner, _) if inner.kind() == ty::Str) =>
             {
                 // Do not supply this message if `&str += &str`
                 if let Op::BinOp(_) = op {
@@ -978,7 +1016,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                 method.sig.output()
             }
             Err(errors) => {
-                let actual = self.resolve_vars_if_possible(operand_ty);
+                let actual = self.deeply_resolve_ignoring_regions(operand_ty);
                 let guar = actual.error_reported().err().unwrap_or_else(|| {
                     let mut file = None;
                     let ty_str = self.tcx.short_string(actual, &mut file);
@@ -1009,14 +1047,23 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                         }
                     }
 
-                    let sp = self.tcx.sess.source_map().start_point(ex.span).with_parent(None);
-                    if let Some(sp) =
-                        self.tcx.sess.psess.ambiguous_block_expr_parse.borrow().get(&sp)
+                    let sp = ParentlessSpan::new(self.tcx.sess.source_map().start_point(ex.span));
+                    if let Some((sp, op)) = self
+                        .tcx
+                        .sess
+                        .psess
+                        .complete_stmt_exprs_before_bin_op_lookalike
+                        .borrow()
+                        .get(&sp)
                     {
                         // If the previous expression was a block expression, suggest parentheses
                         // (turning this into a binary subtraction operation instead.)
                         // for example, `{2} - 2` -> `({2}) - 2` (see src\test\ui\parser\expr-as-stmt.rs)
-                        err.subdiagnostic(ExprParenthesesNeeded::surrounding(*sp));
+                        err.subdiagnostic(ExprParenthesesNeeded::surrounding(
+                            *sp,
+                            op.article(),
+                            op.name(),
+                        ));
                     } else {
                         match actual.kind() {
                             ty::Uint(_) if op == hir::UnOp::Neg => {
@@ -1054,13 +1101,13 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                                 }
                             }
                             ty::Str | ty::Never | ty::Char | ty::Tuple(_) | ty::Array(_, _) => {}
-                            ty::Ref(_, lty, _) if *lty.kind() == ty::Str => {}
+                            ty::Ref(_, lty, _) if lty.kind() == ty::Str => {}
                             _ => {
                                 self.note_unmet_impls_on_type(&mut err, &errors, true);
                             }
                         }
                     }
-                    err.emit()
+                    err.emit_err()
                 });
                 Ty::new_error(self.tcx, guar)
             }
@@ -1074,10 +1121,10 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
         (opname, trait_did): (Symbol, Option<hir::def_id::DefId>),
         span: Span,
         expected: Expectation<'tcx>,
-    ) -> Result<MethodCallee<'tcx>, Vec<FulfillmentError<'tcx>>> {
+    ) -> Result<MethodCallee<'tcx>, ThinVec<FulfillmentError<'tcx>>> {
         let Some(trait_did) = trait_did else {
             // Bail if the operator trait is not defined.
-            return Err(vec![]);
+            return Err(thin_vec![]);
         };
 
         debug!(
@@ -1155,7 +1202,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                 );
                 let ocx = ObligationCtxt::new_with_diagnostics(&self.infcx);
                 ocx.register_obligation(obligation);
-                Err(ocx.evaluate_obligations_error_on_ambiguity())
+                Err(ocx.evaluate_obligations_error_on_ambiguity().into_thin_vec())
             }
         }
     }
@@ -1191,8 +1238,8 @@ fn lang_item_for_binop(tcx: TyCtxt<'_>, op: Op) -> (Symbol, Option<DefId>) {
             BinOpKind::Le => (sym::le, lang.partial_ord_trait()),
             BinOpKind::Ge => (sym::ge, lang.partial_ord_trait()),
             BinOpKind::Gt => (sym::gt, lang.partial_ord_trait()),
-            BinOpKind::Eq => (sym::eq, lang.eq_trait()),
-            BinOpKind::Ne => (sym::ne, lang.eq_trait()),
+            BinOpKind::Eq => (sym::eq, lang.partial_eq_trait()),
+            BinOpKind::Ne => (sym::ne, lang.partial_eq_trait()),
             BinOpKind::And | BinOpKind::Or => {
                 bug!("&& and || are not overloadable")
             }
@@ -1301,7 +1348,7 @@ impl Op {
 /// Dereferences a single level of immutable referencing.
 fn deref_ty_if_possible(ty: Ty<'_>) -> Ty<'_> {
     match ty.kind() {
-        ty::Ref(_, ty, hir::Mutability::Not) => *ty,
+        ty::Ref(_, ty, hir::Mutability::Not) => ty,
         _ => ty,
     }
 }

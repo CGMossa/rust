@@ -1,29 +1,22 @@
-//! Collects trait impls for each item in the crate. For example, if a crate
-//! defines a struct that implements a trait, this pass will note that the
-//! struct implements that trait.
+//! Collects trait impls for each item in the crate.
+//!
+//! For example, if a crate defines a struct that implements a trait,
+//! this pass will note that the struct implements that trait.
 
+use rustc_attr_ir::{Attribute, AttributeKind, DocAttribute, find_attr};
 use rustc_data_structures::fx::FxHashSet;
 use rustc_errors::FatalError;
-use rustc_hir::attrs::{AttributeKind, DocAttribute};
 use rustc_hir::def_id::{DefId, LOCAL_CRATE};
-use rustc_hir::{Attribute, find_attr};
 use rustc_middle::ty::{self, Ty, TyCtxt};
 use rustc_span::kw;
 use tracing::debug;
 
-use super::Pass;
 use crate::clean::*;
 use crate::core::DocContext;
 use crate::formats::cache::Cache;
 use crate::visit::DocVisitor;
 
-pub(crate) const COLLECT_TRAIT_IMPLS: Pass = Pass {
-    name: "collect-trait-impls",
-    run: Some(collect_trait_impls),
-    description: "retrieves trait impls for items in the crate",
-};
-
-pub(crate) fn collect_trait_impls(mut krate: Crate, cx: &mut DocContext<'_>) -> Crate {
+pub(super) fn collect_trait_impls(mut krate: Crate, cx: &mut DocContext<'_>) -> Crate {
     let tcx = cx.tcx;
     // We need to check if there are errors before running this pass because it would crash when
     // we try to get auto and blanket implementations.
@@ -55,7 +48,7 @@ pub(crate) fn collect_trait_impls(mut krate: Crate, cx: &mut DocContext<'_>) -> 
                 debug!("considering extern trait impl {trait_ref:?}");
                 if crate_items.contains(&ItemId::DefId(trait_ref.def_id()))
                     || Some(trait_ref.def_id()) == tcx.lang_items().deref_trait()
-                    || tcx.is_doc_notable_trait(trait_ref.def_id())
+                    || tcx.doc_notable_trait(trait_ref.def_id()).is_some()
                 {
                     debug!("-> inlining due to trait");
                     cx.with_param_env(impl_def_id, |cx| {
@@ -151,7 +144,7 @@ pub(crate) fn collect_trait_impls(mut krate: Crate, cx: &mut DocContext<'_>) -> 
         }
     });
 
-    if let ModuleItem(Module { items, .. }) = &mut krate.module.inner.kind {
+    if let ItemKind::Module(Module { items, .. }) = &mut krate.module.inner.kind {
         items.extend(synth_impls);
         items.extend(new_items_external);
         items.extend(new_items_local);
@@ -185,7 +178,7 @@ impl SelfTyHead {
     // this should invoke normalization where needed (e.g. if the head is an Alias).
     // we'll need to fetch the param_env too.
     fn of<'tcx>(bound_ty: ty::Binder<'tcx, Ty<'tcx>>, tcx: TyCtxt<'tcx>, parent: DefId) -> Self {
-        match *bound_ty.skip_binder().kind() {
+        match bound_ty.skip_binder().kind() {
             ty::Never
             | ty::Bool
             | ty::Char
@@ -208,6 +201,7 @@ impl SelfTyHead {
             // but clean_middle_ty doesn't handle this correctly yet either
             ty::UnsafeBinder(_) => Self::Other,
             ty::Adt(def, _) => Self::Item(def.did()),
+            ty::View(def, _, _) => Self::Item(def.did()),
             ty::Foreign(did) => Self::Item(did),
             ty::Dynamic(obj, _) => {
                 // HACK: pick the first `did` as the `did` of the trait object. Someone
@@ -309,7 +303,7 @@ impl DocVisitor<'_> for ItemAndAliasCollector<'_> {
     fn visit_item(&mut self, i: &Item) {
         self.items.insert(i.item_id);
 
-        if let TypeAliasItem(alias) = &i.inner.kind
+        if let ItemKind::TypeAlias(alias) = &i.inner.kind
             && let Some(did) = alias.type_.def_id(self.cache)
         {
             self.items.insert(ItemId::DefId(did));

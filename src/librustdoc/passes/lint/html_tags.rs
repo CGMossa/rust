@@ -28,7 +28,7 @@ pub(crate) fn visit_item(cx: &DocContext<'_>, item: &Item, hir_id: HirId, dox: &
             hir_id,
             sp,
             rustc_errors::DiagDecorator(|lint| {
-                use rustc_lint_defs::Applicability;
+                use rustc_lint::Applicability;
 
                 lint.primary_message(msg);
 
@@ -170,7 +170,7 @@ pub(crate) fn visit_item(cx: &DocContext<'_>, item: &Item, hir_id: HirId, dox: &
                         let Some(doc_attr_style) = style_iter.next() &&
                         style_iter.all(|style| style == doc_attr_style)
                     {
-                        lint.span_suggestion(
+                        lint.span_suggestion_verbose(
                             html_tag_span,
                             "to turn off Markdown parsing, put the tag at the start of the line",
                             format!("\n{mark} {doc}", mark=doc_attr_style.line_doc_comment_prefix(), doc=&dox[html_tag_range.clone()]),

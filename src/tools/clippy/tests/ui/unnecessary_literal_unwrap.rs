@@ -1,10 +1,9 @@
 #![warn(clippy::unnecessary_literal_unwrap)]
-#![allow(unreachable_code)]
 #![allow(
-    clippy::unnecessary_lazy_evaluations,
     clippy::diverging_sub_expression,
     clippy::let_unit_value,
-    clippy::no_effect
+    clippy::no_effect,
+    clippy::unnecessary_lazy_evaluations
 )]
 
 fn unwrap_option_some() {
@@ -150,6 +149,18 @@ fn unwrap_unchecked() {
     //~^ unnecessary_literal_unwrap
     let _ = unsafe { Err::<(), i32>(123).unwrap_err_unchecked() };
     //~^ unnecessary_literal_unwrap
+}
+
+mod issue17990 {
+    fn err_unwrap_or_uses_fallback() {
+        let _ = Err(1).unwrap_or(2);
+        //~^ unnecessary_literal_unwrap
+    }
+
+    fn err_expect_err_is_handled() {
+        let _ = Err::<(), i32>(1).expect_err("message");
+        //~^ unnecessary_literal_unwrap
+    }
 }
 
 fn main() {}

@@ -1,11 +1,9 @@
 use std::num::{NonZero, ParseIntError};
 
-use rustc_ast::token;
-use rustc_ast::util::literal::LitError;
+use rustc_ast::literal::LitError;
 use rustc_errors::codes::*;
 use rustc_errors::{
-    Diag, DiagCtxtHandle, DiagMessage, Diagnostic, EmissionGuarantee, ErrorGuaranteed, Level,
-    MultiSpan, StashKey,
+    Diag, DiagCtxtHandle, DiagMessage, Diagnostic, ErrorGuaranteed, Level, MultiSpan, StashKey,
 };
 use rustc_feature::{GateIssue, find_feature_issue};
 use rustc_macros::{Diagnostic, Subdiagnostic};
@@ -96,11 +94,7 @@ pub fn feature_warn_issue(
 
 /// Adds the diagnostics for a feature to an existing error.
 /// Must be a language feature!
-pub fn add_feature_diagnostics<G: EmissionGuarantee>(
-    err: &mut Diag<'_, G>,
-    sess: &Session,
-    feature: Symbol,
-) {
+pub fn add_feature_diagnostics(err: &mut Diag<'_>, sess: &Session, feature: Symbol) {
     add_feature_diagnostics_for_issue(err, sess, feature, GateIssue::Language, false, None);
 }
 
@@ -109,8 +103,8 @@ pub fn add_feature_diagnostics<G: EmissionGuarantee>(
 /// This variant allows you to control whether it is a library or language feature.
 /// Almost always, you want to use this for a language feature. If so, prefer
 /// `add_feature_diagnostics`.
-pub fn add_feature_diagnostics_for_issue<G: EmissionGuarantee>(
-    err: &mut Diag<'_, G>,
+pub fn add_feature_diagnostics_for_issue(
+    err: &mut Diag<'_>,
     sess: &Session,
     feature: Symbol,
     issue: GateIssue,
@@ -197,9 +191,9 @@ pub(crate) struct FeatureGateError {
     pub(crate) explain: DiagMessage,
 }
 
-impl<'a, G: EmissionGuarantee> Diagnostic<'a, G> for FeatureGateError {
+impl<'a> Diagnostic<'a> for FeatureGateError {
     #[track_caller]
-    fn into_diag(self, dcx: DiagCtxtHandle<'a>, level: Level) -> Diag<'a, G> {
+    fn into_diag(self, dcx: DiagCtxtHandle<'a>, level: Level) -> Diag<'a> {
         Diag::new(dcx, level, self.explain).with_span(self.span).with_code(E0658)
     }
 }
@@ -338,6 +332,24 @@ pub(crate) struct SanitizerCfiGeneralizePointersRequiresCfi;
 pub(crate) struct SanitizerCfiNormalizeIntegersRequiresCfi;
 
 #[derive(Diagnostic)]
+#[diag("`-Zsanitizer-cfi-recover` requires `-Zsanitizer=cfi`")]
+pub(crate) struct SanitizerCfiRecoverRequiresCfi;
+
+#[derive(Diagnostic)]
+#[diag("`-Zsanitizer-cfi-diag` requires `-Zsanitizer=cfi`")]
+pub(crate) struct SanitizerCfiDiagRequiresCfi;
+
+#[derive(Diagnostic)]
+#[diag("`-Zsanitizer-cfi-minimal-runtime` requires `-Zsanitizer=cfi`")]
+pub(crate) struct SanitizerCfiMinimalRuntimeRequiresCfi;
+
+#[derive(Diagnostic)]
+#[diag(
+    "`-Zsanitizer-cfi-minimal-runtime` requires `-Zsanitizer-cfi-recover` or `-Zsanitizer-cfi-diag`"
+)]
+pub(crate) struct SanitizerCfiMinimalRuntimeRequiresCfiRecoverOrDiag;
+
+#[derive(Diagnostic)]
 #[diag("`-Zsanitizer-kcfi-arity` requires `-Zsanitizer=kcfi`")]
 pub(crate) struct SanitizerKcfiArityRequiresKcfi;
 
@@ -350,7 +362,7 @@ pub(crate) struct SanitizerKcfiRequiresPanicAbort;
 pub(crate) struct SplitLtoUnitRequiresLto;
 
 #[derive(Diagnostic)]
-#[diag("`-Zvirtual-function-elimination` requires `-Clto`")]
+#[diag("`-Zvirtual-function-elimination` requires `-Clto=fat`")]
 pub(crate) struct UnstableVirtualFunctionElimination;
 
 #[derive(Diagnostic)]
@@ -451,24 +463,6 @@ pub(crate) struct InvalidCharacterInCrateNameSuggestion {
     pub(crate) suggested_name: String,
 }
 
-#[derive(Subdiagnostic)]
-#[multipart_suggestion(
-    "parentheses are required to parse this as an expression",
-    applicability = "machine-applicable"
-)]
-pub struct ExprParenthesesNeeded {
-    #[suggestion_part(code = "(")]
-    left: Span,
-    #[suggestion_part(code = ")")]
-    right: Span,
-}
-
-impl ExprParenthesesNeeded {
-    pub fn surrounding(s: Span) -> Self {
-        ExprParenthesesNeeded { left: s.shrink_to_lo(), right: s.shrink_to_hi() }
-    }
-}
-
 #[derive(Diagnostic)]
 #[diag("skipping const checks")]
 pub(crate) struct SkippingConstChecks {
@@ -493,12 +487,12 @@ pub(crate) enum UnleashedFeatureHelp {
 
 #[derive(Diagnostic)]
 #[diag("suffixes on {$kind} literals are invalid")]
-struct InvalidLiteralSuffix<'a> {
+struct InvalidLiteralSuffix {
     #[primary_span]
     #[label("invalid suffix `{$suffix}`")]
     span: Span,
     // FIXME(#100717)
-    kind: &'a str,
+    kind: &'static str,
     suffix: Symbol,
 }
 
@@ -587,16 +581,11 @@ struct BinaryFloatLiteralNotSupported {
     span: Span,
 }
 
-pub fn report_lit_error(
-    psess: &ParseSess,
-    err: LitError,
-    lit: token::Lit,
-    span: Span,
-) -> ErrorGuaranteed {
-    create_lit_error(psess, err, lit, span).emit()
+pub fn report_lit_error(psess: &ParseSess, err: LitError, span: Span) -> ErrorGuaranteed {
+    create_lit_error(psess, err, span).emit_err()
 }
 
-pub fn create_lit_error(psess: &ParseSess, err: LitError, lit: token::Lit, span: Span) -> Diag<'_> {
+pub fn create_lit_error(psess: &ParseSess, err: LitError, span: Span) -> Diag<'_> {
     // Checks if `s` looks like i32 or u1234 etc.
     fn looks_like_width_suffix(first_chars: &[char], s: &str) -> bool {
         s.len() > 1 && s.starts_with(first_chars) && s[1..].chars().all(|c| c.is_ascii_digit())
@@ -626,15 +615,15 @@ pub fn create_lit_error(psess: &ParseSess, err: LitError, lit: token::Lit, span:
 
     let dcx = psess.dcx();
     match err {
-        LitError::InvalidSuffix(suffix) => {
-            dcx.create_err(InvalidLiteralSuffix { span, kind: lit.kind.descr(), suffix })
+        LitError::InvalidSuffix(kind, suffix) => {
+            dcx.create_err(InvalidLiteralSuffix { span, kind, suffix })
         }
-        LitError::InvalidIntSuffix(suffix) => {
+        LitError::InvalidIntSuffix(symbol, suffix) => {
             let suf = suffix.as_str();
             if looks_like_width_suffix(&['i', 'u'], suf) {
                 // If it looks like a width, try to be helpful.
                 dcx.create_err(InvalidIntLiteralWidth { span, width: suf[1..].into() })
-            } else if let Some(fixed) = fix_base_capitalisation(lit.symbol.as_str(), suf) {
+            } else if let Some(fixed) = fix_base_capitalisation(symbol.as_str(), suf) {
                 dcx.create_err(InvalidNumLiteralBasePrefix { span, fixed })
             } else {
                 dcx.create_err(InvalidNumLiteralSuffix { span, suffix: suf.to_string() })
@@ -727,6 +716,10 @@ pub(crate) struct ThinLtoNotSupportedByBackend;
 pub(crate) struct UnsupportedPackedStack;
 
 #[derive(Diagnostic)]
+#[diag("`-Z pack-coroutine-layout=captures-only` is not yet implemented and will be ignored")]
+pub(crate) struct PackCoroutineLayoutNotImplemented;
+
+#[derive(Diagnostic)]
 #[diag("`-Ctarget-cpu=native` is not allowed for target `{$target_triple}`")]
 #[note("this target requires consistent `-Ctarget-cpu` values across all crates")]
 #[help(
@@ -739,3 +732,15 @@ pub(crate) struct NativeTargetCpuNotAllowed<'a> {
     pub(crate) target_triple: &'a TargetTuple,
     pub(crate) need_explicit_cpu: bool,
 }
+
+#[derive(Diagnostic)]
+#[diag("cannot resolve relative path in non-file source `{$path}`")]
+pub(crate) struct ResolveRelativePath {
+    #[primary_span]
+    pub span: Span,
+    pub path: String,
+}
+
+#[derive(Diagnostic)]
+#[diag("`-Zoffload=LibOffload` requires using `-Zoffload=Host`")]
+pub(crate) struct CannotUseLibOffloadWithoutHost;

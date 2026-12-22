@@ -1,6 +1,6 @@
-use rustc_ast::token::{Delimiter, Token, TokenKind};
+use rustc_ast::ast;
+use rustc_ast::token::{Delimiter, IdentKind, Token, TokenKind};
 use rustc_ast::tokenstream::{DelimSpan, Spacing, TokenStream, TokenTree};
-use rustc_ast::{AttrItem, ast};
 use rustc_expand::base::{Annotatable, ExtCtxt};
 use rustc_session::config::Offload;
 use rustc_span::{DUMMY_SP, Ident, Span, sym};
@@ -9,7 +9,7 @@ use thin_vec::thin_vec;
 use crate::diagnostics;
 
 fn compile_for_device(ecx: &mut ExtCtxt<'_>) -> bool {
-    ecx.sess.opts.unstable_opts.offload.contains(&Offload::Device)
+    ecx.sess.opts.unstable_opts.offload.iter().any(|o| matches!(o, Offload::Device(_)))
 }
 
 fn outer_normal_attr(normal: &Box<ast::NormalAttr>, id: ast::AttrId, span: Span) -> ast::Attribute {
@@ -21,14 +21,26 @@ fn outer_normal_attr(normal: &Box<ast::NormalAttr>, id: ast::AttrId, span: Span)
 fn extract_fn(
     item: &Annotatable,
 ) -> Option<(ast::Visibility, ast::FnSig, Ident, ast::Generics, Option<Box<ast::Block>>)> {
-    match item {
-        Annotatable::Item(iitem) => match &iitem.kind {
-            ast::ItemKind::Fn(ast::Fn { sig, ident, generics, body, .. }) => {
-                Some((iitem.vis.clone(), sig.clone(), *ident, generics.clone(), body.clone()))
-            }
-            _ => None,
-        },
+    let fn_item_kind_and_vis = match item {
+        Annotatable::Item(iitem) => Some((&iitem.kind, &iitem.vis)),
+        Annotatable::Stmt(stmt) if let ast::StmtKind::Item(iitem) = &stmt.kind => {
+            Some((&iitem.kind, &iitem.vis))
+        }
         _ => None,
+    };
+
+    if let Some((item_kind, visibility)) = fn_item_kind_and_vis
+        && let ast::ItemKind::Fn(kind) = item_kind
+    {
+        Some((
+            visibility.clone(),
+            kind.sig.clone(),
+            kind.ident,
+            kind.generics.clone(),
+            kind.body.clone(),
+        ))
+    } else {
+        None
     }
 }
 
@@ -45,7 +57,6 @@ fn extract_fn(
 /// This expands to the host-side function:
 ///
 /// ```
-/// #[unsafe(no_mangle)]
 /// #[inline(never)]
 /// fn foo(_: &[f32], _: &[f32], _: *mut f32) {
 ///     ::core::panicking::panic("not implemented")
@@ -56,7 +67,6 @@ fn extract_fn(
 ///
 /// ```
 /// #[rustc_offload_kernel]
-/// #[unsafe(no_mangle)]
 /// unsafe extern "gpu-kernel" fn foo(a: &[f32], b: &[f32], c: *mut f32) {
 ///     *c = a[0] + b[0];
 /// }
@@ -70,23 +80,14 @@ pub(crate) fn expand_kernel(
     let dcx = ecx.sess.dcx();
 
     let Some((vis, sig, ident, generics, body)) = extract_fn(&item) else {
-        dcx.emit_err(diagnostics::AutoDiffInvalidApplication { span: item.span() });
+        dcx.emit_err(diagnostics::OffloadKernelInvalidApplication { span: item.span() });
         return vec![item];
     };
 
     let span = ecx.with_def_site_ctxt(expand_span);
 
     // device function
-    let mut device_fn = Box::new(ast::Fn {
-        defaultness: ast::Defaultness::Implicit,
-        sig: sig.clone(),
-        ident,
-        generics: generics.clone(),
-        contract: None,
-        body,
-        define_opaque: None,
-        eii_impl: None,
-    });
+    let mut device_fn = ecx.item_fn(sig.clone(), ident, generics.clone(), body);
 
     let extern_gpu_kernel = ast::Extern::from_abi(
         Some(ast::StrLit {
@@ -110,26 +111,18 @@ pub(crate) fn expand_kernel(
         span,
     );
 
-    // unsafe(no_mangle) attr
-    let unsafe_item = AttrItem {
-        unsafety: ast::Safety::Unsafe(span),
-        path: ast::Path::from_ident(Ident::new(sym::no_mangle, span)),
-        args: ast::AttrArgs::Empty,
-        span,
-    };
-
-    let no_mangle_attr = Box::new(ast::NormalAttr { item: unsafe_item, tokens: None });
-    let new_id = ecx.sess.psess.attr_id_generator.mk_attr_id();
-    let unsafe_no_mangle = outer_normal_attr(&no_mangle_attr, new_id, span);
-
     let device_item = {
-        let mut item = ecx.item(
-            span,
-            thin_vec![rustc_offload_kernel, unsafe_no_mangle],
-            ast::ItemKind::Fn(device_fn),
-        );
-        item.vis = vis.clone();
-        Annotatable::Item(item)
+        let mut device_item_ecx =
+            ecx.item(span, thin_vec![rustc_offload_kernel.clone()], ast::ItemKind::Fn(device_fn));
+        device_item_ecx.vis = vis.clone();
+
+        match &item {
+            Annotatable::Item(_) => Annotatable::Item(device_item_ecx),
+            Annotatable::Stmt(_) => Annotatable::Stmt(ecx.stmt_item(span, device_item_ecx)),
+            _ => {
+                unreachable!("item kind checked previously")
+            }
+        }
     };
 
     // unimplemented! body
@@ -137,10 +130,7 @@ pub(crate) fn expand_kernel(
         span,
         ecx.macro_call(
             span,
-            ecx.path_global(
-                span,
-                [sym::std, sym::unimplemented].map(|s| Ident::new(s, span)).to_vec(),
-            ),
+            ecx.std_path(span, &[sym::unimplemented]),
             Delimiter::Parenthesis,
             TokenStream::default(),
         ),
@@ -149,24 +139,15 @@ pub(crate) fn expand_kernel(
     let body = ecx.block(span, thin_vec![stmt]);
 
     // host function
-    let mut host_fn = Box::new(ast::Fn {
-        defaultness: ast::Defaultness::Implicit,
-        sig: sig.clone(),
-        ident,
-        generics: generics.clone(),
-        contract: None,
-        body: Some(body),
-        define_opaque: None,
-        eii_impl: None,
-    });
+    let mut host_fn = ecx.item_fn(sig, ident, generics, Some(body));
 
     for param in host_fn.sig.decl.inputs.iter_mut() {
-        param.pat = Box::new(ecx.pat_wild(param.pat.span));
+        *param.pat = ecx.pat_wild(param.pat.span);
     }
 
     // inline(never) attr
-    let ts: Vec<TokenTree> = vec![TokenTree::Token(
-        Token::new(TokenKind::Ident(sym::never, false.into()), span),
+    let ts = vec![TokenTree::Token(
+        Token::new(TokenKind::Ident(sym::never, IdentKind::Normal), span),
         Spacing::Joint,
     )];
 
@@ -187,14 +168,21 @@ pub(crate) fn expand_kernel(
     let new_id = ecx.sess.psess.attr_id_generator.mk_attr_id();
     let inline_never = outer_normal_attr(&inline_never_attr, new_id, span);
 
-    let new_id = ecx.sess.psess.attr_id_generator.mk_attr_id();
-    let unsafe_no_mangle = outer_normal_attr(&no_mangle_attr, new_id, span);
-
     let host_item = {
-        let mut item =
-            ecx.item(span, thin_vec![unsafe_no_mangle, inline_never], ast::ItemKind::Fn(host_fn));
-        item.vis = vis.clone();
-        Annotatable::Item(item)
+        let mut host_item_ecx = ecx.item(
+            span,
+            thin_vec![rustc_offload_kernel, inline_never],
+            ast::ItemKind::Fn(host_fn),
+        );
+        host_item_ecx.vis = vis;
+
+        match &item {
+            Annotatable::Item(_) => Annotatable::Item(host_item_ecx),
+            Annotatable::Stmt(_) => Annotatable::Stmt(ecx.stmt_item(span, host_item_ecx)),
+            _ => {
+                unreachable!("item kind checked previously")
+            }
+        }
     };
 
     if compile_for_device(ecx) { vec![device_item] } else { vec![host_item] }

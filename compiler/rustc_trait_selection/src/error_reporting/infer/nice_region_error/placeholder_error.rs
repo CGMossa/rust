@@ -1,17 +1,14 @@
 use std::fmt;
 
-use rustc_data_structures::Limit;
 use rustc_data_structures::intern::Interned;
-use rustc_errors::{Applicability, Diag, IntoDiagArg};
-use rustc_hir as hir;
-use rustc_hir::def::Namespace;
+use rustc_errors::{Diag, IntoDiagArg};
+use rustc_hir::def::{DefKind, Namespace};
 use rustc_hir::def_id::{CRATE_DEF_ID, DefId};
-use rustc_middle::bug;
 use rustc_middle::ty::error::ExpectedFound;
 use rustc_middle::ty::print::{FmtPrinter, Print, PrintTraitRefExt as _, RegionHighlightMode};
-use rustc_middle::ty::{
-    self, GenericArgsRef, IsSuggestable, RePlaceholder, Region, RegionExt, TyCtxt,
-};
+use rustc_middle::ty::{self, GenericArgs, RePlaceholder, Region, TyCtxt};
+use rustc_span::{Span, bug};
+use rustc_structures::Limit;
 use tracing::{debug, instrument};
 
 use crate::diagnostics::{
@@ -34,7 +31,7 @@ impl<'tcx, T> IntoDiagArg for Highlighted<'tcx, T>
 where
     T: for<'a> Print<FmtPrinter<'a, 'tcx>> + Copy,
 {
-    fn into_diag_arg(self, _: &mut Option<std::path::PathBuf>) -> rustc_errors::DiagArgValue {
+    fn full_string(self) -> rustc_errors::DiagArgValue {
         rustc_errors::DiagArgValue::Str(self.to_string().into())
     }
 }
@@ -252,37 +249,76 @@ impl<'tcx> NiceRegionError<'_, 'tcx> {
         sub_placeholder: Option<Region<'tcx>>,
         sup_placeholder: Option<Region<'tcx>>,
         trait_def_id: DefId,
-        expected_args: GenericArgsRef<'tcx>,
-        actual_args: GenericArgsRef<'tcx>,
+        expected_args: GenericArgs<'tcx>,
+        actual_args: GenericArgs<'tcx>,
     ) -> Diag<'tcx> {
         let span = cause.span;
 
-        let (leading_ellipsis, satisfy_span, where_span, dup_span, def_id) =
+        let mut code = cause.code();
+        loop {
+            match code {
+                ObligationCauseCode::MatchImpl(inner_cause, _) => {
+                    code = inner_cause.code();
+                }
+                ObligationCauseCode::ImplDerived(derived) => {
+                    code = &derived.derived.parent_code;
+                }
+                ObligationCauseCode::BuiltinDerived(derived) => {
+                    code = &derived.parent_code;
+                }
+                ObligationCauseCode::WellFormedDerived(derived) => {
+                    code = &derived.parent_code;
+                }
+                ObligationCauseCode::ImplDerivedHost(derived) => {
+                    code = &derived.derived.parent_code;
+                }
+                ObligationCauseCode::BuiltinDerivedHost(derived) => {
+                    code = &derived.parent_code;
+                }
+                _ => break,
+            }
+        }
+        let (mut satisfy_span, mut item_span, outer_span, dup_span, item_name) =
             if let ObligationCauseCode::WhereClause(def_id, span)
-            | ObligationCauseCode::WhereClauseInExpr(def_id, span, ..) = *cause.code()
+            | ObligationCauseCode::WhereClauseInExpr(def_id, span, ..) = *code
                 && def_id != CRATE_DEF_ID.to_def_id()
             {
+                let parent = self.tcx().parent(def_id);
                 (
-                    true,
                     Some(span),
-                    Some(self.tcx().def_span(def_id)),
+                    Some(
+                        self.tcx()
+                            .opt_item_ident(def_id)
+                            .map_or_else(|| self.tcx().def_span(def_id), |n| n.span),
+                    ),
+                    if let DefKind::Trait | DefKind::Impl { .. } = self.tcx().def_kind(parent) {
+                        Some(self.tcx().def_span(parent).shrink_to_lo())
+                    } else {
+                        None
+                    },
                     None,
                     self.tcx().def_path_str(def_id),
                 )
             } else {
-                (false, None, None, Some(span), String::new())
+                (None, None, None, Some(span), String::new())
             };
+        if let Some(span) = satisfy_span
+            && span.is_dummy()
+        {
+            satisfy_span = None;
+        }
+        if let Some(span) = item_span
+            && span.is_dummy()
+        {
+            item_span = None;
+        }
 
-        let expected_trait_ref = self.cx.resolve_vars_if_possible(ty::TraitRef::new_from_args(
-            self.cx.tcx,
-            trait_def_id,
-            expected_args,
-        ));
-        let actual_trait_ref = self.cx.resolve_vars_if_possible(ty::TraitRef::new_from_args(
-            self.cx.tcx,
-            trait_def_id,
-            actual_args,
-        ));
+        let expected_trait_ref = self.cx.deeply_resolve_ignoring_regions(
+            ty::TraitRef::new_from_args(self.cx.tcx, trait_def_id, expected_args),
+        );
+        let actual_trait_ref = self.cx.deeply_resolve_ignoring_regions(
+            ty::TraitRef::new_from_args(self.cx.tcx, trait_def_id, actual_args),
+        );
 
         // Search the expected and actual trait references to see (a)
         // whether the sub/sup placeholders appear in them (sometimes
@@ -320,10 +356,10 @@ impl<'tcx> NiceRegionError<'_, 'tcx> {
         });
 
         let actual_self_ty_has_vid =
-            self.tcx().any_free_region_meets(&actual_trait_ref.self_ty(), |r| Some(r) == vid);
+            self.tcx().any_free_region_meets(actual_trait_ref.self_ty(), |r| Some(r) == vid);
 
         let expected_self_ty_has_vid =
-            self.tcx().any_free_region_meets(&expected_trait_ref.self_ty(), |r| Some(r) == vid);
+            self.tcx().any_free_region_meets(expected_trait_ref.self_ty(), |r| Some(r) == vid);
 
         let any_self_ty_has_vid = actual_self_ty_has_vid || expected_self_ty_has_vid;
 
@@ -347,21 +383,38 @@ impl<'tcx> NiceRegionError<'_, 'tcx> {
             expected_has_vid,
             actual_has_vid,
             any_self_ty_has_vid,
-            leading_ellipsis,
+            satisfy_span,
+            item_span,
+            outer_span,
+            item_name,
         );
 
         let mut err = self.tcx().dcx().create_err(TraitPlaceholderMismatch {
             span,
-            satisfy_span,
-            where_span,
             dup_span,
-            def_id,
             trait_def_id: self.tcx().def_path_str(trait_def_id),
             actual_impl_expl_notes,
         });
 
         let mut current_code = cause.code();
         let mut coroutine_def_id = None;
+        if cause.body_def_id != CRATE_DEF_ID {
+            if let ObligationCauseCode::WhereClause(..)
+            | ObligationCauseCode::WhereClauseInExpr(..) = *code
+            {
+                // Do not point at the same bound twice.
+            } else {
+                self.cx.note_obligation_cause_code(
+                    cause.body_def_id,
+                    &mut err,
+                    actual_trait_ref,
+                    self.tcx().param_env(cause.body_def_id),
+                    cause.code(),
+                    &mut vec![],
+                    &mut Default::default(),
+                );
+            }
+        }
 
         loop {
             match current_code {
@@ -374,7 +427,7 @@ impl<'tcx> NiceRegionError<'_, 'tcx> {
                     if let ty::Coroutine(def_id, _) | ty::CoroutineWitness(def_id, _) =
                         self_ty.kind()
                     {
-                        coroutine_def_id = Some(*def_id);
+                        coroutine_def_id = Some(def_id);
                         break;
                     }
 
@@ -397,48 +450,18 @@ impl<'tcx> NiceRegionError<'_, 'tcx> {
             }
         }
 
-        // When the mismatched trait is an Fn-trait and the self type is a closure with
-        // unannotated parameters, suggest adding explicit type annotations. This turns
-        // the confusing lifetime-generality error into an actionable hint, e.g.:
-        //   |buf|  →  |buf: &mut [u8]|
-        if self.tcx().is_fn_trait(trait_def_id) {
-            let actual_self_ty = self.cx.resolve_vars_if_possible(
-                ty::TraitRef::new_from_args(self.cx.tcx, trait_def_id, actual_args).self_ty(),
+        // For Fn traits, args[1] is the tupled input types (e.g. `(&mut [u8],)`).
+        let mut types = expected_args.types();
+        if let _ = types.next()
+            && let Some(expected_input_tys) = types.next() // fallible `expected_args.type_at(1)`
+            && let ty::Tuple(input_tys) = expected_input_tys.kind()
+        {
+            self.cx.check_closure_lifetime_mismatch(
+                &mut err,
+                trait_def_id,
+                &*input_tys,
+                actual_args,
             );
-            if let ty::Closure(closure_def_id, _) = *actual_self_ty.kind()
-                && let Some(local_def_id) = closure_def_id.as_local()
-                && let hir::Node::Expr(hir::Expr { kind: hir::ExprKind::Closure(closure), .. }) =
-                    self.tcx().hir_node_by_def_id(local_def_id)
-            {
-                let body = self.tcx().hir_body(closure.body);
-                // For Fn traits, args[1] is the tupled input types (e.g. `(&mut [u8],)`).
-                let expected_input_tys = expected_args.type_at(1);
-                if let ty::Tuple(input_tys) = *expected_input_tys.kind() {
-                    let suggestions: Vec<_> = body
-                        .params
-                        .iter()
-                        .zip(input_tys.iter())
-                        .filter_map(|(param, ty)| {
-                            // ty_span == pat.span means no explicit type annotation was written.
-                            if param.ty_span == param.pat.span
-                                && ty.is_suggestable(self.tcx(), false)
-                            {
-                                Some((param.pat.span.shrink_to_hi(), format!(": {ty}")))
-                            } else {
-                                None
-                            }
-                        })
-                        .collect();
-                    if !suggestions.is_empty() {
-                        let msg = if suggestions.len() == 1 {
-                            "consider adding an explicit type annotation to the closure's argument"
-                        } else {
-                            "consider adding explicit type annotations to the closure's arguments"
-                        };
-                        err.multipart_suggestion(msg, suggestions, Applicability::MaybeIncorrect);
-                    }
-                }
-            }
         }
 
         err
@@ -461,7 +484,10 @@ impl<'tcx> NiceRegionError<'_, 'tcx> {
         expected_has_vid: Option<usize>,
         actual_has_vid: Option<usize>,
         any_self_ty_has_vid: bool,
-        leading_ellipsis: bool,
+        satisfy_span: Option<Span>,
+        item_span: Option<Span>,
+        outer_span: Option<Span>,
+        item_name: String,
     ) -> Vec<ActualImplExplNotes<'tcx>> {
         // The weird thing here with the `maybe_highlighting_region` calls and the
         // the match inside is meant to be like this:
@@ -559,11 +585,14 @@ impl<'tcx> NiceRegionError<'_, 'tcx> {
         let note_1 = ActualImplExplNotes::new_expected(
             kind,
             lt_kind,
-            leading_ellipsis,
             ty_or_sig,
             trait_path,
             lifetime_1,
             lifetime_2,
+            satisfy_span,
+            item_span,
+            outer_span,
+            item_name,
         );
 
         let mut actual_trait_ref = highlight_trait_ref(actual_trait_ref);
@@ -580,7 +609,21 @@ impl<'tcx> NiceRegionError<'_, 'tcx> {
         let lifetime = actual_has_vid.unwrap_or_default();
 
         let note_2 = if same_self_type {
-            ActualImplExplNotes::ButActuallyImplementsTrait { trait_path, has_lifetime, lifetime }
+            let impl_candidates = self.cx.find_similar_impl_candidates(
+                actual_trait_ref.value.def_id,
+                actual_trait_ref.value.self_ty(),
+            );
+            let span = if let [candidate] = impl_candidates {
+                Some(self.tcx().def_span(candidate.impl_def_id))
+            } else {
+                None
+            };
+            ActualImplExplNotes::ButActuallyImplementsTrait {
+                trait_path,
+                has_lifetime,
+                lifetime,
+                span,
+            }
         } else if passive_voice {
             ActualImplExplNotes::ButActuallyImplementedForTy {
                 trait_path,

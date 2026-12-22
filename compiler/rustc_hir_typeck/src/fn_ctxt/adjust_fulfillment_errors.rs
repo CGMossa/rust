@@ -83,12 +83,14 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
         let (predicate_args, predicate_self_type_to_point_at) =
             match uninstantiated_clause.kind().skip_binder() {
                 ty::ClauseKind::Trait(pred) => {
-                    (pred.trait_ref.args.to_vec(), Some(pred.self_ty().into()))
+                    (pred.trait_ref.args.as_slice().to_vec(), Some(pred.self_ty().into()))
                 }
-                ty::ClauseKind::HostEffect(pred) => {
-                    (pred.trait_ref.args.to_vec(), Some(pred.self_ty().into()))
+                ty::ClauseKind::HostEffect(clause) => {
+                    (clause.trait_ref.args.as_slice().to_vec(), Some(clause.self_ty().into()))
                 }
-                ty::ClauseKind::Projection(pred) => (pred.projection_term.args.to_vec(), None),
+                ty::ClauseKind::Projection(pred) => {
+                    (pred.projection_term.args.as_slice().to_vec(), None)
+                }
                 ty::ClauseKind::ConstArgHasType(arg, ty) => (vec![ty.into(), arg.into()], None),
                 ty::ClauseKind::ConstEvaluatable(e) => (vec![e.into()], None),
                 _ => return false,
@@ -98,7 +100,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
             predicate_args.iter().find_map(|arg| {
                 arg.walk().find(|arg| match arg.kind() {
                     ty::GenericArgKind::Type(ty) if let ty::Param(param_ty) = ty.kind() => {
-                        matches(ParamTerm::Ty(*param_ty))
+                        matches(ParamTerm::Ty(param_ty))
                     }
                     ty::GenericArgKind::Const(ct)
                         if let ty::ConstKind::Param(param_ct) = ct.kind() =>
@@ -196,18 +198,18 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
         let hir::ExprKind::Index(indexed_expr, idx, _) = rhs_expr.kind else {
             return false;
         };
-        if !self.resolve_vars_if_possible(self.node_ty(idx.hir_id)).is_ty_var() {
+        if !self.deeply_resolve_ignoring_regions(self.node_ty(idx.hir_id)).is_ty_var() {
             return false;
         }
-        let lhs_ty = self.resolve_vars_if_possible(self.node_ty(lhs_expr.hir_id));
-        let indexed_ty = self.resolve_vars_if_possible(self.node_ty(indexed_expr.hir_id));
-        let rhs_ty = match *indexed_ty.kind() {
+        let lhs_ty = self.deeply_resolve_ignoring_regions(self.node_ty(lhs_expr.hir_id));
+        let indexed_ty = self.deeply_resolve_ignoring_regions(self.node_ty(indexed_expr.hir_id));
+        let rhs_ty = match indexed_ty.kind() {
             ty::Array(element_ty, _) | ty::Slice(element_ty) => element_ty,
-            ty::Ref(_, pointee_ty, _) => match *pointee_ty.kind() {
+            ty::Ref(_, pointee_ty, _) => match pointee_ty.kind() {
                 ty::Array(element_ty, _) | ty::Slice(element_ty) => element_ty,
-                _ => self.resolve_vars_if_possible(self.node_ty(rhs_expr.hir_id)),
+                _ => self.deeply_resolve_ignoring_regions(self.node_ty(rhs_expr.hir_id)),
             },
-            _ => self.resolve_vars_if_possible(self.node_ty(rhs_expr.hir_id)),
+            _ => self.deeply_resolve_ignoring_regions(self.node_ty(rhs_expr.hir_id)),
         };
         if !self.binop_accepts_types(binop.node, lhs_ty, rhs_ty) {
             return false;
@@ -280,7 +282,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
 
     fn deref_ty_if_possible(&self, ty: Ty<'tcx>) -> Ty<'tcx> {
         match ty.kind() {
-            ty::Ref(_, ty, hir::Mutability::Not) => *ty,
+            ty::Ref(_, ty, hir::Mutability::Not) => ty,
             _ => ty,
         }
     }
@@ -542,10 +544,8 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
         param_to_point_at: ty::GenericArg<'tcx>,
         segment: &hir::PathSegment<'tcx>,
     ) -> bool {
-        let own_args = self
-            .tcx
-            .generics_of(def_id)
-            .own_args(ty::GenericArgs::identity_for_item(self.tcx, def_id));
+        let args = ty::GenericArgs::identity_for_item(self.tcx, def_id);
+        let own_args = self.tcx.generics_of(def_id).own_args(args.as_slice());
         let Some(mut index) = own_args.iter().position(|arg| *arg == param_to_point_at) else {
             return false;
         };
@@ -582,14 +582,14 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
         impl<'tcx> TypeVisitor<TyCtxt<'tcx>> for FindAmbiguousParameter<'_, 'tcx> {
             type Result = ControlFlow<ty::GenericArg<'tcx>>;
             fn visit_ty(&mut self, ty: Ty<'tcx>) -> Self::Result {
-                if let ty::Infer(ty::TyVar(vid)) = *ty.kind()
+                if let ty::Infer(ty::TyVar(vid)) = ty.kind()
                     && let Some(def_id) = self.0.type_var_origin(vid).param_def_id
                     && let generics = self.0.tcx.generics_of(self.1)
                     && let Some(index) = generics.param_def_id_to_index(self.0.tcx, def_id)
                     && let Some(arg) =
                         ty::GenericArgs::identity_for_item(self.0.tcx, self.1).get(index as usize)
                 {
-                    ControlFlow::Break(*arg)
+                    ControlFlow::Break(arg)
                 } else {
                     ty.super_visit_with(self)
                 }
@@ -608,7 +608,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
         )) = error.code
             && let ty::Closure(def_id, _) | ty::Coroutine(def_id, ..) =
                 expected_trait_ref.self_ty().kind()
-            && span.overlaps(self.tcx.def_span(*def_id))
+            && span.overlaps(self.tcx.def_span(def_id))
         {
             true
         } else {
@@ -896,7 +896,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
             return self.blame_specific_part_of_expr_corresponding_to_generic_param(
                 param,
                 borrowed_expr,
-                (*ty_ref_type).into(),
+                ty_ref_type.into(),
             );
         }
 

@@ -199,7 +199,6 @@ impl fmt::Debug for Command {
 }
 
 #[derive(PartialEq, Eq, Clone, Copy, Debug, Default)]
-#[non_exhaustive]
 pub struct ExitStatus();
 
 impl ExitStatus {
@@ -209,6 +208,10 @@ impl ExitStatus {
 
     pub fn code(&self) -> Option<i32> {
         Some(0)
+    }
+
+    pub fn exit_code(self) -> Option<ExitCode> {
+        Some(ExitCode(0))
     }
 }
 

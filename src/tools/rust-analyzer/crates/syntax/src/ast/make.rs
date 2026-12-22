@@ -1118,7 +1118,8 @@ pub fn trait_(
     ast_from_text(&text)
 }
 
-// FIXME: remove when no one depends on `generate_impl_text_inner`
+// FIXME: This is currently only used because `type_bound` can't create "maybe" bounds like
+// `?Sized`. Remove this once it can do so.
 pub fn type_bound_text(bound: &str) -> ast::TypeBound {
     ast_from_text(&format!("fn f<T: {bound}>() {{ }}"))
 }
@@ -1127,6 +1128,7 @@ pub fn type_bound(bound: ast::Type) -> ast::TypeBound {
     ast_from_text(&format!("fn f<T: {bound}>() {{ }}"))
 }
 
+/// Returns `None` if `bounds` is empty
 pub fn type_bound_list(
     bounds: impl IntoIterator<Item = ast::TypeBound>,
 ) -> Option<ast::TypeBoundList> {
@@ -1383,7 +1385,7 @@ fn expr_from_text_with_edition<E: Into<ast::Expr> + AstNode>(text: &str, edition
         Some(it) => it,
         None => {
             let node = std::any::type_name::<E>();
-            panic!("Failed to make ast node `{node}` from text {text}")
+            panic!("Failed to make expr node `{node}` from text `{text}`")
         }
     };
     let node = node.clone_subtree();
@@ -1403,7 +1405,7 @@ fn ast_from_text_with_edition<N: AstNode>(text: &str, edition: Edition) -> N {
         Some(it) => it,
         None => {
             let node = std::any::type_name::<N>();
-            panic!("Failed to make ast node `{node}` from text {text}")
+            panic!("Failed to make ast node `{node}` from text `{text}`")
         }
     };
     let node = node.clone_subtree();
