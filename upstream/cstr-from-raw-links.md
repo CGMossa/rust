@@ -11,4 +11,4 @@ It is the first half of the old `minor_edits` commit, with two trailing spaces r
 The other half, in `library/core/src/error.md`, is left out: it deletes the `[panic hook]` link
 definition. `minor_edits` itself is unchanged.
 
-**Untested:** the docs were not built. `./x doc library/alloc` checks the links.
+**Checked on 2026-12-22:** `./x doc library/alloc` builds, the new links resolve, and `./x test tidy` passes.
