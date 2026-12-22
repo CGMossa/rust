@@ -14,5 +14,9 @@ only. Subnormals have the same scale as the smallest normal numbers, so theirs c
 
 `from_f32` was tried with 1e-40, a subnormal `f32`, and is right.
 
-**State:** not reported. No matching issue found for "subnormal" or "from_f64". `calc-lens` scales such numbers by
-2^64 first.
+**Why its tests miss it.** The internal `to_f64` has the opposite error for subnormals, so the round trip works. Only
+fixing `from_f64` makes `num::tests::test_number` fail. `to_f64` needs `shift = 1 - e` for `e <= 1` as well. With both
+changes the 58 library tests that run by default pass, and no random subnormal is read wrongly.
+
+**State:** reported as issue 49 on 2026-12-22, at Mossa's request and marked as AI-written. `calc-lens` scales such
+numbers by 2^64 first; that can go once a fixed version is released.

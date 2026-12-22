@@ -10,7 +10,7 @@ Rust for scientific computing, not to feed rustc. A unit staying in our fork is 
 | [linkme-windows-gnu](linkme-windows-gnu.md) | dtolnay/linkme | patch tested by linking only | a run on real Windows, Mossa's decision |
 | [interpn-regular-grid-step](interpn-regular-grid-step.md) | jlogan03/interpn | measured: only extrapolation loses digits | Mossa's decision to report it |
 | [statrs-tail-accuracy](statrs-tail-accuracy.md) | statrs-dev/statrs | `LogNormal::variance` reported as issue 501; the rest was already known | an answer from the maintainers |
-| [astro-float-subnormal](astro-float-subnormal.md) | stencillogic/astro-float | shown with a small program | Mossa's decision to report it |
+| [astro-float-subnormal](astro-float-subnormal.md) | stencillogic/astro-float | reported as issue 49, with a tested fix | an answer from the maintainer |
 
 Staying in the fork:
 
