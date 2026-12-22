@@ -1,0 +1,5 @@
+# rustc_public is unstable: move this pin deliberately and rerun the tests.
+[toolchain]
+channel = "nightly-2026-11-26"
+profile = "minimal"
+components = ["rustc-dev", "llvm-tools", "rustfmt"]

@@ -5,6 +5,9 @@ on real crates (2026-08-06)** — see §10. The stock recipe fails at scale
 (hard-coded inliner depth limits hide exactly the interesting code); a rustc
 patch adding two `-Z` flags fixes it (branch `inline-mir-depth-limit-flags`),
 and a tier-1 pretty-printer prototype lives in `mir-lens/` (this branch).
+**Superseded in use (2026-12-22)** by `mir-lens/calc-lens`, which follows calls on
+demand instead of inlining everything, and needs no patched rustc. The reasoning in
+§§1–3 and §7 still holds; the recipes in §§4, 8 and 10 describe the older lens.
 
 ---
 

@@ -4,7 +4,10 @@ Running log of what we're hacking on in this checkout, so a fresh session
 knows the state without spelunking through branches. Tracked only on
 `claude-dev` (see the "Working with claude-dev" section in `CLAUDE.stash.md`).
 
-_Last updated: 2026-08-07._
+_Last updated: 2026-12-22._
+
+What might go upstream, and what each item waits for, is in `upstream/README.md`. The purpose here is
+exploring Rust for scientific computing; keeping our own rustc is fine.
 
 ---
 
@@ -93,6 +96,12 @@ _Last updated: 2026-08-07._
 
 ## 4. Numerical-accuracy "inlined-calculation lens"
 
+- **Current tool (2026-12-22): `mir-lens/calc-lens`.** A walker on `rustc_public` that prints only what
+  reaches the result. It runs on a stock pinned nightly, so the patched rustc and the
+  `rust-mir-lens` toolchain are no longer needed for it. `std_dev` is 10 lines (was 25), interpn's
+  1-D interpolation 12 (was 60). `--check` reproduces 17 test functions bit for bit. Usage and
+  limits are in its README. This is the "tier-2 target" described below. The rest of this section is the
+  history of the older flatten-and-filter lens.
 - **Branch:** `claude-dev` only so far (design notes, no tree changes).
 - **Goal:** Tooling that shows the *composed* floating-point computation of a
   program — post-inlining, post-monomorphization MIR, loops kept as loops — so
@@ -124,7 +133,8 @@ _Last updated: 2026-08-07._
   `--floor <substring>` implements the abstraction floor (collapses matching
   provenance runs into `⟨callee: N stmts elided⟩`); `// DBG:` comment lines
   filtered. Validated on the lens-demo crate in all modes.
-- **Next:** historical-accuracy-bugs benchmark; upstream the two `-Z` flags;
+- **Next (as of August; the benchmark was started with std's `asinh`, the flags are no longer needed):**
+  historical-accuracy-bugs benchmark; upstream the two `-Z` flags;
   rustc-side follow-up idea — detect *polymorphic recursion* in the inliner
   (same DefId, growing substs) instead of bounding all depth, so history
   limits could be lifted on generic-heavy crates; verifier track

@@ -1,0 +1,15 @@
+[package]
+name = "calc-lens"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "calc-lens"
+path = "src/main.rs"
+
+[workspace]
+exclude = ["tests/fixtures"]
+
+[package.metadata.rust-analyzer]
+rustc_private = true

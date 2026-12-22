@@ -1,0 +1,81 @@
+//! Prints `name<TAB>arg...<TAB>=><TAB>result[<TAB>out-argument]`, floats as raw bits.
+use fixtures::*;
+struct Rng(u64);
+impl Rng {
+    fn unit(&mut self) -> f64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 >> 11) as f64 / (1u64 << 53) as f64
+    }
+    fn f(&mut self, lo: f64, hi: f64) -> f64 {
+        lo + (hi - lo) * self.unit()
+    }
+    fn v(&mut self, n: usize) -> Vec<f64> {
+        (0..n).map(|_| self.f(-5.0, 5.0)).collect()
+    }
+}
+fn f(x: f64) -> String {
+    format!("d{:x}", x.to_bits())
+}
+fn s(x: f32) -> String {
+    format!("s{:x}", x.to_bits())
+}
+fn l(x: &[f64]) -> String {
+    format!("[{}]", x.iter().map(|x| f(*x)).collect::<Vec<_>>().join(","))
+}
+macro_rules! case { ($name:ident, [$($a:expr),*], $r:expr) => { println!("{}\t{}\t=>\t{}", stringify!($name), [$($a),*].join("\t"), $r) } }
+fn main() {
+    let mut r = Rng(0x9E3779B97F4A7C15);
+    for n in 0..200 {
+        let (a, b, c, d) = (r.f(-9.0, 9.0), r.f(-9.0, 9.0), r.f(0.1, 50.0), r.f(0.1, 3.0));
+        let (xs, ys) = (r.v(2 + n % 23), r.v(2 + n % 23));
+        case!(update, [f(a), f(b), f(d)], f(update(a, b, d)));
+        case!(sqrt_newton, [f(c)], f(sqrt_newton(c)));
+        case!(newton_capped, [f(c), format!("{}", n % 12)], f(newton_capped(c, n % 12)));
+        case!(bisect, [f(c)], f(bisect(c)));
+        case!(std_dev, [l(&xs)], f(std_dev(&xs)));
+        case!(dot, [l(&xs), l(&ys[..ys.len() - n % 2])], f(dot(&xs, &ys[..ys.len() - n % 2])));
+        case!(horner, [l(&xs), f(d)], f(horner(&xs, d)));
+        let x32: Vec<f32> = xs.iter().map(|x| *x as f32).collect();
+        case!(
+            sum_f32,
+            [format!("[{}]", x32.iter().map(|x| s(*x)).collect::<Vec<_>>().join(","))],
+            s(sum_f32(&x32))
+        );
+        let mut out = vec![0.0; xs.len()];
+        let before = l(&out);
+        cumsum(&xs, &mut out);
+        case!(cumsum, [l(&xs), before], format!("()\t{}", l(&out)));
+        case!(rescaled_sum, [f(a), f(b), f(c), f(d)], f(rescaled_sum(a, b, c, d)));
+        let m = |r: &mut Rng| -> [[f64; 3]; 3] {
+            std::array::from_fn(|_| std::array::from_fn(|_| r.f(-2.0, 2.0)))
+        };
+        let (p, q) = (m(&mut r), m(&mut r));
+        let lm = |m: &[[f64; 3]; 3]| {
+            format!("[{}]", m.iter().map(|x| l(x)).collect::<Vec<_>>().join(","))
+        };
+        case!(trace_of_product, [lm(&p), lm(&q)], f(trace_of_product(&p, &q)));
+        case!(pair_energy, [l(&xs)], f(pair_energy(&xs)));
+        let vals = r.v(20);
+        let x = r.f(a - d, a + 21.0 * d);
+        case!(linear1d, [f(a), f(d), l(&vals), f(x)], f(linear1d(a, d, &vals, x)));
+        let (st, sp) = ([a, b], [d, d * 0.7]);
+        let pt = [r.f(a - d, a + 5.0 * d), r.f(b - d, b + 5.0 * d)];
+        case!(
+            multilinear2d,
+            [l(&st), l(&sp), l(&vals), l(&pt)],
+            f(multilinear2d(st, sp, &vals, pt))
+        );
+        let t = if n % 3 == 0 {
+            a * 1e7
+        } else if n % 3 == 1 {
+            a * 1e-7
+        } else {
+            a
+        };
+        case!(asinh_2019, [f(t)], f(asinh_2019(t)));
+        case!(asinh_2020, [f(t)], f(asinh_2020(t)));
+        case!(asinh_2022, [f(t)], f(asinh_2022(t)));
+    }
+}

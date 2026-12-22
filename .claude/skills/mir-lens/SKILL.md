@@ -17,6 +17,20 @@ kept as loops — so a reviewer can spot accuracy hazards that live across
 function boundaries. Full background: `numerical-accuracy-lens.md` (repo
 root, claude-dev). Pretty-printer: `mir-lens/mir_lens.py`.
 
+## Use calc-lens first
+
+`mir-lens/calc-lens` (on `claude-dev`) replaces the recipe below for most work. It follows calls on
+demand, prints only what reaches the result, flags hazards, and needs no patched rustc.
+
+```bash
+calc-lens --fn NAME --depth 0 path/to/crate          # start with the outermost calls
+calc-lens --fn NAME --depth 0 --expand CALLEE path   # open one call at a time
+calc-lens --check cases.txt path                     # compare the formulas with the real program
+```
+
+Anything listed after `NOT MODELLED` was not analysed. Its README has the details.
+Use the older recipe below when calc-lens cannot model a function, or to see the full inlined MIR.
+
 ## Prerequisites
 
 - Toolchain `rust-mir-lens` must exist (`rustup toolchain list`). It is a
