@@ -79,6 +79,9 @@ fn every_formula_reproduces_the_real_function_bit_for_bit() {
         "sqrt_newton",
         "newton_capped",
         "bisect",
+        "trimmed_mean",
+        "must_have_a_root",
+        "average_step",
         "std_dev",
         "dot",
         "horner",
@@ -482,4 +485,66 @@ fn the_reference_asks_for_more_bits_when_a_result_only_rounds_to_a_short_number(
         let out = measured(&[name], &[range]);
         assert!(worst_and_typical(&out).1 < 1.0, "{out}");
     }
+}
+
+// ---- the complete view: what can stop the calculation, and what it computes for nothing
+#[test]
+fn checks_are_shown_next_to_the_calculation() {
+    let s = section(all(), "trimmed_mean");
+    has(s, "needs skip < 4");
+    has(s, "skip is too large");
+    // `xs.len() - skip` stops the program when it would be negative.
+    has(s, "needs len(xs) >= skip");
+    has(s, "needs i@L1 < len(xs)");
+    let s = section(all(), "strict_ln");
+    has(s, "needs x > 0.0 if strict");
+    has(s, "x must be positive");
+}
+#[test]
+fn checks_inside_calls_are_shown_in_terms_of_the_arguments() {
+    let s = section(all(), "must_have_a_root");
+    has(s, "needs x >= 0.0");
+    has(s, "x is negative");
+    // Where the user's code is, not where std stops.
+    has(s, "must_have_a_root lib.rs");
+    has(section(all(), "std_dev"), "needs len(xs) >= 1");
+    has(section(all(), "average_step"), "needs steps != 0");
+}
+#[test]
+fn checks_that_always_hold_are_not_shown() {
+    for name in ["trace_of_product", "update", "strict_ln"] {
+        lacks(section(all(), name), "needs len");
+        lacks(section(all(), name), "may overflow");
+    }
+}
+#[test]
+fn a_check_is_listed_once_and_not_next_to_a_stronger_one() {
+    let s = section(all(), "linear1d");
+    has(s, "needs (i'2 + 1) < len(vals)");
+    lacks(s, "needs i'2 < len(vals)");
+    let s = section(all(), "rectilinear2d_weights");
+    assert_eq!(s.matches("needs i < 4").count(), 1, "{s}");
+}
+#[test]
+fn values_that_go_nowhere_are_named() {
+    let s = section(all(), "unit_price");
+    has(s, "never used: with_tax (unit_price lib.rs");
+    has(s, "argument tax");
+    lacks(s, "used: price");
+    has(section(all(), "mean_only"), "never used: squares");
+    // interpn stores both and uses neither: linear extrapolation is the same formula.
+    has(section(all(), "linear1d"), "never used: stop (new mod.rs:88), extrap (at mod.rs:122)");
+    for name in ["update", "std_dev", "trimmed_mean", "sqrt_newton", "horner", "gap_above"] {
+        lacks(section(all(), name), "never used");
+    }
+}
+#[test]
+fn nothing_is_called_unused_when_part_of_the_function_is_not_modelled() {
+    let s = section(all(), "through_a_pointer");
+    has(s, "NOT MODELLED");
+    lacks(s, "-- never used");
+}
+#[test]
+fn messages_are_shown() {
+    has(section(all(), "root_or_why"), "Err(\"negative\")");
 }

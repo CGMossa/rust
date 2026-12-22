@@ -144,9 +144,15 @@ pub(super) fn decode(ty: &Ty, a: &Allocation, at: usize) -> Option<V> {
             Rc::new(AddrOf(decode(t, &memory(id)?, read(at, size)? as usize)?))
         }
         RigidTy::Ref(_, t, _) if size == 16 => {
-            let Some(RigidTy::Slice(t)) = t.kind().rigid().cloned() else { return None };
             let id = a.provenance.ptrs.iter().find(|p| p.0 == at)?.1.0;
             let (to, start, n) = (memory(id)?, read(at, 8)? as usize, read(at + 8, 8)? as usize);
+            if matches!(t.kind().rigid(), Some(RigidTy::Str)) {
+                let bytes =
+                    (start..start + n).map(|i| Some(to.read_partial_uint(i..i + 1).ok()? as u8));
+                let text = String::from_utf8(bytes.collect::<Option<_>>()?).ok()?;
+                return Some(Rc::new(E::Text(format!("{text:?}"))));
+            }
+            let Some(RigidTy::Slice(t)) = t.kind().rigid().cloned() else { return None };
             Rc::new(AddrOf(elements(&t, &to, start, n)?))
         }
         RigidTy::Uint(_) | RigidTy::Int(_) => int(sign(ty, read(at, size)?)),

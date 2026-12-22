@@ -1,6 +1,6 @@
 //! The walker: executes MIR on symbolic values, following calls on demand.
 //!
-//! It assumes no panic and no integer overflow. Whatever it cannot model becomes an
+//! It follows the paths that return, and records what must hold for them (`checks`). Whatever it cannot model becomes an
 //! `Opaque` value and a note, never a silent guess.
 use std::cell::{OnceCell, RefCell};
 use std::collections::*;
@@ -19,6 +19,7 @@ use crate::expr::*;
 
 mod calls;
 mod cfg;
+mod checks;
 mod flow;
 mod memory;
 mod types;
@@ -51,11 +52,19 @@ pub struct Calc {
     pub loops: Vec<LoopRec>,
     pub calls: usize,
     pub notes: BTreeMap<String, usize>,
+    pub checks: Vec<Check>,
+    /// Integer operations that would stop the program if they overflowed.
+    pub overflows: Vec<V>,
+    /// The loop variables that the result depends on: loop, position.
+    pub needed: HashSet<(usize, usize)>,
+    /// Every named value the user's code computes, in order.
+    pub named: Vec<Rc<Bind>>,
 }
 
 /// The calculation of `inst`, or why there is none.
 pub fn calculation(inst: Instance, opts: &Opts) -> Result<Calc, &'static str> {
     refill();
+    forget_names();
     let calc = walk(inst, opts);
     let gave_up = exhausted();
     refill();
@@ -93,6 +102,10 @@ fn walk(inst: Instance, opts: &Opts) -> Option<Calc> {
         again: HashSet::new(),
         sources: HashMap::new(),
         path: vec![],
+        checks: vec![],
+        overflows: vec![],
+        named: vec![],
+        site: String::new(),
     };
     let (mut params, mut args, mut state, mut outs) = (vec![], vec![], State::new(), vec![]);
     for (i, d) in body.arg_locals().iter().enumerate() {
@@ -117,9 +130,24 @@ fn walk(inst: Instance, opts: &Opts) -> Option<Calc> {
     }
     w.params = params.clone();
     let result = w.run(&inst.name(), Source::new(body), args, &mut state)?;
-    let outs = outs.into_iter().map(|(n, i)| (n, state[&(0, i)].clone())).collect();
+    let outs: Vec<(String, V)> =
+        outs.into_iter().map(|(n, i)| (n, state[&(0, i)].clone())).collect();
     let shapes = shapes.collect();
-    Some(Calc { params, shapes, result, outs, loops: w.loops, calls: w.calls, notes: w.notes })
+    let mut reached = Reached::default();
+    reached.add(&w.loops, outs.iter().map(|(_, v)| v).chain([&result]).cloned().collect());
+    Some(Calc {
+        params,
+        shapes,
+        result,
+        outs,
+        loops: w.loops,
+        calls: w.calls,
+        notes: w.notes,
+        checks: w.checks,
+        overflows: w.overflows,
+        needed: reached.vars,
+        named: w.named,
+    })
 }
 struct Walker<'a> {
     opts: &'a Opts,
@@ -137,7 +165,13 @@ struct Walker<'a> {
     /// functions found to call themselves again and again
     again: HashSet<Instance>,
     sources: HashMap<Instance, Option<Source>>,
-    /* conditions known to hold here */ path: Vec<V>,
+    /// conditions known to hold here
+    path: Vec<V>,
+    checks: Vec<Check>,
+    overflows: Vec<V>,
+    named: Vec<Rc<Bind>>,
+    /// the last place in the user's code that called something
+    site: String,
 }
 /// A place is either tracked memory or part of a plain value.
 enum Spot {

@@ -23,6 +23,7 @@ pub(super) fn deref(s: &State, v: &V) -> V {
     if let Some(l) = target(v) {
         return load(s, &l);
     }
+    opened(v);
     match &**bare(v) {
         AddrOf(x) => x.clone(),
         Never => Rc::new(Never),

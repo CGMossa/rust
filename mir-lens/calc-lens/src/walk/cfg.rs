@@ -27,12 +27,15 @@ pub(super) struct Frame {
     pub(super) body: Rc<Body>,
     pub(super) names: Rc<HashMap<usize, String>>,
     pub(super) func: String,
+    /// Not part of the standard library.
+    pub(super) user: bool,
     pub(super) cfg: Rc<Cfg>,
     pub(super) active: RefCell<HashSet<usize>>,
 }
 impl Frame {
-    pub(super) fn new(id: usize, func: String, s: Source) -> Frame {
-        Frame { id, body: s.body, names: s.names, func, cfg: s.cfg, active: Default::default() }
+    pub(super) fn new(id: usize, func: String, user: bool, s: Source) -> Frame {
+        let active = Default::default();
+        Frame { id, body: s.body, names: s.names, func, user, cfg: s.cfg, active }
     }
     /// The locals that occur in any block reachable from `b`.
     pub(super) fn mentioned_from(&self, b: usize) -> HashSet<usize> {

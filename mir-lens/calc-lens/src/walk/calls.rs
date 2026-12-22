@@ -78,7 +78,7 @@ impl Walker<'_> {
         charge(CALL);
         self.active.push(i);
         let before = (depth == 1)
-            .then(|| (args.clone(), s.clone(), self.loops.len(), self.notes.clone(), self.calls));
+            .then(|| (args.clone(), s.clone(), self.mark(), self.notes.clone(), self.calls));
         let met = self.again.remove(&i);
         let r = self.run(&full, source, args, s);
         self.active.pop();
@@ -88,7 +88,7 @@ impl Walker<'_> {
         }
         if let Some((args, state, loops, notes, calls)) = before {
             if endless {
-                self.loops.truncate(loops);
+                self.back_to(loops);
                 (*s, self.notes, self.calls) = (state, notes, calls - 1);
                 self.user_depth -= !std as usize;
                 self.note(format!("recursion in {name}"));
@@ -176,7 +176,11 @@ impl Walker<'_> {
     ) -> Option<V> {
         self.frames += 1;
         let id = self.frames;
-        let f = Frame::new(id, short(full), source);
+        let user = self
+            .active
+            .last()
+            .is_some_and(|i| !matches!(i.def.krate().name.as_str(), "core" | "alloc" | "std"));
+        let f = Frame::new(id, short(full), user, source);
         let mut state = std::mem::take(s);
         for (i, v) in args.into_iter().enumerate() {
             state.insert((id, i + 1), v);

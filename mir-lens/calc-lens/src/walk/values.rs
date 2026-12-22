@@ -84,12 +84,11 @@ impl Walker<'_> {
         let v = match f.names.get(&p.local) {
             Some(n) if p.projection.is_empty() && computed => {
                 self.ids += 1;
-                Rc::new(Let(Rc::new(Bind {
-                    id: self.ids,
-                    name: n.clone(),
-                    at: f.at(span),
-                    val: v,
-                })))
+                let b = Rc::new(Bind { id: self.ids, name: n.clone(), at: f.at(span), val: v });
+                if f.user {
+                    self.named.push(b.clone())
+                }
+                Rc::new(Let(b))
             }
             _ => v,
         };
@@ -146,7 +145,13 @@ impl Walker<'_> {
                 match o {
                     UnOp::Not => not(a),
                     UnOp::Neg => match &**peel(&a) {
-                        Neg(b) => b.clone(),
+                        Neg(b) => {
+                            // The name of the inner value goes, but it was used.
+                            if let Let(b) = &*a {
+                                rename(b)
+                            }
+                            b.clone()
+                        }
                         _ => Rc::new(Neg(a)),
                     },
                     UnOp::PtrMetadata => len(&deref(s, &a)),
@@ -328,6 +333,7 @@ pub(super) fn discriminant(v: &V, names: &Rc<Vec<(i128, String)>>) -> V {
     if !spend() {
         return opaque("gave up");
     }
+    opened(v);
     match &**peel(v) {
         Agg(_, _, d, _) => int(*d),
         Ite(c, a, b) => ite(c, discriminant(a, names), discriminant(b, names)),
@@ -343,6 +349,7 @@ pub(super) fn is(v: &V, t: &Ty, x: u128) -> V {
     if matches!(t.kind().rigid(), Some(RigidTy::Bool)) {
         return if x == 0 { not(peel_bool(v)) } else { peel_bool(v) };
     }
+    opened(v);
     match &**peel(v) {
         Ite(c, a, b) => {
             let (a, b) = (is(a, t, x), is(b, t, x));

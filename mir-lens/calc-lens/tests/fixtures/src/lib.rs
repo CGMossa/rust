@@ -396,3 +396,67 @@ pub fn growth(x: f64) -> f64 {
 pub fn over_signed_zero(x: f64) -> f64 {
     1.0 / (-0.0 * x.abs())
 }
+
+// --- what can stop a calculation, and what it computes for nothing
+pub fn trimmed_mean(xs: &[f64], skip: usize) -> f64 {
+    assert!(skip < 4, "skip is too large");
+    let n = xs.len() - skip;
+    let mut s = 0.0;
+    let mut i = skip;
+    while i != xs.len() {
+        s += xs[i];
+        i += 1;
+    }
+    s / n as f64
+}
+/// The tax is computed and then forgotten.
+pub fn unit_price(total: f64, count: f64, tax: f64) -> f64 {
+    let with_tax = total * (1.0 + tax);
+    let price = total / count;
+    price
+}
+pub fn strict_ln(x: f64, strict: bool) -> f64 {
+    if strict {
+        assert!(x > 0.0, "x must be positive");
+    }
+    x.ln()
+}
+fn root(x: f64) -> Option<f64> {
+    if x >= 0.0 { Some(x.sqrt()) } else { None }
+}
+pub fn must_have_a_root(x: f64) -> f64 {
+    root(x).expect("x is negative")
+}
+pub fn average_step(range: f64, steps: u32) -> f64 {
+    (range * 60.0) / (3600 / steps) as f64
+}
+/// The mean is right; the variance next to it goes nowhere.
+pub fn mean_only(xs: &[f64]) -> f64 {
+    let (mut s, mut squares) = (0.0, 0.0);
+    for x in xs {
+        s += x;
+        squares += x * x;
+    }
+    s / xs.len() as f64
+}
+pub fn root_or_why(x: f64) -> Result<f64, &'static str> {
+    if x < 0.0 { Err("negative") } else { Ok(x.sqrt()) }
+}
+/// The same index in two branches.
+pub fn rectilinear2d_weights(w: &[f64; 4], i: usize, x: f64) -> f64 {
+    if x > 0.0 { w[i] * x } else { w[i] - x }
+}
+/// Which function runs is not known here, so neither is what it uses.
+pub fn through_a_pointer(f: fn(f64) -> f64, x: f64) -> f64 {
+    let twice = x * 2.0;
+    let bits = std::hint::black_box([twice; 2]).iter().map(|x| x.to_bits()).max();
+    if bits.is_some() { f(x) } else { x }
+}
+/// `top` is used, but only through the `match`.
+pub fn gap_above(xs: &[f64], x: f64) -> f64 {
+    let top = xs.last();
+    match top {
+        Some(&t) => x - t,
+        None => 0.0,
+    }
+}

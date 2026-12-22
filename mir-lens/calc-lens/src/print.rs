@@ -16,6 +16,7 @@ pub fn show(name: &str, calc: &Calc, fold: bool, measured: Option<&Measured>) {
         fold,
         hidden: vec![],
         uses: HashMap::new(),
+        also: HashSet::new(),
         done: HashMap::new(),
         lets: HashMap::new(),
         taken: HashMap::new(),
@@ -32,6 +33,20 @@ pub fn show(name: &str, calc: &Calc, fold: bool, measured: Option<&Measured>) {
     for (_, v) in &calc.outs {
         p.count(v)
     }
+    let checked: Vec<V> = calc
+        .checks
+        .iter()
+        .flat_map(|c| c.under.iter().chain([&c.needs]))
+        .chain(&calc.overflows)
+        .cloned()
+        .collect();
+    let mut reached = Reached::default();
+    reached.add(&calc.loops, checked);
+    p.also = reached.seen.clone();
+    reached.add(
+        &calc.loops,
+        calc.outs.iter().map(|(_, v)| v).chain([&calc.result]).cloned().collect(),
+    );
     let mut results = vec![];
     if !matches!(&*calc.result, Agg(n, ..) if n == "()") {
         let s = p.expr(&calc.result);
@@ -52,6 +67,11 @@ pub fn show(name: &str, calc: &Calc, fold: bool, measured: Option<&Measured>) {
     );
     let lines = std::mem::take(&mut p.out);
     for l in lines.iter().chain(&results) {
+        println!("{l}")
+    }
+    // Values that only the checks need are printed here.
+    let checks = p.checks();
+    for l in p.out.drain(..).chain(checks).chain(unused(calc, &reached)) {
         println!("{l}")
     }
     // Asking for the name of something already printed adds no lines.
@@ -75,8 +95,13 @@ pub fn show(name: &str, calc: &Calc, fold: bool, measured: Option<&Measured>) {
         .map(|(n, k)| if *k > 1 { format!("{n} (x{k})") } else { n.clone() })
         .collect();
     println!(
-        "  -- {} calls opened; assumes no panic, no integer overflow, every loop ends{}",
+        "  -- {} calls opened; assumes that {}every loop ends{}",
         calc.calls,
+        if calc.checks.is_empty() && calc.overflows.is_empty() {
+            ""
+        } else {
+            "all of the above holds, and that "
+        },
         if notes.is_empty() {
             String::new()
         } else {
@@ -85,12 +110,38 @@ pub fn show(name: &str, calc: &Calc, fold: bool, measured: Option<&Measured>) {
     );
 }
 
+/// Named values and arguments that neither the result nor a check depends on.
+fn unused(calc: &Calc, r: &Reached) -> Vec<String> {
+    let mut all: Vec<String> = vec![];
+    for b in &calc.named {
+        let known = r.names.contains(&(b.name.clone(), b.at.clone())) || renamed(b);
+        let text = format!("{} ({})", b.name, b.at);
+        if !known && !b.name.starts_with('_') && !all.contains(&text) {
+            all.push(text)
+        }
+    }
+    for n in &calc.params {
+        let out = calc.outs.iter().any(|o| o.0 == *n);
+        if !out && !r.symbols.contains(n) && !n.starts_with('_') && n != "self" {
+            all.push(format!("argument {n}"))
+        }
+    }
+    let label = if r.unknown || !calc.notes.is_empty() {
+        "perhaps never used (not everything is modelled)"
+    } else {
+        "never used"
+    };
+    if all.is_empty() { vec![] } else { vec![format!("  -- {label}: {}", all.join(", "))] }
+}
+
 struct Printer<'a> {
     calc: &'a Calc,
     measured: Option<&'a Measured>,
     fold: bool,
     hidden: Vec<String>,
     uses: HashMap<*const E, usize>,
+    /// What only the checks need.
+    also: HashSet<*const E>,
     done: HashMap<*const E, String>,
     lets: HashMap<usize, String>,
     taken: HashMap<String, usize>,
@@ -116,6 +167,115 @@ impl Printer<'_> {
                 self.count(v)
             }
         }
+    }
+    /// What must hold for the program to get to the end.
+    fn checks(&mut self) -> Vec<String> {
+        struct Group<'a> {
+            needs: String,
+            first: &'a Check,
+            places: Vec<&'a str>,
+            /// The conditions under which it is checked; empty: always.
+            when: Vec<Vec<String>>,
+        }
+        let mut groups: Vec<Group> = vec![];
+        let calc = self.calc;
+        for c in calc.checks.iter().filter(|c| !c.deep) {
+            let needs = match as_bool(&c.needs) {
+                Some(false) => "never to get here".to_string(),
+                _ => self.expr(&c.needs),
+            };
+            let mut when: Vec<String> = vec![];
+            for v in &c.under {
+                // Inside a loop, its own condition goes without saying.
+                if !calc.loops.iter().any(|l| same(&l.cond, v)) {
+                    let s = self.unit(v);
+                    if !when.contains(&s) {
+                        when.push(s)
+                    }
+                }
+            }
+            match groups.iter_mut().find(|g| g.needs == needs && g.first.why == c.why) {
+                Some(g) => {
+                    if !g.places.contains(&&*c.at) {
+                        g.places.push(&c.at)
+                    }
+                    if !g.when.contains(&when) {
+                        g.when.push(when)
+                    }
+                }
+                None => {
+                    groups.push(Group { needs, first: c, places: vec![&c.at], when: vec![when] })
+                }
+            }
+        }
+        // `i < n` says nothing new next to `i + 1 < n`, if that is checked wherever this is.
+        let bounds: Vec<_> = groups.iter().map(|g| g.first.bound()).collect();
+        let implied = |i: usize| {
+            let Some((base, k, limit)) = &bounds[i] else { return false };
+            groups.iter().zip(&bounds).enumerate().any(|(j, (g, b))| {
+                let Some((other, l, m)) = b else { return false };
+                let stronger = l > k || l == k && j < i;
+                let everywhere = g.when.iter().any(|w| w.is_empty())
+                    || groups[i].when.iter().all(|w| g.when.contains(w));
+                j != i
+                    && stronger
+                    && everywhere
+                    && same(limit, m)
+                    && match (base, other) {
+                        (None, None) => true,
+                        (Some(a), Some(b)) => same(a, b),
+                        _ => false,
+                    }
+            })
+        };
+        let mut out = vec![];
+        for (_, g) in groups.iter().enumerate().filter(|(i, _)| !implied(*i)) {
+            let one = |w: &Vec<String>| match &w[..] {
+                [one] => one
+                    .strip_prefix('(')
+                    .and_then(|s| s.strip_suffix(')'))
+                    .unwrap_or(one)
+                    .to_string(),
+                w => w.join(" && "),
+            };
+            let when = if g.when.iter().any(|w| w.is_empty()) {
+                String::new()
+            } else {
+                let all = g.when.iter().map(one).collect::<Vec<_>>().join(", or if ");
+                match g.when.len() {
+                    _ if all.len() <= 120 => format!(" if {all}"),
+                    1 => " in one branch".into(),
+                    n => format!(" in {n} branches"),
+                }
+            };
+            let more = match g.places.len() {
+                1 => String::new(),
+                n => format!(" and {} more", n - 1),
+            };
+            let text = format!("  -- needs {}{when}", g.needs);
+            out.push(format!("{text:<56} ← {}{more}: {}", g.places[0], g.first.why))
+        }
+        let deep = calc.checks.iter().filter(|c| c.deep).count();
+        if deep > 0 {
+            out.push(format!("  -- {deep} more checks deep inside the standard library"))
+        }
+        let mut sums: Vec<String> = vec![];
+        for v in &self.calc.overflows {
+            let s = format!("`{}`", self.expr(v));
+            if !sums.contains(&s) {
+                sums.push(s)
+            }
+        }
+        // `i + 1` is a step of `(i + 1) * n`.
+        let part = |s: &str| {
+            let inner = format!("({})", s.trim_matches('`'));
+            sums.iter().any(|t| t != s && t.contains(&inner))
+        };
+        let whole: Vec<String> = sums.iter().filter(|s| !part(s)).cloned().collect();
+        for some in whole.chunks(6) {
+            out.push(format!("  -- may overflow, in any step: {}", some.join(", ")))
+        }
+        out
     }
     fn unique(&mut self, n: &str) -> String {
         let c = self.taken.entry(n.into()).or_default();
@@ -298,7 +458,8 @@ impl Printer<'_> {
         let (mut need, mut seen) = (BTreeSet::new(), HashSet::new());
         let mut todo = vec![r.cond.clone()];
         for (i, v) in r.vars.iter().enumerate() {
-            if self.uses.contains_key(&Rc::as_ptr(&v.1)) {
+            let p = Rc::as_ptr(&v.1);
+            if self.uses.contains_key(&p) || self.also.contains(&p) {
                 need.insert(i);
                 todo.push(v.1.clone())
             }

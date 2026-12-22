@@ -180,7 +180,8 @@ fn front_end() {
         .env("CARGO_TARGET_DIR", target)
         .env("RUSTC_WRAPPER", "")
         .env("RUSTC_WORKSPACE_WRAPPER", std::env::current_exe().unwrap())
-        .env("RUSTFLAGS", "-Zalways-encode-mir -Zinline-mir=no -Zmir-opt-level=1 -Awarnings")
+        .env("RUSTFLAGS", "-Zalways-encode-mir -Zinline-mir=no -Zmir-opt-level=1 -Awarnings \
+             -Zmir-enable-passes=-SimplifyLocals-before-const-prop,-SimplifyLocals-after-value-numbering,-SimplifyLocals-final")
         .env("RUST_MIN_STACK", "1073741824")
         // rustc aborts when type names were written but no warning followed, unless this is set.
         .env("RUSTC_LOG", std::env::var_os("RUSTC_LOG").unwrap_or("off".into()))

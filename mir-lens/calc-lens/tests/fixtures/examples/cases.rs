@@ -36,6 +36,9 @@ fn main() {
         case!(newton_capped, [f(c), format!("{}", n % 12)], f(newton_capped(c, n % 12)));
         case!(bisect, [f(c)], f(bisect(c)));
         case!(std_dev, [l(&xs)], f(std_dev(&xs)));
+        case!(trimmed_mean, [l(&xs), format!("{}", n % 3)], f(trimmed_mean(&xs, (n % 3) as usize)));
+        case!(must_have_a_root, [f(c)], f(must_have_a_root(c)));
+        case!(average_step, [f(a), format!("{}", 1 + n % 9)], f(average_step(a, 1 + n as u32 % 9)));
         case!(dot, [l(&xs), l(&ys[..ys.len() - n % 2])], f(dot(&xs, &ys[..ys.len() - n % 2])));
         case!(horner, [l(&xs), f(d)], f(horner(&xs, d)));
         let x32: Vec<f32> = xs.iter().map(|x| *x as f32).collect();

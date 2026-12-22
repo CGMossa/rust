@@ -1,6 +1,7 @@
 # calc-lens
 
-Shows what a numerical function computes, across every call it makes, and nothing else.
+Shows the whole calculation of a numerical function, across every call it makes, so that it can be checked:
+the formulas, loops and branches, what must hold for it to finish, and what it computes for nothing.
 
 ```text
 fn std_dev(xs)
@@ -14,6 +15,7 @@ fn std_dev(xs)
     acc ← acc@L2 + ((xs[i@L2] - m) * (xs[i@L2] - m))     ← fold macros.rs:274
     i ← i@L2 + 1                                         ← fold macros.rs:278
   RESULT = sqrt(acc@L2 / ((len(xs) - 1) as f64))
+  -- needs len(xs) >= 1                                  ← variance lib.rs:64: would be negative
 ```
 
 `x@L1` is the value of `x` in the current pass of loop L1, and after the loop its final value.
@@ -36,6 +38,21 @@ Index arithmetic is shown unless `--fold` is given: a wrong index is a wrong res
 
 Start with `--depth 0` and open calls one at a time. For a library, write a small crate with one
 plain function per calculation of interest, as `tests/fixtures` does for interpn.
+
+## What the formulas do not show
+
+Lines that start with `--` come after the result:
+
+| Line | Meaning |
+|---|---|
+| `needs skip < 4 if strict` | The program stops unless this holds: an assert, an `unwrap`, an index, a division by zero, or an unsigned subtraction. The place and the message follow. |
+| `may overflow, in any step: ...` | Integer arithmetic that stops a debug build, and wraps in a release build. |
+| `never used: with_tax (...), argument tax` | A named value or an argument on which neither the result nor a check depends. |
+| `perhaps never used` | The same, but part of the function is not modelled, so it may be used there. |
+| `NOT MODELLED: ...` | What the lens could not follow. |
+
+Repeated checks are listed once, and a check is left out if a stronger one is listed. The standard library's checks of its
+own workings are only counted. `--check` also tests that every check outside a loop holds for the recorded cases.
 
 ## How accurate is each line?
 
@@ -121,5 +138,5 @@ Lines printed for the calculation:
 | interpn `linear1d` | 60 | 12 |
 | interpn `multilinear2d` | 172 | 28 |
 
-`src/walk.rs` and `src/walk/` are the walker (`flow` branches and loops, `calls`, `values`, `memory`, `types`),
+`src/walk.rs` and `src/walk/` are the walker (`flow` branches and loops, `checks`, `calls`, `values`, `memory`, `types`),
 `expr.rs` the expression graph, `eval.rs` the check, `error.rs` the measurement, `hazard.rs` the rules, `print.rs` the output.

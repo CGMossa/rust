@@ -56,6 +56,7 @@ impl Walker<'_> {
                     return vec![(b, boolean(true), s)];
                 }
                 if !f.cfg.returns.contains(&b) {
+                    self.stop(f, &s, b, boolean(false), &f.body.span);
                     return vec![];
                 }
                 if f.cfg.loops.contains_key(&b) && !f.active.borrow().contains(&b) {
@@ -82,12 +83,20 @@ impl Walker<'_> {
                 }
             }
             match &block.terminator.kind {
-                TerminatorKind::Goto { target }
-                | TerminatorKind::Drop { target, .. }
-                | TerminatorKind::Assert { target, .. } => b = *target,
+                TerminatorKind::Goto { target } | TerminatorKind::Drop { target, .. } => {
+                    b = *target
+                }
+                TerminatorKind::Assert { cond, expected, msg, target, .. } => {
+                    let span = &block.terminator.source_info.span;
+                    self.assertion(f, &s, cond, *expected, msg, span);
+                    b = *target
+                }
                 TerminatorKind::Return => b = RETURN,
                 TerminatorKind::Call { func, args, destination, target, .. } => {
                     let Some(target) = target else { return vec![] };
+                    if f.user {
+                        self.site = f.at(&block.terminator.source_info.span)
+                    }
                     let types: Vec<Ty> =
                         args.iter().map(|o| o.ty(body.locals()).unwrap()).collect();
                     let args: Vec<V> = args.iter().map(|o| self.operand(f, &s, o)).collect();
@@ -119,6 +128,10 @@ impl Walker<'_> {
                         arms.push((c, t))
                     }
                     arms.push((rest, targets.otherwise()));
+                    for (c, t) in arms.iter().filter(|(_, t)| !f.cfg.returns.contains(t)) {
+                        let span = &block.terminator.source_info.span;
+                        self.stop(f, &s, *t, not(c.clone()), span)
+                    }
                     arms.retain(|(c, t)| as_bool(c) != Some(false) && f.cfg.returns.contains(t));
                     if arms.is_empty() {
                         return vec![];
@@ -190,7 +203,7 @@ impl Walker<'_> {
         if self.failed_unrolls.get(&key).is_some_and(|n| *n >= 2) {
             return None;
         }
-        let (loops, notes, calls) = (self.loops.len(), self.notes.clone(), self.calls);
+        let (mark, notes, calls) = (self.mark(), self.notes.clone(), self.calls);
         let (mut s, mut path, mut left) = (start.clone(), boolean(true), vec![]);
         for _ in 0..UNROLL {
             let mut again = None;
@@ -206,7 +219,7 @@ impl Walker<'_> {
             s = s1;
         }
         *self.failed_unrolls.entry(key).or_default() += 1;
-        self.loops.truncate(loops);
+        self.back_to(mark);
         self.notes = notes;
         self.calls = calls;
         None
@@ -226,6 +239,7 @@ impl Walker<'_> {
             vars: vec![],
             cond: boolean(true),
         });
+        let mark = self.mark();
         let mut changed: Vec<Loc> = vec![];
         loop {
             let (mut s, mut vars, mut names, mut vals, first) =
@@ -284,7 +298,7 @@ impl Walker<'_> {
                 self.loops[id].cond = cond;
                 return exits;
             }
-            self.loops.truncate(id + 1);
+            self.back_to(mark);
             changed.retain(|l| !more.iter().any(|m| covers(m, l)));
             changed.extend(more);
             changed.sort_by_key(|l| (l.key, format!("{:?}", l.path)));

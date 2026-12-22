@@ -234,7 +234,7 @@ fn cost(op: &str, p: u32) -> usize {
         "/" | "sqrt" => 4,
         _ => 150,
     };
-    one * (p / START_BITS).pow(2).max(1) as usize
+    one * (p / START_BITS) as usize
 }
 
 #[derive(Clone, Copy)]
@@ -832,8 +832,8 @@ fn search(
     }
     let ordinary = known[known.len() - 1].1;
     for a in special(ordinary, &slots(calc, ordinary, opts), r) {
-        tried += 1;
         if let Some(d) = t.run(calc, &a, m, false) {
+            tried += 1;
             let f = t.blame(calc, &a, d, 0.5);
             keep(&mut best, f)
         }
@@ -844,8 +844,8 @@ fn search(
         }
         let k = i % best.len();
         let a = step(&best[k].args, &slots(calc, &best[k].args, opts), r);
-        tried += 1;
         let Some(d) = t.run(calc, &a, m, false) else { continue };
+        tried += 1;
         if let Some(f) = t.blame(calc, &a, d, best[k].lost) {
             best[k] = f
         }

@@ -87,8 +87,21 @@ pub fn check(name: &str, calc: &Calc, cases: &[Case]) {
             .chain(calc.outs.iter().map(|(_, v)| v))
             .map(|v| m.eval(v).map(|x| show(&x)))
             .collect();
+        let broken = calc.checks.iter().find(|k| {
+            // Inside a loop there is no single value to look at.
+            let once = !k.under.iter().chain([&k.needs]).any(|v| mentions(v, 0));
+            once && k.under.iter().all(|v| matches!(m.truth(v), Ok(true)))
+                && matches!(m.truth(&k.needs), Ok(false))
+        });
         match got {
-            Ok(g) if g == c.want => good += 1,
+            Ok(g) if g == c.want && broken.is_none() => good += 1,
+            Ok(g) if g == c.want => {
+                let at = &broken.unwrap().at;
+                first.get_or_insert(format!(
+                    "  args {:?} pass a check that the lens says they fail: {at}",
+                    c.args
+                ));
+            }
             g => {
                 first.get_or_insert_with(|| {
                     format!(
@@ -108,7 +121,8 @@ pub fn check(name: &str, calc: &Calc, cases: &[Case]) {
 pub struct Machine<'a> {
     calc: &'a Calc,
     env: HashMap<String, X>,
-    memo: HashMap<*const E, X>,
+    /// One layer per loop that is running.
+    memo: Vec<HashMap<*const E, X>>,
     loops: HashMap<usize, Vec<X>>,
     steps: usize,
     pub shadow: Option<Shadow>,
@@ -116,7 +130,7 @@ pub struct Machine<'a> {
 impl<'a> Machine<'a> {
     pub fn new(calc: &'a Calc, args: Vec<X>, shadow: Option<Shadow>) -> Self {
         let env = calc.params.iter().cloned().zip(args).collect();
-        Machine { calc, env, memo: HashMap::new(), loops: HashMap::new(), steps: 0, shadow }
+        Machine { calc, env, memo: vec![HashMap::new()], loops: HashMap::new(), steps: 0, shadow }
     }
 }
 impl Machine<'_> {
@@ -129,14 +143,14 @@ impl Machine<'_> {
         }
     }
     pub fn eval(&mut self, v: &V) -> R {
-        if let Some(x) = self.memo.get(&Rc::as_ptr(v)) {
+        if let Some(x) = self.memo.iter().rev().find_map(|m| m.get(&Rc::as_ptr(v))) {
             return Ok(x.clone());
         }
         let x = self.compute(v)?;
         if let (Some(s), X::S(l, e)) = (&mut self.shadow, &x) {
             s.seen(v, *l, e)
         }
-        self.memo.insert(Rc::as_ptr(v), x.clone());
+        self.memo.last_mut().unwrap().insert(Rc::as_ptr(v), x.clone());
         Ok(x)
     }
     fn truth(&mut self, v: &V) -> Result<bool, String> {
@@ -277,31 +291,42 @@ impl Machine<'_> {
         let mut vals = rec
             .vars
             .iter()
-            .map(|(init, _)| self.eval_or_unit(init))
+            .enumerate()
+            .map(|(i, (init, _))| self.variable(l, i, init))
             .collect::<Result<Vec<_>, _>>()?;
-        let outer: HashMap<usize, Vec<X>> = self.loops.clone();
-        let base = self.memo.clone();
-        loop {
+        // Values computed outside stay known. What depends on this round is kept apart.
+        let outer: Vec<usize> = self.loops.keys().copied().collect();
+        self.memo.push(HashMap::new());
+        let done = loop {
             self.steps += 1;
             let most = if self.shadow.is_some() { error::ROUNDS } else { 2_000_000 };
             if self.steps > most || !error::round() {
-                return Err(error::TOO_LONG.into());
+                break Err(error::TOO_LONG.into());
             }
-            self.loops = outer.clone();
-            self.memo = base.clone();
-            self.loops.insert(l, vals.clone());
-            if !self.truth(&rec.cond)? {
-                return Ok(());
+            self.loops.retain(|k, _| outer.contains(k));
+            self.memo.last_mut().unwrap().clear();
+            self.loops.insert(l, vals);
+            match self.truth(&rec.cond) {
+                Ok(true) => {}
+                Ok(false) => break Ok(()),
+                Err(e) => break Err(e),
             }
             vals = rec
                 .vars
                 .iter()
-                .map(|(_, next)| self.eval_or_unit(next))
+                .enumerate()
+                .map(|(i, (_, next))| self.variable(l, i, next))
                 .collect::<Result<Vec<_>, _>>()?;
-        }
+        };
+        let last = self.memo.pop().unwrap();
+        self.memo.last_mut().unwrap().extend(last);
+        done
     }
     /// Loop state the result does not need may be a pointer or uninitialised.
-    fn eval_or_unit(&mut self, v: &V) -> R {
+    fn variable(&mut self, l: usize, i: usize, v: &V) -> R {
+        if !self.calc.needed.contains(&(l, i)) {
+            return Ok(X::Agg(-1, Rc::new(vec![])));
+        }
         Ok(self.eval(v).unwrap_or(X::Agg(-1, Rc::new(vec![]))))
     }
 }

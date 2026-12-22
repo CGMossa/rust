@@ -1,6 +1,6 @@
 //! The expression graph: values are shared nodes, so a subexpression used twice is one node.
-use std::cell::{Cell, OnceCell};
-use std::collections::HashMap;
+use std::cell::{Cell, OnceCell, RefCell};
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 pub type V = Rc<E>;
@@ -11,6 +11,23 @@ const WORK: usize = 10_000_000;
 /// What opening a call costs, so that at most ten thousand are opened.
 pub const CALL: usize = 1000;
 thread_local! { static LEFT: Cell<usize> = const { Cell::new(WORK) } }
+// Names that a rewritten value has lost, by name and place: it was used, if not in this form.
+thread_local! { static RENAMED: RefCell<HashSet<(String, String)>> = Default::default() }
+/// A part of `v` is about to be taken out of a named choice, which drops the name.
+pub fn opened(v: &V) {
+    if let (Let(b), Ite(..)) = (&**v, &**peel(v)) {
+        rename(b)
+    }
+}
+pub fn forget_names() {
+    RENAMED.with_borrow_mut(|r| r.clear())
+}
+pub fn renamed(b: &Bind) -> bool {
+    RENAMED.with_borrow(|r| r.contains(&(b.name.clone(), b.at.clone())))
+}
+pub fn rename(b: &Bind) {
+    RENAMED.with_borrow_mut(|r| r.insert((b.name.clone(), b.at.clone())));
+}
 pub fn refill() {
     LEFT.set(WORK)
 }
@@ -126,6 +143,36 @@ impl Shape {
         }
     }
 }
+/// Something that has to hold, or the program stops.
+pub struct Check {
+    pub needs: V,
+    /// Only checked where all of these hold.
+    pub under: Vec<V>,
+    pub why: String,
+    pub at: String,
+    /// Several calls down in the standard library, where it guards that library's own workings.
+    pub deep: bool,
+}
+impl Check {
+    /// As `base + k < limit`, if it is of that form. Without a base: `k < limit`.
+    pub fn bound(&self) -> Option<(Option<V>, i128, V)> {
+        let (low, limit, less) = match &**peel(&self.needs) {
+            Bin("<", a, b) => (a, b, 0),
+            Bin(">=", a, b) => (b, a, 1),
+            _ => return None,
+        };
+        if !is_int(low) && !is_int(limit) {
+            return None;
+        }
+        Some(match &**peel(low) {
+            Num(Lit::Int(k)) => (None, k - less, limit.clone()),
+            Bin("+", a, k) if as_int(k).is_some() => {
+                (Some(a.clone()), as_int(k)? - less, limit.clone())
+            }
+            _ => (Some(low.clone()), -less, limit.clone()),
+        })
+    }
+}
 pub struct LoopRec {
     pub at: String,
     pub names: Vec<String>,
@@ -133,6 +180,46 @@ pub struct LoopRec {
     pub cond: V,
 }
 
+/// Everything that some values depend on.
+#[derive(Default)]
+pub struct Reached {
+    pub seen: HashSet<*const E>,
+    pub names: HashSet<(String, String)>,
+    pub symbols: HashSet<String>,
+    /// Something the lens could not model, which may depend on anything.
+    pub unknown: bool,
+    /// Loop variables: loop, position.
+    pub vars: HashSet<(usize, usize)>,
+}
+impl Reached {
+    pub fn add(&mut self, loops: &[LoopRec], mut todo: Vec<V>) {
+        while let Some(v) = todo.pop() {
+            if !self.seen.insert(Rc::as_ptr(&v)) {
+                continue;
+            }
+            match &*v {
+                Opaque(_) => self.unknown = true,
+                Sym(n) => {
+                    self.symbols.insert(n.clone());
+                }
+                Let(b) => {
+                    self.names.insert((b.name.clone(), b.at.clone()));
+                }
+                LoopVar(l, i, ..) => {
+                    self.vars.insert((*l, *i));
+                    let r = &loops[*l];
+                    todo.extend([&r.vars[*i].0, &r.vars[*i].1, &r.cond].map(V::clone))
+                }
+                Ptr(l) => todo.extend(l.path.iter().filter_map(|p| match p {
+                    Proj::Index(i) => Some(i.clone()),
+                    _ => None,
+                })),
+                _ => {}
+            }
+            todo.extend(kids(&v));
+        }
+    }
+}
 pub fn int(i: i128) -> V {
     Rc::new(Num(Lit::Int(i)))
 }
@@ -601,7 +688,10 @@ pub fn rewrite(v: &V, f: &dyn Fn(&V) -> Option<V>, memo: &mut HashMap<*const E, 
             Len(_) => len(&k(0)),
             Discr(_, n) => Rc::new(Discr(k(0), n.clone())),
             Ite(..) => ite(&k(0), k(1), k(2)),
-            Let(_) => k(0),
+            Let(b) => {
+                rename(b);
+                k(0)
+            }
             _ => unreachable!("only nodes with parts can change"),
         }
     });
@@ -613,6 +703,7 @@ pub fn project(v: &V, p: &Proj) -> V {
     if !spend() {
         return opaque("gave up");
     }
+    opened(v);
     let q = peel(v);
     match (&**q, p) {
         (Never, _) => q.clone(),
@@ -690,6 +781,7 @@ pub fn len(v: &V) -> V {
     if !spend() {
         return opaque("gave up");
     }
+    opened(v);
     match &**peel(v) {
         Agg(n, _, _, f) if n == "[]" => int(f.len() as i128),
         Store(a, ..) | LoopVar(_, _, _, a, _) => len(a),
